@@ -75,12 +75,13 @@ sandbox:
       # The first start of a HAF commit copies its replayed cluster onto the dataset.
       readiness_timeout: 1800
       env:
-        # hive/haf/fixture-5m:<commit> (hive/haf CI's build_haf_fixture_image) for the
-        # HAF commit hivemind tests against: the one test-stack.compose.yml's testnet
-        # image is pinned to. It follows hivemind's own HAF, not hive/haf's
+        # hive/haf/fixture-5m:<full commit> (hive/haf CI's build_haf_fixture_image),
+        # copied to hivemind's registry as hive/hivemind/haf-fixture-5m:v-haf-<full
+        # commit> with the same digest, for the HAF commit hivemind tests against: the
+        # one test-stack.compose.yml's testnet image is pinned to. It follows hivemind's own HAF, not hive/haf's
         # sandbox.shared.haf pin, so the two may differ. Move it with that image.
-        HAF_FIXTURE_COMMIT: "17c8606f2c78ae6c5783e1189d59031be2b43fbe"
-        HAF_FIXTURE_DIGEST: "sha256:468c5b042c1f8eb9265eeccf66879e2a0cef79d2dd169c53ede1b84431561c41"
+        HAF_FIXTURE_COMMIT: "bd170b6051b17d5f0feb805b0559f31b353eb3bb"
+        HAF_FIXTURE_DIGEST: "sha256:a6b0aac0297309cf4cfc00a877908a104695c3c79edc79b7cb11deb790a91b56"
         HIVEMIND_SHARED_DATA_ROOT: "/haf-pool/aidev-shared-hivemind"
         # The seeder's image: hivemind's install_requires, psql and git (no test tool is
         # used). A build of .aidev/runtime/build.sh; see .aidev/README.md.

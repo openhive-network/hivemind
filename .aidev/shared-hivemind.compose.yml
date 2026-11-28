@@ -11,9 +11,10 @@
 # relays on other hosts.
 
 x-haf-fixture: &haf-fixture
-  # The HAF fixture image and commit hive/haf's own shared service pins
-  # (HAF_FIXTURE_COMMIT / HAF_FIXTURE_DIGEST in project.yaml).
-  image: "registry.gitlab.syncad.com/hive/haf/fixture-5m:${HAF_FIXTURE_COMMIT:?}@${HAF_FIXTURE_DIGEST:?}"
+  # The HAF fixture image and commit (HAF_FIXTURE_COMMIT / HAF_FIXTURE_DIGEST in
+  # project.yaml): hive/haf/fixture-5m's image copied to hivemind's registry under
+  # a tag its expiration policy keeps (see README.md, "The HAF test stack").
+  image: "registry.gitlab.syncad.com/hive/hivemind/haf-fixture-5m:v-haf-${HAF_FIXTURE_COMMIT:?}@${HAF_FIXTURE_DIGEST:?}"
 
 # Compose runs in the session worker, but the host's daemon resolves bind
 # sources on the host: a relative path would name a worker-side directory.

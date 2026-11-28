@@ -40,7 +40,7 @@ fills `hafd.events_queue` and `hafd.hive_state`. Without `events_queue`,
 (`get_sync_status`, which the smoke test waits on). A HAF older than hive/haf#354 also
 needed `hive_state` filled, or `hive.app_register_table` skipped `hive_rowid` and
 reputation_tracker's install failed with `child table is missing column "hive_rowid"`; the
-pinned `17c8606f` includes #354, so only the `events_queue` reason remains.
+pinned `bd170b60` includes #354, so only the `events_queue` reason remains.
 
 | Slot | Steps | HAF stack |
 |---|---|---|
@@ -464,16 +464,55 @@ comment above it.
 
 ## The HAF test stack (`test-stack.compose.yml`)
 
-One service, `haf`: the HAF testnet image for HAF commit `17c8606f` (hive/haf#348, merged
-to `aidev/integration` as `5b3c1a87` with the same tree), started
-empty with the `sleep_infinity` maintenance script. The checks reach it as `haf` on the
-stack's network. CI's `find_haf_image` tracks HAF `develop` (the common-ci-configuration
-template's default `UPSTREAM_BRANCH`; hivemind no longer overrides it), so the commit it
-resolves moves with HAF. When it does, re-pin both HAF pins together, to the same commit:
-the image digest here to `registry.gitlab.syncad.com/hive/haf/testnet:<commit, 8 chars>`,
-and `HAF_FIXTURE_COMMIT` / `HAF_FIXTURE_DIGEST` in `project.yaml` to
-`registry.gitlab.syncad.com/hive/haf/fixture-5m:<commit, 8 chars>` (see
-"Changing the HAF version" under the shared synced hivemind below).
+One service, `haf`: the HAF testnet image for HAF commit `bd170b60`
+(`bd170b6051b17d5f0feb805b0559f31b353eb3bb`, the tree HAF `develop` merged as `9659fdd3`),
+started empty with the `sleep_infinity` maintenance script. The checks reach it as `haf`
+on the stack's network. CI's `find_haf_image` tracks HAF `develop` (the
+common-ci-configuration template's default `UPSTREAM_BRANCH`; hivemind no longer
+overrides it), so the commit it resolves moves with HAF.
+
+**Both HAF pins are copies in hivemind's own registry**, not hive/haf's images.
+hive/haf's container expiration policy (`keep_n 5`, `older_than 7d`) keeps only tags
+matching `(?:instance-v.+|haf_api_node|v.+|1\..+|master-.+|develop-.+|.*ubuntu.*)`, so a
+commit tag such as `testnet:bd170b60` is deleted about a week after newer HAF images
+exist, and with it the pinned digest: the full gate then failed to start its stack
+(`manifest unknown`, #542). HAF has no release tag with a fixture-5m image, and the
+policy is HAF's to set. So `copy_haf_image.py` copies each pinned image, byte for byte
+(same digest, layers cross-repository mounted, nothing downloaded), to:
+
+| Pin | Copied from | Copy |
+|---|---|---|
+| `test-stack.compose.yml` `haf` | `hive/haf/testnet:bd170b60` | `hive/hivemind/haf-testnet:v-haf-bd170b60@sha256:b4e243d6…` |
+| `HAF_FIXTURE_COMMIT` / `_DIGEST` | `hive/haf/fixture-5m:bd170b6051b17d5f0feb805b0559f31b353eb3bb` | `hive/hivemind/haf-fixture-5m:v-haf-<HAF_FIXTURE_COMMIT>@<HAF_FIXTURE_DIGEST>` |
+
+hive/hivemind's policy is the same shape (`keep_n 5`, `older_than 7d`, keep
+`(instance-v.+|v.+|1\..+|master-.+|develop-.+|.*ubuntu.*|haf_api_node)`): a copy
+survives only because its `v-haf-…` tag matches `v.+` (GitLab anchors the pattern to
+the whole tag). Keep that prefix; `copy_haf_image.py` refuses a tag without it. The
+fixture is pinned by the **full** commit: `shared-hivemind.compose.yml` builds the tag
+from `HAF_FIXTURE_COMMIT`, and `cluster.sh` and the fixture recipe read it as 40 hex.
+The full-commit fixture tag is an image index (`sha256:a6b0aac0…`) over the manifest
+the short tag `fixture-5m:bd170b60` names (`sha256:be5ce62c…`); `HAF_FIXTURE_DIGEST`
+is the index's.
+
+**Re-pinning** (when CI's resolved HAF commit moves, or to take a HAF fix), both pins
+together, to the same commit, which must still have both images in hive/haf:
+
+1. Read the digests from the registry: `testnet:<commit, 8 chars>` and
+   `fixture-5m:<full commit>`.
+2. Copy both, with a token that can push to hive/hivemind's registry:
+
+   ```bash
+   GITLAB_TOKEN=... .aidev/copy_haf_image.py hive/haf/testnet <testnet digest> \
+       hive/hivemind/haf-testnet v-haf-<commit, 8 chars>
+   GITLAB_TOKEN=... .aidev/copy_haf_image.py hive/haf/fixture-5m <fixture digest> \
+       hive/hivemind/haf-fixture-5m v-haf-<full commit>
+   ```
+3. Set the `haf` image here to the first line's output, and `HAF_FIXTURE_COMMIT` /
+   `HAF_FIXTURE_DIGEST` in `project.yaml` to the second's commit and digest (see
+   "Changing the HAF version" under the shared synced hivemind below).
+
+The old commit's copies can stay: they cost only their tags.
 
 To run the stack checks by hand (with the submodules checked out):
 
@@ -550,8 +589,8 @@ copies and freezes (up to 30 minutes) before templates are seeded again.
 
 **How it works.** Three services:
 
-- `cluster` (one-shot, the `hive/haf/fixture-5m:<commit>` image for the HAF commit
-  the test stack pins) refuses a data root that is not ZFS. On the first start of a
+- `cluster` (one-shot, the `hive/haf/fixture-5m:<commit>` image, as copied to
+  `hive/hivemind/haf-fixture-5m:v-haf-<commit>`, for the HAF commit the test stack pins) refuses a data root that is not ZFS. On the first start of a
   HAF commit it copies the image's replayed cluster to
   `$HIVEMIND_SHARED_DATA_ROOT/<commit>/haf_db_store`, as hive/haf's `seed.sh` does.
 - `hivemind` (same image) bind-mounts that directory at the image's own
@@ -604,7 +643,8 @@ sudo zfs create haf-pool/aidev-shared-hivemind       # mounted at /haf-pool/aide
 
 **Changing the HAF version.** Set `HAF_FIXTURE_COMMIT` and `HAF_FIXTURE_DIGEST` in
 `sandbox.shared.hivemind.env` to the `hive/haf/fixture-5m` image of the commit
-`test-stack.compose.yml` pins (hivemind's own HAF, which may differ from what hive/haf's
+`test-stack.compose.yml` pins, copied to hivemind's registry first (see "The HAF test
+stack") (hivemind's own HAF, which may differ from what hive/haf's
 `sandbox.shared.haf` pins). The next
 start copies that commit's cluster, and the seeder re-seeds the refs' revisions in it.
 The old commit's directory under the data root can then be destroyed. **The seeder's
