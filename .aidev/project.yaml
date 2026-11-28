@@ -250,9 +250,10 @@ performance:
     artifact: 9381e39f59cbf62a2d6568f150dbeb4217714992cfe7e3d17e6a56bee7f19d92
     # Workflows may read it (explain --source, calibrate): read-only, two sessions at most.
     source: {host: steem-20.syncad.com, container: haf-haf-1, database: haf_block_log, user: haf_admin, workflow_access: true}
-    # The image the source runs; it has the source's extensions (hive_fork_manager,
-    # pg_cron, plpython3u, ...), so the shape loads completely.
-    image: "registry.gitlab.syncad.com/hive/haf:17c8606f@sha256:0b9366e37b7674fba7f4ccb01d2fcdf44737aff23d60d3720c1a9e5edaf818e3"
+    # The image the source runs (hive/haf:f0c7ace7), copied to hivemind's registry
+    # under a tag its expiration policy keeps; it has the source's extensions
+    # (hive_fork_manager, pg_cron, plpython3u, ...). See .aidev/README.md, "The mainnet shape".
+    image: "registry.gitlab.syncad.com/hive/hivemind/haf:v-haf-f0c7ace7@sha256:979b2faa84b78db1ee80127663fea5c076635714ddaf2c6d2c8bf21a6713f2ac"
     # The tree's database code as `hive upgrade_schema` puts it on an installed
     # database, streamed through $AIDEV_DB_SHAPE_PSQL; what it leaves out and why:
     # the script's docstring.

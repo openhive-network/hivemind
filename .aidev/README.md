@@ -361,8 +361,9 @@ production plan. Nothing is executed for its result: the shape's heaps are empty
 
 `performance.shape` pins one, captured from steem-20's `haf-haf-1` / `haf_block_log` at
 block 111,151,349 on 2026-10-27, right after a full replay from an empty database: 629
-relations, 5,032 GiB, `hivemind_app` and `reptracker_app` included. It loads completely on
-`performance.shape.image`, the HAF image steem-20 runs. `performance` is AIDEV's protected
+relations, 5,032 GiB, `hivemind_app` and `reptracker_app` included, on HAF `17c8606f`. It
+loads on `performance.shape.image`, the HAF image steem-20 runs (see "The shape's image"
+below). `performance` is AIDEV's protected
 class, so a change to the section is pending until approved, and every command below reads the
 *approved* section.
 
@@ -458,9 +459,26 @@ comment above it.
   `register_indexes.sql`, `upgrade/`) once it runs on steem-20. Until then the shape plans
   with the old set. `check` sizes a candidate's new indexes itself, so the change can be
   judged before the pin moves.
-- A HAF version move on steem-20. Re-capture, and set `performance.shape.image` to the image
-  `docker inspect haf-haf-1` names there.
+- A HAF version move on steem-20. Re-capture, and set `performance.shape.image` to a copy of
+  the image `docker inspect haf-haf-1` names there (below).
 - A replay or resync that changes the data's skew a lot.
+
+**The shape's image** is a copy in hivemind's registry, like the HAF test stack's pins
+(next section): hive/haf's expiration policy deleted the `hive/haf:17c8606f` image the shape
+was captured on (#543), and with it the pinned digest. A shape server already built from it
+kept working, but any host building one anew could not pull it. Today's pin is
+`hive/hivemind/haf:v-haf-f0c7ace7@sha256:979b2faa…`, a byte-for-byte copy of
+`hive/haf:f0c7ace7`, the HAF steem-20 ran then. The shape was not re-captured for it; the
+db_shape suite shows whether it loads completely (no `PARTIAL` line). To move it, with
+`<commit>` the image's 8-character HAF commit tag and its digest read from the registry or
+from `docker inspect haf-haf-1` on steem-20:
+
+```bash
+GITLAB_TOKEN=... .aidev/copy_haf_image.py hive/haf <digest> hive/hivemind/haf v-haf-<commit>
+```
+
+and set `performance.shape.image` to the line it prints. Copy while hive/haf still has the
+tag: after about a week of newer HAF images it is gone.
 
 ## The HAF test stack (`test-stack.compose.yml`)
 
