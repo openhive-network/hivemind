@@ -425,9 +425,7 @@ def provider_address() -> tuple[str, str] | None:
 NO_PROVIDER = "no shared hivemind service: AIDEV_EXTERNAL_HIVEMIND_HOST/PORT unset (sandbox.external hivemind)"
 
 
-def clone_fixture(
-    run_prefix: str, on_revision_miss: Callable[[RevisionMiss], Any | int] | None = None
-) -> Clone | int:
+def clone_fixture(run_prefix: str, on_revision_miss: Callable[[RevisionMiss], Any | int] | None = None) -> Clone | int:
     """A clone of the shared hivemind's template for this tree, run id `run_prefix`-…, or the exit status
     (SKIP, UNREPORTED) to end the step with, its reason printed: steps 1 and 2 of the module docstring.
     On a revision miss `on_revision_miss`, when given, returns the template to clone instead of SKIP, or
