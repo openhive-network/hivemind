@@ -591,12 +591,18 @@ and `hivemind` only `run_*` databases. Consumers are trusted by source address: 
 site LANs `192.168.3.0/24`, `192.168.5.0/24` and `192.168.6.0/24`; the inter-site VPN
 `100.64.0.0/10`, which carries only fleet traffic between site gateways, so a consumer at
 a site with no provider (PL) reaches one at another site (PL's hosts arrive as their
-gateway's rewritten source, `100.64.0.10`); and `172.16.0.0/12` for the
-provider host's own connections through docker's NAT. hive/haf's shared HAF keeps its
-own copy of this list; change both together. The data is public chain data plus CI's mocks. `127.0.0.1` (trusted for
+gateway's rewritten source, `100.64.0.10`); and `172.16.0.0/12` for connections
+through docker's NAT. A consumer on the provider's own host reaches the published port
+through docker's hairpin NAT and arrives as the gateway of the provider's compose
+network, whose subnet is whatever the daemon's address pool gave it when the network was
+created (steem-18's is `192.168.16.0/20`). So `start.sh` reads that gateway from the
+container's default route on every start and trusts it as a `/32`
+(`PG_ACCESS_HOST_GATEWAY`), rather than pinning the network's subnet, which would collide
+between two providers on one host. hive/haf's shared HAF keeps its
+own copy of the static list; change both together. The data is public chain data plus CI's mocks. `127.0.0.1` (trusted for
 every role) is the `hivemind` container's own network namespace, shared only with
-`seeder`. PostgreSQL's `pg_hba.conf` is written from `PG_ACCESS` when the `hivemind`
-container is created, so a changed list reaches a provider only when it is recreated:
+`seeder`. PostgreSQL's `pg_hba.conf` is written from `PG_ACCESS` and the gateway each
+time the `hivemind` container starts, but `PG_ACCESS` is fixed when it is created, so a changed list reaches a provider only when it is recreated:
 the hosting session does that when its tip moves a commit that changes this compose
 file, but a worker that restarts adopts the container it finds running as it is. To
 apply the checkout's list at once, stop the container on the provider's host
