@@ -1245,14 +1245,20 @@ WHERE ic.table_name = '{table}' AND ic.index_constraint_name = '{cls._VOTES_ORDE
                 ),
                 final_rep AS (
                     SELECT account_id, (cr.rep * 7.5 + 25)::INT AS rep FROM calculate_rep cr
+                ),
+                -- Like the writers' COALESCE(reputation_score(src), 25): a source without a
+                -- reputation row scores 25, also when a stale score was written for it.
+                account_score AS (
+                    SELECT ha.id, COALESCE(fr.rep, 25) AS score
+                    FROM {SCHEMA_NAME}.hive_accounts ha
+                    LEFT JOIN final_rep fr ON ha.id = fr.account_id
                 )
                 UPDATE {SCHEMA_NAME}.hive_notification_cache hnc
-                SET score = COALESCE(fr.rep, 25)
-                FROM {SCHEMA_NAME}.hive_accounts ha
-                JOIN final_rep fr ON ha.id = fr.account_id
-                WHERE hnc.src = ha.id
+                SET score = acs.score
+                FROM account_score acs
+                WHERE hnc.src = acs.id
                     AND hnc.type_id IN (11, 12, 13, 14, 15, 16)
-                    AND hnc.score != COALESCE(fr.rep, 25)
+                    AND hnc.score != acs.score
             """
         delete_sql = f"""
                 DELETE FROM {SCHEMA_NAME}.hive_notification_cache
