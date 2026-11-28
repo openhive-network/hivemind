@@ -237,6 +237,16 @@ class _Finalization:
             """
         )
 
+    def give_posts_the_serial_values(self) -> None:
+        """hive_posts' recomputed columns as the serial run left them, which the vote notifications are scored from."""
+        self.run(
+            f"""
+            UPDATE hivemind_app.hive_posts hp SET ({_RECOMPUTED}) = {_row('s')}
+            FROM fe_serial_posts s
+            WHERE s.id = hp.id AND {_row('hp')} IS DISTINCT FROM {_row('s')}
+            """
+        )
+
     def restore_post_data(self) -> None:
         """hive_post_data as before the batch: its new posts missing, its edited ones with the stale body."""
         self.run('DELETE FROM hivemind_app.hive_post_data WHERE id IN (SELECT id FROM fe_batch_post_data WHERE new)')
@@ -359,16 +369,20 @@ class _Finalization:
             for name, condition in searches.items()
         }
 
-    def differing_rows(self, table: str) -> int:
-        """The rows of `table` the serial result lacks, plus those of the serial result `table` lacks."""
-        live = f'SELECT {_TABLES[table]} AS r FROM hivemind_app.{table} t'
+    def differing_rows(self, table: str, condition: str = 'TRUE') -> int:
+        """The rows of `table` the serial result lacks, plus those of the serial result `table` lacks.
+
+        Only rows whose compared value `r` meets `condition` are counted.
+        """
+        live = f'SELECT r FROM (SELECT {_TABLES[table]} AS r FROM hivemind_app.{table} t) l WHERE {condition}'
+        serial = f'SELECT r FROM fe_serial_{table} WHERE {condition}'
         return int(
             self.one(
                 f"""
                 SELECT count(*) FROM (
-                    ({live} EXCEPT ALL SELECT r FROM fe_serial_{table})
+                    ({live} EXCEPT ALL {serial})
                     UNION ALL
-                    (SELECT r FROM fe_serial_{table} EXCEPT ALL {live})
+                    ({serial} EXCEPT ALL {live})
                 ) d
                 """
             )
@@ -574,13 +588,23 @@ WHERE type_id IN (11, 12, 13, 14, 15, 16)
 """
 
 
+_NOT_REPUTATION_SCORED = "(r->>'type_id')::INT NOT IN (11, 12, 13, 14, 15, 16)"
+
+
 def test_a_rescore_left_to_live_sync_gives_the_notifications_of_a_finalization_that_waited(
     finalization: _Finalization,
 ) -> None:
     head = finalization.one("SELECT hive.app_get_current_block_num('hivemind_app')")
     reptracker = finalization.one("SELECT hive.app_get_current_block_num('reptracker_app')")
+    # The tests before this one leave hive_posts as their planted defects made it.
+    finalization.give_posts_the_serial_values()
     finalization.restore_notifications()
     finalization.fill_notifications_before_rescore()
+    unscored = finalization.differing_rows('hive_notification_cache', _NOT_REPUTATION_SCORED)
+    if unscored:
+        raise AssertionError(
+            f'{unscored} notifications the rescore does not touch differ from the serial ones before it runs'
+        )
     try:
         DbState._defer_reputation_notification_scores(DbState.db(), head)
         assert finalization.one('SELECT hivemind_app.reputation_notification_cut_deferred()') is True, (
