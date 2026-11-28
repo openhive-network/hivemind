@@ -22,11 +22,27 @@ it is recorded as the failing case `rerun-ids` of
 OUT_DIR/finalization-rerun-ids.xml, which does not name it, and fails the run
 (exit 1).
 
+The suite is required, so a missing fixture does not skip it. With no template
+of the tree's schema revision the step:
+
+1. waits for the seed it requested, polling the provider every
+   SEED_POLL seconds for up to HIVEMIND_FINALIZATION_SEED_WAIT seconds (default
+   SEED_WAIT, which leaves the test its run time inside the suite's 2100 s wall),
+   and runs on the template once it is listed; it stops waiting when the request
+   is marked failed, and does not wait when no seed was requested;
+2. else clones the newest template of a revision the tree's patch level lists
+   before its own (shared_fixture.upgradable_template) and upgrades the clone with
+   the tree's upgrade scripts, as `hive upgrade_schema` does (UPGRADE_SCRIPTS, run
+   as haf_admin through the provider), printing an advisory naming both revisions;
+   a script that refuses fails the step: the schema difference does not allow it;
+3. else fails, naming why.
+
 Exits as hivemind_tavern.py does: 0 when the tests pass; 1 only when pytest ran
 the tests (exit 1), finalization.xml records each failure and every selector
 naming no test is recorded; 2 for any other failure (a crash, a collection error,
-the provider refusing); SKIP (77) when there is no fixture for the tree's schema
-revision or no provider. The last line printed is the reason.
+the provider refusing, no fixture to run on, a provider whose clone API predates
+sync recipes); SKIP (77) only when the host has no shared hivemind provider
+configured. The last line printed is the reason.
 """
 
 import os
@@ -34,12 +50,33 @@ import subprocess
 import sys
 import time
 import traceback
+from typing import Any
 
 import hivemind_tavern
 from junit_cases import recorded_failures
 
+PATCHLEVEL_SQL = hivemind_tavern.shared_fixture.PATCHLEVEL_SQL
+
 STEP = "finalization"
 TESTS = os.path.join("tests", "finalization")
+# The equality test took 1147-1517 s on its own: the rest of the 2100 s wall, less the clone and upgrade.
+SEED_WAIT = 420
+SEED_POLL = 30
+# hive/db/schema.py's perform_db_upgrade, in its order.
+UPGRADE_SCRIPTS = (
+    "upgrade/upgrade_table_schema.sql",
+    "upgrade/upgrade_runtime_migration.sql",
+    "postgres_handle_view_changes.sql",
+)
+# scripts/install_app.sql's database settings, which upgrade_table_schema.sql asserts: a clone of a template does
+# not copy them.
+_DATABASE_SETTINGS = """do $$
+begin
+    execute format('alter database %I set join_collapse_limit to 16', current_database());
+    execute format('alter database %I set from_collapse_limit to 16', current_database());
+    execute format('alter database %I set jit to false', current_database());
+end
+$$;"""
 
 
 def resolve_selectors(selectors: list[str]) -> tuple[list[str], list[str]]:
@@ -52,6 +89,81 @@ def resolve_selectors(selectors: list[str]) -> tuple[list[str], list[str]]:
         and os.path.isfile(os.path.join(hivemind_tavern.ROOT, selector.partition("::")[0]))
     ]
     return targets, [selector for selector in selectors if selector not in targets]
+
+
+def _seed_wait() -> int:
+    """HIVEMIND_FINALIZATION_SEED_WAIT in seconds, SEED_WAIT when unset. Raises ValueError when it is no
+    non-negative integer."""
+    value = os.environ.get("HIVEMIND_FINALIZATION_SEED_WAIT", str(SEED_WAIT))
+    if not value.isdigit():
+        raise ValueError(f"HIVEMIND_FINALIZATION_SEED_WAIT must be a whole number of seconds, got {value!r}")
+    return int(value)
+
+
+def _wait_for_seed(miss: hivemind_tavern.RevisionMiss, wait: int) -> Any | None:
+    """The template of `miss`'s revision once the provider lists it within `wait` seconds, else None."""
+    deadline = time.monotonic() + wait
+    while True:
+        templates = hivemind_tavern.list_templates(miss.api_url)
+        template = hivemind_tavern.shared_fixture.select_template(templates, miss.revision, miss.recipe)
+        if template is not None:
+            print(f"the seed of schema revision {miss.revision} is ready: {template.database}")
+            return template
+        state = hivemind_tavern.seed_state(miss.api_url, miss.revision, miss.recipe)
+        left = deadline - time.monotonic()
+        if state == "failed":
+            print(f"the seed of schema revision {miss.revision} failed (hivemind_shared.seed_requests)")
+            return None
+        if left <= 0:
+            print(f"the seed of schema revision {miss.revision} was not ready within {wait}s (it is {state})")
+            return None
+        print(f"waiting for the seed of schema revision {miss.revision} ({state}, {left:.0f}s left)", flush=True)
+        time.sleep(min(SEED_POLL, left))
+
+
+def _on_revision_miss(miss: hivemind_tavern.RevisionMiss, wait: int, patchlevel_sql: str) -> Any | int:
+    """The template to run on when the provider has none of the tree's schema revision: the requested
+    seed once it is ready within `wait` seconds, else the newest template the tree's upgrade scripts
+    upgrade, else UNREPORTED, the reason printed."""
+    if miss.requested:
+        template = _wait_for_seed(miss, wait)
+        if template is not None:
+            return template
+    templates = hivemind_tavern.list_templates(miss.api_url)
+    template = hivemind_tavern.shared_fixture.upgradable_template(templates, patchlevel_sql)
+    if template is None:
+        seed = "the seed it requested was not ready" if miss.requested else "no seed was requested"
+        print(
+            f"no hivemind fixture to run the finalization equality test on: none of schema revision "
+            f"{miss.revision} or of a revision its upgrade scripts upgrade from, and {seed}"
+        )
+        return hivemind_tavern.UNREPORTED
+    print(
+        f"advisory: no hivemind fixture for schema revision {miss.revision}; using {template.database} of "
+        f"schema revision {template.revision}, upgraded with the tree's upgrade scripts"
+    )
+    return template
+
+
+def _upgrade_clone(clone: hivemind_tavern.Clone) -> str | None:
+    """Upgrade `clone`'s schema with the tree's UPGRADE_SCRIPTS; why it could not, None when it did."""
+    if not clone.can_install_admin:
+        return (
+            f"the shared hivemind service's clone API predates install_admin_script, so {clone.database} "
+            f"(of {clone.template.database}) cannot be upgraded to the tree's schema"
+        )
+    try:
+        hivemind_tavern.run_admin_script(clone, _DATABASE_SETTINGS)
+        for script in UPGRADE_SCRIPTS:
+            with open(os.path.join(hivemind_tavern.SQL_SCRIPTS_DIR, script), encoding="utf-8") as handle:
+                hivemind_tavern.run_admin_script(clone, handle.read())
+            print(f"ran {script} in the clone")
+    except hivemind_tavern.ProviderError as err:
+        return (
+            f"the schema difference from {clone.template.revision} does not allow running on "
+            f"{clone.template.database}: upgrading the clone failed: {err}"
+        )
+    return None
 
 
 def _run_tests(run_url: str, targets: list[str], out: str) -> int:
@@ -98,13 +210,33 @@ def main(out: str, selectors: list[str]) -> int:
             return hivemind_tavern.TESTS_FAILED
     else:
         targets, unresolved = [TESTS], []
-    clone = hivemind_tavern.clone_fixture(STEP)
-    if isinstance(clone, int):
-        return clone
+    if hivemind_tavern.provider_address() is None:
+        print(hivemind_tavern.NO_PROVIDER)
+        return hivemind_tavern.SKIP
     try:
-        rc = _run_tests(clone.url, targets, out)
+        wait = _seed_wait()
+    except ValueError as err:
+        print(err)
+        return hivemind_tavern.UNREPORTED
+    with open(os.path.join(hivemind_tavern.ROOT, PATCHLEVEL_SQL), encoding="utf-8") as handle:
+        patchlevel_sql = handle.read()
+    clone = hivemind_tavern.clone_fixture(STEP, lambda miss: _on_revision_miss(miss, wait, patchlevel_sql))
+    if isinstance(clone, int):
+        if clone == hivemind_tavern.SKIP:
+            print("the finalization suite is required, so a shared hivemind that cannot serve it fails it (see above)")
+            return hivemind_tavern.UNREPORTED
+        return clone
+    upgrade_refused = None
+    try:
+        if clone.template.revision != hivemind_tavern.shared_fixture.revision(patchlevel_sql):
+            upgrade_refused = _upgrade_clone(clone)
+        if upgrade_refused is None:
+            rc = _run_tests(clone.url, targets, out)
     finally:
         hivemind_tavern.drop_clone(clone)
+    if upgrade_refused is not None:
+        print(upgrade_refused)
+        return hivemind_tavern.UNREPORTED
     status = run_status(out, rc, unresolved)
     if status == 0:
         print(f"the finalization equality test passed against {clone.template.database}")

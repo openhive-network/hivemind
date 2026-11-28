@@ -60,8 +60,9 @@
 #
 # install, reinstall, mock-wrapper and api-smoke need the HAF stack (.aidev/test-stack.compose.yml),
 # tavern and finalization the shared hivemind service. A step exiting 77 is skipped, not
-# failed: its precondition is the host environment's (tavern, finalization: no fixture
-# for this tree's schema revision yet); the last line it printed is the reason.
+# failed: its precondition is the host environment's (tavern: no fixture for this tree's
+# schema revision yet; tavern, finalization: no shared hivemind provider configured);
+# the last line it printed is the reason.
 # Reports go to test-results/<suite>/: junit.xml (one case per step) plus
 # unit.xml, api-smoke.xml, tavern-<group>.xml and finalization.xml, one case per test. A step that
 # exits 1 with failures recorded there is reported skipped in junit.xml, pointing

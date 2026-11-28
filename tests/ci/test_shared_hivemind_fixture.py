@@ -23,6 +23,11 @@ REV_B = '0123456789abcdef0123456789abcdef01234567'
 HAF = '2ae98b8225165ce9eebb4f1858b81e50c5a705b3'
 RECIPE_A = '1' * 64
 RECIPE_B = '2' * 64
+UPGRADE_SCRIPTS = (
+    'upgrade/upgrade_table_schema.sql',
+    'upgrade/upgrade_runtime_migration.sql',
+    'postgres_handle_view_changes.sql',
+)
 RT_COMMIT = '1d66314fc8ecd879618a3f220a80cd4671badd80'
 HAFAH_COMMIT = '4eee96d7109cd8d72e7f661c122a5610ac5c2078'
 
@@ -99,6 +104,18 @@ def test_select_template_falls_back_to_the_newest_of_the_revision_only() -> None
     assert fixture.select_template(templates, REV_B, RECIPE_A) == _template(REV_B, RECIPE_B)
     assert fixture.select_template(templates, 'c' * 40, RECIPE_B) is None
     assert fixture.select_template([], REV_A, RECIPE_A) is None
+
+
+def test_upgradable_template_is_the_newest_of_a_revision_the_tree_lists_before_its_own() -> None:
+    rev_c = 'c' * 40
+    patchlevel = _patchlevel(REV_A, REV_B, rev_c)
+    templates = [_template('d' * 40, RECIPE_A), _template(rev_c, RECIPE_A), _template(REV_A, RECIPE_B)]
+    templates += [_template(REV_B, RECIPE_A)]
+
+    assert fixture.earlier_revisions(patchlevel) == [REV_A, REV_B]
+    assert fixture.upgradable_template(templates, patchlevel) == _template(REV_A, RECIPE_B)
+    assert fixture.upgradable_template(templates[:2], patchlevel) is None
+    assert fixture.upgradable_template(templates, _patchlevel(REV_A)) is None
 
 
 def test_fallback_message_names_both_recipes_and_the_request() -> None:
@@ -322,11 +339,21 @@ sql = sys.stdin.read()
 with open(os.environ['FAKE_PSQL_LOG'], 'a') as log:
     log.write(json.dumps({'sql': sql, 'vars': variables}) + '\n')
 if 'health()' in sql:
-    for entry in os.environ.get('FAKE_TEMPLATES', '').split():
+    # FAKE_SEED_TEMPLATE is listed first from the FAKE_SEED_READY_AT-th health() call on.
+    with open(os.environ['FAKE_PSQL_LOG']) as log:
+        health_calls = sum('health()' in json.loads(line)['sql'] for line in log)
+    entries = os.environ.get('FAKE_TEMPLATES', '').split()
+    if os.environ.get('FAKE_SEED_TEMPLATE') and health_calls >= int(os.environ['FAKE_SEED_READY_AT']):
+        entries.insert(0, os.environ['FAKE_SEED_TEMPLATE'])
+    for entry in entries:
         rev, recipe = entry.split(':')
         print(f'{rev} {recipe} hivemind_{rev}_{recipe[:12]}')
+elif 'from hivemind_shared.seed_requests' in sql:
+    print(os.environ.get('FAKE_SEED_STATE', 'pending'))
 elif 'to_regprocedure' in sql:
     print('f' if os.environ.get('FAKE_OLD_API') else 't')
+elif 'install_admin_script' in sql and os.environ.get('FAKE_ADMIN_REFUSES', '\0') in variables['script']:
+    sys.exit('ERROR:  a full resync is required')
 elif 'request_seed' in sql:
     print('pending')
 elif 'clone_run_database' in sql:
@@ -352,6 +379,8 @@ def tree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     shutil.copy(FIXTURE_PY, root / '.aidev' / 'shared-hivemind' / 'shared_fixture.py')
     (root / PATCHLEVEL).parent.mkdir(parents=True)
     (root / PATCHLEVEL).write_text(_patchlevel(REV_A, REV_B))
+    for script in UPGRADE_SCRIPTS:
+        (root / 'hive/db/sql_scripts' / script).write_text(f'-- {script}\n')
     (root / '.aidev' / 'project.yaml').write_text(f'      env:\n        HAF_FIXTURE_COMMIT: "{HAF}"\n')
     (root / '.gitlab-ci.yml').write_text('  SMOKETESTS=(\n    "bridge_api_patterns:api_smoketest_bridge.xml"\n  )\n')
     reload = root / 'scripts' / 'ci' / 'reload-postgrest-functions.sh'
@@ -568,16 +597,144 @@ def test_the_finalization_step_clones_a_database_of_its_own_and_drops_it_when_th
     )
 
 
-def test_the_finalization_step_without_a_fixture_skips_by_name(
+def _admin_scripts(calls: list[dict[str, Any]]) -> list[str]:
+    return [call['vars']['script'] for call in calls if "install_admin_script(:'run'" in call['sql']]
+
+
+def test_the_finalization_step_without_a_fixture_waits_for_the_requested_seed_and_runs_on_it(
+    tree: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recipe = fixture.recipe_of_tree(str(tree), HAF)
+    monkeypatch.setenv('FAKE_TEMPLATES', f'{REV_A}:{RECIPE_A}')
+    monkeypatch.setenv('FAKE_SEED_TEMPLATE', f'{REV_B}:{recipe}')
+    monkeypatch.setenv('FAKE_SEED_READY_AT', '3')
+    monkeypatch.setenv('FAKE_SEED_STATE', 'seeding')
+    monkeypatch.setenv('HIVEMIND_FINALIZATION_SEED_WAIT', '1')
+
+    rc, lines, calls = _run_step(tree, tmp_path / 'out', step='hivemind_finalization.py')
+
+    clones = [call['vars'] for call in calls if 'clone_run_database' in call['sql']]
+    assert f'no hivemind fixture for schema revision {REV_B}; seeding requested' in lines
+    assert any(line.startswith(f'waiting for the seed of schema revision {REV_B} (seeding') for line in lines)
+    assert f'the seed of schema revision {REV_B} is ready: hivemind_{REV_B}_{recipe[:12]}' in lines
+    assert [(clone['rev'], clone['recipe']) for clone in clones] == [(REV_B, recipe)]
+    assert _admin_scripts(calls) == []
+    # The tree holds no tests/finalization: the step ran pytest on the clone, which found no test.
+    assert rc == 2
+    assert lines[-1].endswith('(exit 4)')
+
+
+@pytest.mark.parametrize('seed_state', ['failed', 'pending'])
+def test_the_finalization_step_without_the_seed_runs_on_an_earlier_revision_upgraded_by_the_tree(
+    tree: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, seed_state: str
+) -> None:
+    monkeypatch.setenv('FAKE_TEMPLATES', f'{"d" * 40}:{RECIPE_A} {REV_A}:{RECIPE_B} {REV_A}:{RECIPE_A}')
+    monkeypatch.setenv('FAKE_SEED_STATE', seed_state)
+    monkeypatch.setenv('HIVEMIND_FINALIZATION_SEED_WAIT', '0')
+
+    rc, lines, calls = _run_step(tree, tmp_path / 'out', step='hivemind_finalization.py')
+
+    clones = [call['vars'] for call in calls if 'clone_run_database' in call['sql']]
+    drops = [call['vars'] for call in calls if 'drop_run_database' in call['sql']]
+    if seed_state == 'failed':
+        assert f'the seed of schema revision {REV_B} failed (hivemind_shared.seed_requests)' in lines
+    else:
+        assert f'the seed of schema revision {REV_B} was not ready within 0s (it is pending)' in lines
+    assert (
+        f'advisory: no hivemind fixture for schema revision {REV_B}; using hivemind_{REV_A}_{RECIPE_B[:12]} of '
+        f"schema revision {REV_A}, upgraded with the tree's upgrade scripts"
+    ) in lines
+    assert [(clone['rev'], clone['recipe']) for clone in clones] == [(REV_A, RECIPE_B)]
+    scripts = _admin_scripts(calls)
+    assert 'set jit to false' in scripts[0]
+    assert scripts[1:] == [f'-- {script}\n' for script in UPGRADE_SCRIPTS]
+    assert drops == [{'run': clones[0]['run']}]
+    assert rc == 2
+    assert lines[-1].endswith('(exit 4)')
+
+
+def test_the_finalization_step_fails_naming_why_when_the_upgrade_refuses_the_earlier_revision(
     tree: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv('FAKE_TEMPLATES', f'{REV_A}:{RECIPE_A}')
+    monkeypatch.setenv('FAKE_ADMIN_REFUSES', 'upgrade_table_schema')
+    monkeypatch.setenv('HIVEMIND_FINALIZATION_SEED_WAIT', '0')
+
+    rc, lines, calls = _run_step(tree, tmp_path / 'out', step='hivemind_finalization.py')
+
+    clones = [call['vars'] for call in calls if 'clone_run_database' in call['sql']]
+    drops = [call['vars'] for call in calls if 'drop_run_database' in call['sql']]
+    assert rc == 2
+    assert f'dropped run_{clones[0]["run"]}' in lines
+    assert lines[-1] == (
+        f'the schema difference from {REV_A} does not allow running on hivemind_{REV_A}_{RECIPE_A[:12]}: '
+        'upgrading the clone failed: hivemind:5432/hivemind_shared: ERROR:  a full resync is required'
+    )
+    assert drops == [{'run': clones[0]['run']}]
+    assert not (tmp_path / 'out' / 'finalization-tests.log').exists()
+
+
+@pytest.mark.parametrize(
+    ('templates', 'committed', 'seed'),
+    [
+        # Another branch's revision, which the tree's patch level does not list, never stands in.
+        (f'{"d" * 40}:{RECIPE_A}', True, 'the seed it requested was not ready'),
+        ('', False, 'no seed was requested'),
+    ],
+)
+def test_the_finalization_step_fails_naming_why_without_a_fixture_it_can_run_on(
+    tree: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, templates: str, committed: bool, seed: str
+) -> None:
+    if not committed:
+        (tree / PATCHLEVEL).write_text(_patchlevel(REV_A, REV_B) + '-- an edit\n')
+    monkeypatch.setenv('FAKE_TEMPLATES', templates)
+    monkeypatch.setenv('HIVEMIND_FINALIZATION_SEED_WAIT', '1')
+
+    rc, lines, calls = _run_step(tree, tmp_path / 'out', step='hivemind_finalization.py')
+
+    assert rc == 2
+    assert lines[-1] == (
+        f'no hivemind fixture to run the finalization equality test on: none of schema revision {REV_B} '
+        f'or of a revision its upgrade scripts upgrade from, and {seed}'
+    )
+    assert any(line.startswith('waiting for the seed') for line in lines) == committed
+    assert not any('clone_run_database' in call['sql'] for call in calls)
+
+
+def test_the_finalization_step_fails_on_a_provider_with_the_old_clone_api(
+    tree: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv('FAKE_OLD_API', '1')
+
+    rc, lines, _ = _run_step(tree, tmp_path / 'out', step='hivemind_finalization.py')
+
+    assert rc == 2
+    assert 'predates sync recipes' in lines[-2]
+    assert lines[-1].startswith('the finalization suite is required')
+
+
+def test_the_finalization_step_skips_by_name_only_without_a_provider(
+    tree: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv('AIDEV_EXTERNAL_HIVEMIND_PORT')
 
     rc, lines, calls = _run_step(tree, tmp_path / 'out', step='hivemind_finalization.py')
 
     assert rc == SKIP
-    assert lines[-1].startswith(f'no hivemind fixture for schema revision {REV_B}')
-    assert not any('clone_run_database' in call['sql'] for call in calls)
+    assert 'AIDEV_EXTERNAL_HIVEMIND_HOST/PORT unset' in lines[-1]
+    assert calls == []
+
+
+def test_the_finalization_step_refuses_a_seed_wait_that_is_no_number_of_seconds(
+    tree: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv('HIVEMIND_FINALIZATION_SEED_WAIT', '5m')
+
+    rc, lines, calls = _run_step(tree, tmp_path / 'out', step='hivemind_finalization.py')
+
+    assert rc == 2
+    assert lines[-1] == "HIVEMIND_FINALIZATION_SEED_WAIT must be a whole number of seconds, got '5m'"
+    assert calls == []
 
 
 @pytest.mark.parametrize(

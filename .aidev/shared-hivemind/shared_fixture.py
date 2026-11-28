@@ -91,6 +91,12 @@ def revision(patchlevel_sql: str) -> str | None:
     return found[-1] if found else None
 
 
+def earlier_revisions(patchlevel_sql: str) -> list[str]:
+    """The schema revisions a patch-level script lists before the one it
+    installs: those its upgrade scripts upgrade from."""
+    return _REVISION_RE.findall(patchlevel_sql)[:-1]
+
+
 def haf_fixture_commit(project_yaml: str) -> str | None:
     """The HAF commit project.yaml's shared hivemind seeds on
     (HAF_FIXTURE_COMMIT), or None when it names none."""
@@ -165,9 +171,19 @@ def select_template(templates: Iterable[Template], revision: str, recipe: str) -
     """The template to clone for (`revision`, `recipe`), from `templates` newest
     first: the one seeded for both, else the newest of the revision (synced by
     another recipe, but schema-compatible), else None. A template of any other
-    revision was synced by other indexer/schema code and never stands in."""
+    revision was synced by other indexer/schema code and never stands in here
+    (see upgradable_template)."""
     same_revision = [t for t in templates if t.revision == revision]
     return next((t for t in same_revision if t.recipe == recipe), same_revision[0] if same_revision else None)
+
+
+def upgradable_template(templates: Iterable[Template], patchlevel_sql: str) -> Template | None:
+    """The newest of `templates` (newest first) of a revision `patchlevel_sql`
+    lists before the one it installs, which the tree's upgrade scripts bring to
+    its schema, else None. A template of a revision the tree does not list
+    (another branch's) never stands in."""
+    earlier = set(earlier_revisions(patchlevel_sql))
+    return next((t for t in templates if t.revision in earlier), None)
 
 
 def miss_message(wanted: str, requested: bool, why_not: str = "the checkout has no commit") -> str:
