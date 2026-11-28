@@ -5,8 +5,8 @@
 
 e.g. `copy_haf_image.py hive/haf/testnet sha256:b4e2… hive/hivemind/haf-testnet
 v-haf-bd170b60`. hive/haf's container expiration policy deletes commit tags after
-about a week, so the HAF test stack and the shared hivemind pin these copies
-(see .aidev/README.md, "The HAF test stack").
+about a week, so the HAF test stack, the shared hivemind and the mainnet shape pin
+these copies (see .aidev/README.md, "The HAF test stack" and "The mainnet shape").
 
 The copy is made inside registry.gitlab.syncad.com: every blob is cross-repository
 mounted from SOURCE_REPO (no layer is downloaded), and each manifest, an index's
