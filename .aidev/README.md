@@ -14,7 +14,10 @@ the failure body. `unit` also writes one case per test (`unit.xml`), `api-smoke`
 per call (`api-smoke.xml`), `tavern` one report per tavern group (`tavern-<group>.xml`),
 `finalization` one case per test (`finalization.xml`).
 A step that exits 77 is recorded as skipped, with the last line it printed as the reason:
-its precondition belongs to the host environment, not to the change.
+its precondition belongs to the host environment, not to the change. Which cases skip
+is each step's own: `tavern` skips without a fixture of the tree's schema revision,
+`finalization` only without a shared hivemind provider (see
+[The `finalization` suite](#the-finalization-suite)).
 
 | Step | What |
 |---|---|
@@ -172,7 +175,8 @@ has no rule and blocks unless quarantined.
    file the step prints that no seed was requested, the miss line ends
    `seeding not requested (the tree's schema or sync recipe is uncommitted)`, and the
    fixture is seeded once the change is committed and its gate runs.
-   A missing fixture never fails the gate. The next run after the seed finishes
+   A missing fixture never fails the `tavern` step (the `finalization` suite, which
+   is required, handles it otherwise; see below). The next run after the seed finishes
    (about 15–20 minutes) has it. The seed fetches that commit from GitLab, so it
    succeeds only for a pushed commit whose patch level yields the revision and whose
    recipe is the requested one; otherwise the request is marked `failed` in
@@ -227,9 +231,39 @@ and its ordering mark, feed cache, notifications and valid indexes. Planted defe
 (one recompute with a range dropped and another applied twice, the hive_votes
 ordering without its CLUSTER) share
 the one setup and serial run and must be caught. `finalization-tests.log` ends with
-pytest's `--durations` table. Without a template of the tree's schema revision the suite skips
-as the `tavern` step does. A re-run takes its node ids
+pytest's `--durations` table. A re-run takes its node ids
 (`tests/finalization/<module>.py[::<test>]`).
+
+The suite is required, so unlike the `tavern` step it does not skip without a
+template of the tree's schema revision: the change most likely to break the
+finalization is the one that bumps the revision, which has no seed yet. After
+requesting the seed (step 2 above) it:
+
+1. waits for it: it polls `hivemind_shared.health()` every 30 s, printing
+   `waiting for the seed of schema revision <rev> (<request state>, <n>s left)`, for up
+   to `HIVEMIND_FINALIZATION_SEED_WAIT` seconds (default 420: the test takes
+   1147–1517 s of the 2100 s wall), and runs on the template once it is listed. It
+   stops waiting when the request is marked `failed`, and does not wait when no seed
+   was requested (uncommitted schema or recipe edits). A seed takes 15–20 minutes, so
+   the wait mostly helps a seed already under way;
+2. else takes the newest template of a revision the tree's patch level lists before
+   its own (`shared_fixture.upgradable_template`; another branch's revision never
+   stands in), printing `advisory: no hivemind fixture for schema revision <rev>; using
+   <template> of schema revision <old>, upgraded with the tree's upgrade scripts`, and
+   upgrades the clone as `hive upgrade_schema` does: `install_app.sql`'s database
+   settings (a clone does not copy them), then `upgrade_table_schema.sql`,
+   `upgrade_runtime_migration.sql` and `postgres_handle_view_changes.sql`, each run as
+   `haf_admin` through `install_admin_script`. Only the tables are upgraded: the test
+   loads the finalization SQL it tests from the tree. When a script refuses (a change
+   that needs a resync, such as the account renumbering), the suite fails with `the
+   schema difference from <old> does not allow running on <template>: …`;
+3. else fails with `no hivemind fixture to run the finalization equality test on: …`,
+   naming whether the seed was requested.
+
+Each of these failures exits 2, so the gate counts the suite failed, never passed with
+no test run. A provider whose clone API predates sync recipes fails it the same way.
+The one skip (77) is where the test cannot apply on the host at all: no shared
+hivemind provider configured (`AIDEV_EXTERNAL_HIVEMIND_HOST`/`PORT` unset).
 
 **Adding or refreshing a pattern.** Write the `.tavern.yaml` and a first
 `.pat.json` (or change the SQL), run `aidev test run --slot full`, and read the
@@ -238,7 +272,7 @@ it is right, copy it over the `.pat.json`. Run the slot again: the group's
 `tavern-<group>.xml` must pass. The clone holds CI's data (5M blocks, the mocks,
 sync to 5000024), so patterns produced this way match CI's `e2e_benchmark_on_postgrest`.
 A change that alters synced data gets a fixture only once the commit bumping the
-patch level is pushed. Until then the step skips by name, and CI's sync job is the check.
+patch level is pushed. Until then the `tavern` step skips by name, and CI's sync job is the check.
 
 ### Positive tavern patterns
 

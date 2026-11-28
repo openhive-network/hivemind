@@ -14,7 +14,8 @@ reached at AIDEV_EXTERNAL_HIVEMIND_HOST:AIDEV_EXTERNAL_HIVEMIND_PORT; see
    and recipe (uncommitted schema or recipe edits get no request), and takes the newest template of the revision instead, with
    an advisory: its data is schema-compatible but synced by another recipe.
    With no template of the revision it exits SKIP: a missing fixture is the
-   host environment's, not the change's;
+   host environment's, not the change's (clone_fixture's caller may instead
+   choose a template itself, as .aidev/hivemind_finalization.py does);
 2. clones the template into run_<id> and reloads this tree's PostgREST SQL into
    it (scripts/ci/reload-postgrest-functions.sh, what CI's POSTGREST_ONLY path
    does), so query changes are tested without a re-sync, then has the provider
@@ -69,6 +70,7 @@ import subprocess
 import sys
 import time
 import traceback
+from collections.abc import Callable
 from dataclasses import dataclass
 from types import ModuleType
 from typing import Any
@@ -130,6 +132,18 @@ class Clone:
     database: str
     template: Any
     can_install_admin: bool
+
+
+@dataclass(frozen=True)
+class RevisionMiss:
+    """The provider has no template of the tree's schema revision."""
+
+    #: The provider's clone API.
+    api_url: str
+    revision: str
+    recipe: str
+    #: Whether a seed of (revision, recipe) was requested.
+    requested: bool
 
 
 def smoketest_groups(gitlab_ci: str) -> list[str]:
@@ -201,7 +215,8 @@ def _psql(url: str, sql: str, **variables: str) -> str:
     return proc.stdout.strip()
 
 
-def _templates(api_url: str) -> list[Any]:
+def list_templates(api_url: str) -> list[Any]:
+    """The provider's templates, newest first."""
     rows = _psql(api_url, "select revision || ' ' || recipe || ' ' || template from hivemind_shared.health();")
     return [shared_fixture.Template(*line.split(" ", 2)) for line in rows.splitlines() if line]
 
@@ -257,6 +272,17 @@ def _request_seed(api_url: str, revision: str, recipe: str, haf_commit: str) -> 
     return None
 
 
+def seed_state(api_url: str, revision: str, recipe: str) -> str | None:
+    """The state of the seed request for (`revision`, `recipe`), None when there is none."""
+    state = _psql(
+        api_url,
+        "select state from hivemind_shared.seed_requests where revision = :'rev' and recipe = :'recipe';",
+        rev=revision,
+        recipe=recipe,
+    )
+    return state or None
+
+
 def _reload_sql(run_url: str, log_path: str) -> None:
     with open(log_path, "w") as log:
         proc = subprocess.run(
@@ -273,15 +299,20 @@ def _reload_sql(run_url: str, log_path: str) -> None:
         raise ProviderError(f"reloading the tree's SQL into the clone failed (exit {proc.returncode}); see {log_path}")
 
 
-def _install_admin_scripts(api_url: str, run_id: str) -> None:
+def run_admin_script(clone: Clone, script: str) -> None:
+    """Run the SQL `script` in `clone` as haf_admin, through the provider. Raises ProviderError when it fails."""
+    _psql(
+        clone.api_url,
+        "select hivemind_shared.install_admin_script(:'run', :'script');",
+        run=clone.run_id,
+        script=script,
+    )
+
+
+def _install_admin_scripts(clone: Clone) -> None:
     for script in ADMIN_SQL_SCRIPTS:
         with open(os.path.join(SQL_SCRIPTS_DIR, script), encoding="utf-8") as handle:
-            _psql(
-                api_url,
-                "select hivemind_shared.install_admin_script(:'run', :'script');",
-                run=run_id,
-                script=handle.read(),
-            )
+            run_admin_script(clone, handle.read())
         print(f"installed {script} into the clone")
 
 
@@ -384,9 +415,21 @@ def _serve_and_test(run_url: str, out: str, selected: dict[str, list[str]], skip
     return exits
 
 
-def clone_fixture(run_prefix: str) -> Clone | int:
+def provider_address() -> tuple[str, str] | None:
+    """The shared hivemind service's host and port, None when the host has none configured."""
+    host = os.environ.get("AIDEV_EXTERNAL_HIVEMIND_HOST")
+    port = os.environ.get("AIDEV_EXTERNAL_HIVEMIND_PORT")
+    return (host, port) if host and port else None
+
+
+NO_PROVIDER = "no shared hivemind service: AIDEV_EXTERNAL_HIVEMIND_HOST/PORT unset (sandbox.external hivemind)"
+
+
+def clone_fixture(run_prefix: str, on_revision_miss: Callable[[RevisionMiss], Any | int] | None = None) -> Clone | int:
     """A clone of the shared hivemind's template for this tree, run id `run_prefix`-…, or the exit status
-    (SKIP, UNREPORTED) to end the step with, its reason printed: steps 1 and 2 of the module docstring."""
+    (SKIP, UNREPORTED) to end the step with, its reason printed: steps 1 and 2 of the module docstring.
+    On a revision miss `on_revision_miss`, when given, returns the template to clone instead of SKIP, or
+    the exit status, its reason printed."""
     with open(os.path.join(ROOT, shared_fixture.PATCHLEVEL_SQL), encoding="utf-8") as handle:
         revision = shared_fixture.revision(handle.read())
     if revision is None:
@@ -402,11 +445,11 @@ def clone_fixture(run_prefix: str) -> Clone | int:
     except shared_fixture.RecipeError as err:
         print(f"no sync recipe: {err}")
         return UNREPORTED
-    host = os.environ.get("AIDEV_EXTERNAL_HIVEMIND_HOST")
-    port = os.environ.get("AIDEV_EXTERNAL_HIVEMIND_PORT")
-    if not host or not port:
-        print("no shared hivemind service: AIDEV_EXTERNAL_HIVEMIND_HOST/PORT unset (sandbox.external hivemind)")
+    address = provider_address()
+    if address is None:
+        print(NO_PROVIDER)
         return SKIP
+    host, port = address
 
     api_url = f"postgresql://hivemind_shared_consumer@{host}:{port}/hivemind_shared"
     # serve.sh installs admin.sql only when the provider starts.
@@ -416,7 +459,7 @@ def clone_fixture(run_prefix: str) -> Clone | int:
     can_install_admin = (
         _psql(api_url, "select to_regprocedure('hivemind_shared.install_admin_script(text, text)') is not null;") == "t"
     )
-    templates = _templates(api_url)
+    templates = list_templates(api_url)
     listed = ", ".join(f"{t.revision}/{t.recipe[:12]}" for t in templates) or "none"
     print(f"schema revision {revision}, sync recipe {recipe}; templates: {listed}")
     template = shared_fixture.select_template(templates, revision, recipe)
@@ -426,15 +469,20 @@ def clone_fixture(run_prefix: str) -> Clone | int:
         why_not = unrequested or ""
         if template is None:
             print(shared_fixture.miss_message(revision, requested=requested, why_not=why_not))
-            return SKIP
-        print(shared_fixture.fallback_message(template, recipe, requested=requested, why_not=why_not))
+            if on_revision_miss is None:
+                return SKIP
+            template = on_revision_miss(RevisionMiss(api_url, revision, recipe, requested))
+            if isinstance(template, int):
+                return template
+        else:
+            print(shared_fixture.fallback_message(template, recipe, requested=requested, why_not=why_not))
 
     run_id = shared_fixture.new_run_id(run_prefix)
     database = _psql(
         api_url,
         "select hivemind_shared.clone_run_database(:'run', :'rev', :'recipe');",
         run=run_id,
-        rev=revision,
+        rev=template.revision,
         recipe=template.recipe,
     )
     print(f"cloned {template.database} into {database}")
@@ -476,7 +524,7 @@ def main(out: str, selectors: list[str]) -> int:
     try:
         _reload_sql(clone.url, os.path.join(out, "tavern-reload.log"))
         if clone.can_install_admin:
-            _install_admin_scripts(clone.api_url, clone.run_id)
+            _install_admin_scripts(clone)
         else:
             print(
                 "the shared hivemind service's clone API predates install_admin_script; it installs it on its "
