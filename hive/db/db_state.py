@@ -169,6 +169,17 @@ class DbState:
     # votes was the API's largest source of heap reads. Votes older than about a week
     # no longer change, so the order outlives the sync.
     _VOTES_ORDER_INDEX = 'hive_votes_post_id_voter_id_idx'
+    # The ordering session's floor for maintenance_work_mem and
+    # max_parallel_maintenance_workers; a server setting above it is kept. CLUSTER
+    # sorts the whole table in maintenance_work_mem: when its sorted runs (each about
+    # that size) outnumber what the memory merges at once (one per 272kB of it), the
+    # merge takes another pass over the table, as PostgreSQL's default 64MB does on
+    # mainnet's 1.2 billion votes. A parallel index build gives each participant 32MB
+    # of it at least, so 64MB also leaves the order index build, and CLUSTER's rebuild
+    # of the table's indexes, one worker whatever max_parallel_maintenance_workers says.
+    _VOTES_ORDER_MEMORY_FRACTION = 16
+    _VOTES_ORDER_MAX_MEMORY_MB = 8192
+    _VOTES_ORDER_WORKERS = 8
 
     # The full recompute splits the post ids into this many ranges per connection, so
     # that a connection finishing a sparse range early takes another.
@@ -448,7 +459,8 @@ class DbState:
         each row's xmin, so a BM25 build running beside it does not keep the
         vacuum from freezing the rows or marking their pages all-visible. CLUSTER
         writes the table once; a parallel sort into a copy that is then copied back
-        writes it twice and measured slower.
+        writes it twice and measured slower. The build, CLUSTER and the vacuum run
+        with the session's maintenance settings raised to the ordering's floor.
         """
         table = f'{SCHEMA_NAME}.hive_votes'
         with AutoDbDisposer(db, 'order_hive_votes') as db_mgr:
@@ -468,6 +480,7 @@ WHERE ic.table_name = '{table}' AND ic.index_constraint_name = '{cls._VOTES_ORDE
                 return
 
             log.info("[MASSIVE] Ordering %s by %s", table, cls._VOTES_ORDER_INDEX)
+            cls._raise_votes_order_maintenance_settings(db_mgr.db)
             time_start = perf_counter()
             cls._retry_ddl(
                 lambda: db_mgr.db.query_no_return(row._mapping['command']), f"build {cls._VOTES_ORDER_INDEX}"
@@ -506,6 +519,24 @@ FROM pg_class WHERE oid = '{table}'::regclass
                 state['max_parallel_maintenance_workers'],
                 state['max_parallel_workers'],
             )
+
+    @classmethod
+    def _raise_votes_order_maintenance_settings(cls, db: Db) -> None:
+        """Raise the session's maintenance settings to the ordering's floor; a higher server value stays."""
+        memory = f'{min(int(get_memory_amount() / cls._VOTES_ORDER_MEMORY_FRACTION), cls._VOTES_ORDER_MAX_MEMORY_MB)}MB'
+        db.query_no_return(
+            """
+SELECT set_config('maintenance_work_mem',
+                  CASE WHEN pg_size_bytes(current_setting('maintenance_work_mem')) < pg_size_bytes(:memory)
+                       THEN :memory ELSE current_setting('maintenance_work_mem') END,
+                  FALSE),
+       set_config('max_parallel_maintenance_workers',
+                  GREATEST(current_setting('max_parallel_maintenance_workers')::INT, :workers)::TEXT,
+                  FALSE)
+""",
+            memory=memory,
+            workers=cls._VOTES_ORDER_WORKERS,
+        )
 
     @classmethod
     def _order_and_restore_hive_votes(cls, db: Db, full_table_name: str) -> None:

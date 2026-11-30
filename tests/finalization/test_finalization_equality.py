@@ -50,6 +50,9 @@ unmarked; a BM25 index built before the batch and missing its writes finds other
 posts. They share the module's one setup and serial run, so the whole module
 fits one suite wall on a loaded host.
 
+The ordering's session raises maintenance_work_mem and max_parallel_maintenance_workers
+to the ordering's floor, and keeps the server's values where they are higher.
+
 Unlike a real initial sync, hive_votes and hive_posts keep their indexes through
 the run (putting hive_votes back in insertion order drops and rebuilds its own). With
 neither variable set every test is skipped.
@@ -688,3 +691,27 @@ def test_a_rescore_left_to_live_sync_gives_the_notifications_of_a_finalization_t
         assert finalization.differing_rows('hive_notification_cache') == restaled, 'the rescore ran a second time'
     finally:
         finalization.run('DELETE FROM hivemind_app._reputation_rescore_pending')
+
+
+@pytest.mark.parametrize(
+    ('server', 'session'),
+    [
+        pytest.param(('64MB', '2'), ('4GB', '8'), id='below the floor'),
+        pytest.param(('16GB', '12'), ('16GB', '12'), id='above the floor'),
+    ],
+)
+def test_the_ordering_raises_its_sessions_maintenance_settings_to_its_floor_and_keeps_higher_ones(
+    server: tuple[str, str], session: tuple[str, str]
+) -> None:
+    assert _URL is not None
+    db = Db(_URL, 'finalization_equality_order_settings')
+    try:
+        db.query_no_return(f"SET maintenance_work_mem = '{server[0]}'")
+        db.query_no_return(f'SET max_parallel_maintenance_workers = {server[1]}')
+        with patch('hive.db.db_state.get_memory_amount', lambda: 65536.0):
+            DbState._raise_votes_order_maintenance_settings(db)
+
+        settings = (db.query_one('SHOW maintenance_work_mem'), db.query_one('SHOW max_parallel_maintenance_workers'))
+        assert settings == session
+    finally:
+        db.close()

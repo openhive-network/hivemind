@@ -21,6 +21,11 @@ does three things before it restores that table's other indexes
 3. It runs `VACUUM (FREEZE, ANALYZE)` on the table, to set the visibility map and collect
    statistics.
 
+Before step 1 the thread's session raises `maintenance_work_mem` to at least
+min(RAM/16, 8 GB) and `max_parallel_maintenance_workers` to at least 8, keeping a server
+value that is higher (`DbState._raise_votes_order_maintenance_settings`). See "Maintenance
+settings" below.
+
 The restore that follows skips the index from step 1, because it already exists. The other
 tables restore their indexes in parallel threads, so they don't wait for this step. Hivemind
 builds the BM25 index on another thread at the same time, whether the restore goes straight
@@ -81,6 +86,21 @@ checkpoint:
 |---|---|---|
 | container capped at 1.5 GB, `shared_buffers` 256 MB | 228.5 s | 259.9 s |
 | table cached, `shared_buffers` 8 GB | 148.8 s | 165.0 s |
+
+## Maintenance settings
+
+`CLUSTER` sorts the whole heap in `maintenance_work_mem`. PostgreSQL's default of 64 MB makes
+that sort take a second merge pass over mainnet's 1.2 billion votes. It also leaves a
+parallel index build one worker, since each participant gets at least 32 MB. The ordering's
+session therefore raises `maintenance_work_mem` to min(RAM/16, 8 GB) and
+`max_parallel_maintenance_workers` to 8 when the server's values are lower. The
+`max_parallel_workers` pool shared with the other apps still bounds the workers it launches.
+
+`docs/measurements/hive-votes-ordering/` measures this against the unchanged `CLUSTER` on
+the same 40 M synthetic votes. Against a two-pass sort it shortens the step by about 40%.
+Where one pass is already enough, `CLUSTER` is about 8–29% shorter, through the parallel
+rebuild of the table's indexes. Rebuilding the primary key and unique constraint is about a
+third of `CLUSTER`.
 
 ## Existing nodes
 
