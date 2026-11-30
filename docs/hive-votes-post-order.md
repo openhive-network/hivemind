@@ -31,7 +31,7 @@ so the vacuum freezes them and marks their pages all-visible beside it.
 The sync log reports the step's added time:
 
 ```
-[MASSIVE] Ordered hivemind_app.hive_votes by post_id in <s> (index build <s>, CLUSTER <s>, VACUUM <s>); <n> of <m> pages all-visible
+[MASSIVE] Ordered hivemind_app.hive_votes by post_id in <s> (index build <s>, CLUSTER <s>, VACUUM <s>); <n> of <m> pages all-visible; maintenance_work_mem <v>, max_parallel_maintenance_workers <n>, max_parallel_workers <n>
 ```
 
 If the vacuum cannot mark the pages all-visible (another app's snapshot is older than the
