@@ -16,7 +16,7 @@ finalization runs:
   into the index phase: the index phase every entry runs
   (ensure_indexes_are_enabled with hive_posts' indexes deferred and the BM25
   build), which CLUSTERs hive_votes in post order and vacuums it beside the BM25
-  build, then the recompute over post id ranges on several connections. Entered
+  build (itself after a frozen vacuum of hive_post_data), then the recompute over post id ranges on several connections. Entered
   from live or at --test-max-block, the batch comes before the index phase;
   entered from MASSIVE_WITH_INDEXES, after it, so the BM25 index takes its writes.
 
@@ -334,6 +334,7 @@ class _Finalization:
             _indexes_were_enabled=False,
             _indexes_were_disabled=True,
             _deferred_index_tables=[],
+            _post_data_frozen=False,
         )
 
     @staticmethod

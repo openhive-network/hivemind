@@ -8,7 +8,8 @@ is still absorbed by a vacuum of hive_post_data and a second build; a second
 error still fails finalization before its completion marker.
 
 The build starts once the hive_posts recompute has committed, so its snapshot
-does not keep the row versions the recompute replaced (#485).
+does not keep the row versions the recompute replaced (#485), and after a
+frozen vacuum of hive_post_data (#548); without an error no other vacuum runs.
 """
 
 import time
@@ -27,6 +28,7 @@ Call = tuple[Any, ...]
 TOAST_ERROR = "missing chunk number 0 for toast value 126192046 in pg_toast_40738"
 TOAST_AUTOVACUUM_OFF = ('alter', 'ALTER TABLE hivemind_app.hive_post_data SET (toast.autovacuum_enabled = off)')
 TOAST_AUTOVACUUM_RESET = ('alter', 'ALTER TABLE hivemind_app.hive_post_data RESET (toast.autovacuum_enabled)')
+FREEZE = ('vacuum', 'VACUUM (FREEZE, VERBOSE, ANALYZE) hivemind_app.hive_post_data')
 
 
 class _FakeBuildDb:
@@ -83,8 +85,9 @@ def _run(
     def recorder(name: str) -> staticmethod[..., None]:
         return staticmethod(lambda *a, **kw: calls.append((name,)))
 
-    def fake_vacuum(db: Any, name: str, sql: str) -> None:
+    def fake_vacuum(db: Any, name: str, sql: str) -> bool:
         calls.append(('vacuum', sql))
+        return True
 
     def fake_marker(db: Any, preconds: bool, first: int, last: int) -> None:
         calls.append(('marker', preconds, first, last))
@@ -107,6 +110,7 @@ def _run(
     with (
         patch.multiple(DbState, db=MagicMock(return_value=MagicMock()), **stubs),
         patch.object(DbState, '_run_vacuum', staticmethod(fake_vacuum)),
+        patch.object(DbState, '_post_data_frozen', False),
         patch.object(DbState, '_finalize_completion_marker', staticmethod(fake_marker)),
         patch('hive.db.db_state.AutoDbDisposer', disposer),
         patch('hive.db.schema.pg_search_available', True),
@@ -126,6 +130,7 @@ def test_one_toast_error_is_absorbed_and_marker_commits_once(massive_sync_precon
     assert completed is True
     bm25 = [c for c in calls if c[0] in ('alter', 'create_bm25', 'vacuum')]
     assert bm25 == [
+        FREEZE,
         TOAST_AUTOVACUUM_OFF,
         ('create_bm25',),
         ('vacuum', 'VACUUM hivemind_app.hive_post_data'),
@@ -153,6 +158,7 @@ def test_build_without_error_runs_once_without_vacuum(massive_sync_preconditions
 
     assert completed is True
     assert [c for c in calls if c[0] in ('alter', 'create_bm25', 'vacuum')] == [
+        FREEZE,
         TOAST_AUTOVACUUM_OFF,
         ('create_bm25',),
         TOAST_AUTOVACUUM_RESET,
