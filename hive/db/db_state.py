@@ -78,6 +78,7 @@ class DbState:
     _initial_sync: bool | None = None  # Cached: True until the first finalization commits last_completed_block
     _deferred_index_tables: list[str] = []  # Tables whose registered indexes wait for finalization's recompute
     _visibility_watch: VisibilityWatch | None = None
+    _post_data_frozen = False  # hive_post_data vacuumed with FREEZE since its last massive write without indexes
 
     # Tables that have registered indexes (via register_indexes.sql)
     _TABLES_WITH_REGISTERED_INDEXES = [
@@ -136,6 +137,12 @@ class DbState:
     # separately, #450) fails the same way; a plain VACUUM prunes it, and the
     # build is retried once after it.
     _BM25_BUILD_ATTEMPTS = 2
+
+    # The BM25 build waits for a VACUUM (FREEZE) of hive_post_data. On a table
+    # massive sync has just written, the build's heap scan otherwise sets the
+    # hint bits of every row (61 GB at mainnet scale) while the table's own
+    # vacuum rewrites the same pages: 4765s against 922s on the frozen table (#548).
+    _POST_DATA_TABLE = f'{SCHEMA_NAME}.hive_post_data'
 
     # During massive sync, autovacuum on hive_post_data races the flush
     # statement's toast reads of post bodies (missing/unexpected-chunk failures,
@@ -504,6 +511,8 @@ WHERE ic.table_name = '{table}' AND ic.index_constraint_name = '{cls._VOTES_ORDE
         phase, dropped explicitly in ensure_indexes_are_disabled.
 
         Skipped when pg_search extension is not available or the index exists.
+        Otherwise the build starts after hive_post_data's frozen vacuum
+        (_freeze_post_data), on the same task.
         """
         from hive.db.schema import pg_search_available
 
@@ -511,11 +520,12 @@ WHERE ic.table_name = '{table}' AND ic.index_constraint_name = '{cls._VOTES_ORDE
             log.info("[MASSIVE] Skipping BM25 index creation (pg_search not available)")
             return
 
-        table = f"{SCHEMA_NAME}.hive_post_data"
+        table = cls._POST_DATA_TABLE
         with AutoDbDisposer(db, 'restore_bm25') as db_mgr:
             if db_mgr.db.query_one(f"SELECT to_regclass('{SCHEMA_NAME}.hive_post_data_bm25_idx') IS NOT NULL"):
                 log.info("[MASSIVE] BM25 index already exists")
                 return
+            cls._freeze_post_data(db)
             # Taking the toast table's ShareUpdateExclusiveLock cancels a toast
             # autovacuum already running; none starts again until the RESET.
             # A crash in between leaves the option set, and the next start's
@@ -525,6 +535,23 @@ WHERE ic.table_name = '{table}' AND ic.index_constraint_name = '{cls._VOTES_ORDE
                 cls._build_bm25_index(db, db_mgr.db, table)
             finally:
                 db_mgr.db.query_no_return(f"ALTER TABLE {table} RESET (toast.autovacuum_enabled)")
+
+    @classmethod
+    def _freeze_post_data(cls, db: Db) -> None:
+        """VACUUM (FREEZE, ANALYZE) hive_post_data unless done since its last massive write.
+
+        A vacuum skipped for want of a connection (_run_vacuum) leaves the table
+        unmarked, and what follows runs on the unvacuumed table.
+        """
+        table = cls._POST_DATA_TABLE
+        if cls._post_data_frozen:
+            log.info("[MASSIVE] %s already vacuumed and frozen", table)
+            return
+        log.info("[MASSIVE] Vacuuming %s (FREEZE, ANALYZE): started", table)
+        time_start = perf_counter()
+        if cls._run_vacuum(db, "post_data_freeze", f"VACUUM (FREEZE, VERBOSE, ANALYZE) {table}"):
+            cls._post_data_frozen = True
+            log.info("[MASSIVE] Vacuumed %s (FREEZE, ANALYZE) in %.4fs", table, perf_counter() - time_start)
 
     @classmethod
     def _build_bm25_index(cls, db: Db, build_db: Db, table: str) -> None:
@@ -584,8 +611,8 @@ WHERE ic.table_name = '{table}' AND ic.index_constraint_name = '{cls._VOTES_ORDE
 
         With `order_votes`, hive_votes is rewritten in post order first, on the
         thread that then restores its indexes. With `build_search_index`,
-        hive_post_data's BM25 index is built on a thread of its own; without it,
-        the fills phase builds the index.
+        hive_post_data is vacuumed and frozen, then its BM25 index built, on a
+        thread of its own; without it, the fills phase builds the index.
         """
         cls._ensure_tables_exist(cls._TABLES_WITH_REGISTERED_INDEXES)
         start_time = FOSM.start()
@@ -750,6 +777,7 @@ WHERE ic.table_name = '{table}' AND ic.index_constraint_name = '{cls._VOTES_ORDE
             cls.db().query_no_return("DROP INDEX IF EXISTS hivemind_app.hive_post_data_bm25_idx")
 
         cls.disable_autovacuum_for_massive_sync()
+        cls._post_data_frozen = False
 
         cls._deferred_index_tables = []
         cls._indexes_were_disabled = True
@@ -1510,19 +1538,28 @@ WHERE ic.table_name = '{table}' AND ic.index_constraint_name = '{cls._VOTES_ORDE
         return due
 
     @classmethod
-    def vacuum_tables_in_threads(cls, plain=(), frozen=(), compacted=()) -> None:
+    def vacuum_tables_in_threads(
+        cls,
+        plain: Sequence[str] = (),
+        frozen: Sequence[str] = (),
+        compacted: Sequence[str] = (),
+        tasks: Sequence[tuple[str, Callable[..., Any], Sequence[Any]]] = (),
+    ) -> None:
         """Vacuum each table once, in parallel, with ANALYZE: plain for `plain`, FREEZE for `frozen`, FULL for `compacted`.
+
+        `tasks`, vacuums of their own as (description, method, args), start first in the same pool.
 
         FULL rewrites the table under ACCESS EXCLUSIVE (over an hour for the largest
         tables at full scale) and discards its freeze and visibility map, so a
         compacted table needs a frozen vacuum after its last write.
         """
 
-        def vacuum_table(table, options, db) -> None:
+        def vacuum_table(table: str, options: str, db: Db) -> None:
             log.info(f"Vacuuming table {table} ({options})")
             cls._run_vacuum(db, "vacuum", f"VACUUM ({options}) {table}")
 
-        methods = [('VACUUM ' + table, vacuum_table, [table, "VERBOSE, ANALYZE", cls.db()]) for table in plain]
+        methods = list(tasks)
+        methods += [('VACUUM ' + table, vacuum_table, [table, "VERBOSE, ANALYZE", cls.db()]) for table in plain]
         methods += [
             ('VACUUM ' + table, vacuum_table, [table, "FREEZE, VERBOSE, ANALYZE", cls.db()]) for table in frozen
         ]
@@ -1533,8 +1570,10 @@ WHERE ic.table_name = '{table}' AND ic.index_constraint_name = '{cls._VOTES_ORDE
         cls.process_tasks_in_threads("Requesting vacuum on hivemind tables", methods, max_workers=cls.vacuum_workers)
 
     @classmethod
-    def _run_vacuum(cls, db: Db, name: str, sql: str) -> None:
+    def _run_vacuum(cls, db: Db, name: str, sql: str) -> bool:
         """Run a VACUUM statement on a connection of its own; skip it when no connection can be opened.
+
+        Returns whether the statement ran.
 
         The database is shared with other HAF apps, so its connection slots may be
         exhausted (too many clients, slots reserved for superusers). A vacuum only
@@ -1548,7 +1587,7 @@ WHERE ic.table_name = '{table}' AND ic.index_constraint_name = '{cls._VOTES_ORDE
             except psycopg2.OperationalError as exc:
                 if attempt == cls._VACUUM_CONNECT_ATTEMPTS:
                     log.warning("Skipping %s: no connection after %d attempts: %s", sql, attempt, exc)
-                    return
+                    return False
                 log.warning(
                     "Cannot connect for %s (attempt %d/%d): %s; retrying after backoff",
                     sql,
@@ -1559,6 +1598,7 @@ WHERE ic.table_name = '{table}' AND ic.index_constraint_name = '{cls._VOTES_ORDE
                 sleep(cls._VACUUM_CONNECT_BACKOFF_SECONDS * attempt)
         with disposer as db_mgr:
             db_mgr.db.query_no_return_autocommit(sql)
+        return True
 
     @classmethod
     def start_visibility_watch(cls) -> None:
@@ -1604,6 +1644,9 @@ WHERE ic.table_name = '{table}' AND ic.index_constraint_name = '{cls._VOTES_ORDE
         the sync (HAF queues no freeze for hive_post_data or hive_permlink_data,
         which have no registered indexes). The tables it writes get a plain
         vacuum so its updates reuse the freed space; they are frozen after it.
+        hive_post_data is frozen first, on a task of its own (_freeze_post_data),
+        not again when the index phase's BM25 build froze it already, and a BM25
+        build in finalization's fills then does not vacuum it again.
         """
         log.info("Requesting vacuum on hivemind tables")
         sql = f"""
@@ -1614,9 +1657,12 @@ WHERE table_schema = '{SCHEMA_NAME}' AND table_type = 'BASE TABLE'
         rows = cls.db().query_all(sql)
         tables = [row._mapping["table_name"] for row in rows]
         written = cls._finalization_written_tables()
+        post_data = cls._POST_DATA_TABLE
 
         cls.vacuum_tables_in_threads(
-            plain=[t for t in tables if t in written], frozen=[t for t in tables if t not in written]
+            plain=[t for t in tables if t in written],
+            frozen=[t for t in tables if t not in written and t != post_data],
+            tasks=[('VACUUM ' + post_data, cls._freeze_post_data, [cls.db()])] if post_data in tables else [],
         )
 
     @classmethod

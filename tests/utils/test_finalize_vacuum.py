@@ -41,6 +41,7 @@ def _initial_finalization_vacuums() -> list[tuple[str, str]]:
     with (
         patch.object(DbState, 'db', staticmethod(lambda: db)),
         patch.object(DbState, 'process_tasks_in_threads', staticmethod(run_vacuums_only)),
+        patch.object(DbState, '_post_data_frozen', False),
         patch.multiple(
             DbState,
             _reputation_rescore_pending=staticmethod(lambda *a: False),
