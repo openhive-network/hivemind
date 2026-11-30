@@ -100,7 +100,9 @@ sandbox:
 # candidate into an empty HAF testnet database and a PostgREST JSON-RPC smoke
 # test. `full` adds CI's tavern pattern suites against a clone of the shared
 # synced hivemind (skipped, named, while no fixture matches the tree's schema
-# revision), and `aidev db shape check` on the mainnet shape `performance.shape`
+# revision), the finalization equality test on a small fixture (and, for a change
+# to the finalization, on a clone of the shared hivemind; `not applicable`
+# otherwise), and `aidev db shape check` on the mainnet shape `performance.shape`
 # pins (db_shape: host-side, it drives the host's Docker; `not applicable` when
 # the diff cannot move a declared plan); see .aidev/README.md.
 #
@@ -136,11 +138,14 @@ verification:
       # Each suite's wall is declared, sized for a loaded host: on session24 the tavern
       # groups alone ran past a 15-minute wall (rest_api_equivalence at 79 % after 6 min,
       # 43 s on steem-3). A suite after `checks` gets only what the activity has left,
-      # so the finalization equality test, which takes about as long again, is
-      # `concurrent` to get a wall of its own.
+      # so the finalization equality test on the 5M fixture, which takes about as long
+      # again when a change makes it run, is `concurrent` to get a wall of its own.
+      #
+      # `checks` runs the equality test on the small fixture (finalization-small) for every
+      # change, in the stack's hivemind after api-smoke: the test's own rows, in seconds.
       - name: checks
         adapter: command
-        args: [".aidev/run-checks.sh", "full", "unit", "ruff", "install", "reinstall", "mock-wrapper", "api-smoke", "tavern"]
+        args: [".aidev/run-checks.sh", "full", "unit", "ruff", "install", "reinstall", "mock-wrapper", "api-smoke", "finalization-small", "tavern"]
         artifacts: ["test-results/full/"]
         honor_quarantine: true
         timeout: 1800
@@ -161,8 +166,33 @@ verification:
             match: "^api-smoke::"
             file_pattern: "^api-smoke$"
             ids: ["--rerun", "{ids}"]
-      # The finalization equality suite (tests/finalization/, .aidev/hivemind_finalization.py) is off until hivemind#549 makes it cheap:
-      # it ran about four 5M-fixture finalizations, about 1 h per full slot, and pushed run_full_tests past the 7200 s pull deadline (#548).
+          - classify: true
+            match: "^tests/finalization/[^/]+\\.py::"
+            file_pattern: "^tests/finalization/(test_[^/]*|[^/]*_test)\\.py$"
+            ids: ["--rerun", "{ids}"]
+            files: ["--rerun", "{files}"]
+      # The equality test on the 5M fixture: beside `checks`, from the slot's start, on a
+      # clone of the shared hivemind of its own (.aidev/hivemind_finalization.py), which it
+      # writes nothing another suite reads. About four full finalizations at that scale,
+      # so it runs only for a change to the finalization (FINALIZATION_INPUTS in
+      # .aidev/run-checks.sh); for any other it runs nothing and passes as the case
+      # finalization-not-applicable.
+      - name: finalization
+        adapter: command
+        args: [".aidev/run-checks.sh", "full-finalization", "finalization"]
+        artifacts: ["test-results/full-finalization/"]
+        honor_quarantine: true
+        concurrent: true
+        timeout: 2100
+        rerun:
+          - classify: true
+            match: "^tests/finalization/[^/]+\\.py::"
+            file_pattern: "^tests/finalization/(test_[^/]*|[^/]*_test)\\.py$"
+            ids: ["--rerun", "{ids}"]
+            files: ["--rerun", "{files}"]
+            # No repeat-new-tests: one run of the equality test takes about 27 min, far
+            # past a repeat's limit, and `checks` repeats its cases on the small fixture.
+            repeat: 1
       # After `checks`, which creates test-results/ (`--report` writes no directory).
       - name: db_shape
         adapter: command

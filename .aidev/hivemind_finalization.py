@@ -12,7 +12,9 @@ sync recipe, a seed request on a miss), runs the test there, writing
 OUT_DIR/finalization.xml and pytest's output, its --durations table last, to
 OUT_DIR/finalization-tests.log, and drops the clone, also
 when the run fails. The PostgREST SQL is not reloaded: the test reads none of it,
-and loads the finalization SQL it tests from this tree itself.
+and loads the finalization SQL it tests from this tree itself. .aidev/run-checks.sh
+runs this step only for a change to the finalization (FINALIZATION_INPUTS); its
+finalization-small step runs the test on the small fixture for every change.
 
 With SELECTORs only the tests they name run (a re-run, .aidev/run-checks.sh
 --rerun): each is a node id `tests/finalization/<module>.py[::<test>]`, run as

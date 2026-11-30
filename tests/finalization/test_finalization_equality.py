@@ -1,8 +1,15 @@
 """Guard the parallel post-sync finalization against the serial one, on a synced database.
 
-On a disposable copy of a synced hivemind (the tavern step's clone of the shared
-fixture: HAF 5M + CI's mocks + a hivemind sync), named by HIVEMIND_FINALIZATION_DB_URL,
-the finalization's inputs are first put back into the state a massive sync leaves
+The database is either of two, each disposable:
+
+- the small fixture, named by HIVEMIND_FINALIZATION_SMALL_DB_URL: a database with
+  hivemind installed and nothing synced (the test stack's HAF testnet), which the
+  module first fills with small_fixture.sql's few thousand posts and votes, built
+  to cover the cases below, and leaves with nothing synced again;
+- a copy of a synced hivemind (the tavern step's clone of the shared fixture: HAF
+  5M + CI's mocks + a hivemind sync), named by HIVEMIND_FINALIZATION_DB_URL.
+
+On it the finalization's inputs are first put back into the state a massive sync leaves
 them in: hive_votes in insertion order without its ordering mark, the posts' vote
 aggregates and `children` stale, no feed cache, no vote notifications and no BM25
 index, and the post data of a last massive batch not yet written (the newest
@@ -44,8 +51,11 @@ posts. They share the module's one setup and serial run, so the whole module
 fits one suite wall on a loaded host.
 
 Unlike a real initial sync, hive_votes and hive_posts keep their indexes through
-the run (putting hive_votes back in insertion order drops and rebuilds its own). Without HIVEMIND_FINALIZATION_DB_URL every test is skipped.
+the run (putting hive_votes back in insertion order drops and rebuilds its own). With
+neither variable set every test is skipped.
 
+  HIVEMIND_FINALIZATION_SMALL_DB_URL=postgresql://hivemind@<host>/haf_block_log \\
+      python3 -m pytest tests/finalization/test_finalization_equality.py
   HIVEMIND_FINALIZATION_DB_URL=postgresql://hivemind@<host>/<clone> \\
       python3 -m pytest tests/finalization/test_finalization_equality.py
 """
@@ -67,12 +77,28 @@ from hive.db.adapter import Db
 from hive.db.db_state import DbState
 from hive.db.schema import bm25_index_sql
 
-_URL_VARIABLE = 'HIVEMIND_FINALIZATION_DB_URL'
-_URL = os.environ.get(_URL_VARIABLE)
+_SMALL_URL = os.environ.get('HIVEMIND_FINALIZATION_SMALL_DB_URL')
+_URL = _SMALL_URL or os.environ.get('HIVEMIND_FINALIZATION_DB_URL')
 
-pytestmark = pytest.mark.skipif(not _URL, reason=f'{_URL_VARIABLE} names no disposable synced hivemind database')
+pytestmark = pytest.mark.skipif(
+    not _URL,
+    reason='neither HIVEMIND_FINALIZATION_SMALL_DB_URL nor HIVEMIND_FINALIZATION_DB_URL names a disposable database',
+)
 
 _SQL_SCRIPTS = Path(__file__).resolve().parents[2] / 'hive' / 'db' / 'sql_scripts'
+_SMALL_FIXTURE = Path(__file__).resolve().with_name('small_fixture.sql')
+_SMALL_FIXTURE_DROP = Path(__file__).resolve().with_name('small_fixture_drop.sql')
+# What small_fixture.sql and the finalization change besides rows, saved before the fixture is built
+# and put back after the module.
+_SMALL_FIXTURE_STATE = """
+SELECT (SELECT current_block_num FROM hafd.contexts WHERE name = 'hivemind_app'),
+       (SELECT last_completed_block_num FROM hivemind_app.hive_state),
+       (SELECT last_value FROM hivemind_app.hive_posts_id_seq),
+       (SELECT is_called FROM hivemind_app.hive_posts_id_seq),
+       (SELECT last_value FROM hivemind_app.hive_permlink_data_id_seq),
+       (SELECT is_called FROM hivemind_app.hive_permlink_data_id_seq),
+       to_regclass('hivemind_app.hive_post_data_bm25_idx') IS NOT NULL
+"""
 # The SQL of the pieces under test, loaded from this tree in case the clone was synced by another one.
 _FINALIZATION_SCRIPTS = ('update_posts_rshares.sql', 'reputation_notification_scores.sql')
 _WORKERS = 4
@@ -164,6 +190,7 @@ class _Finalization:
         self.search = bool(self.one("SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_search')"))
         self.unclustered_problems: dict[str, Any] = {}
         self.serial_hits: dict[str, list[int]] = {}
+        self.small_fixture_saved: tuple[Any, ...] | None = None
 
     def run(self, sql: str) -> None:
         with self.conn.cursor() as cur:
@@ -181,6 +208,32 @@ class _Finalization:
         with self.conn.cursor() as cur:
             cur.execute(sql)
             return [row[0] for row in cur.fetchall()]
+
+    def build_small_fixture(self) -> None:
+        """small_fixture.sql's rows in place of any post, vote or notification, what they replace saved."""
+        with self.conn.cursor() as cur:
+            cur.execute(_SMALL_FIXTURE_STATE)
+            self.small_fixture_saved = cur.fetchone()
+        self.run(_SMALL_FIXTURE_DROP.read_text(encoding='utf-8'))
+        self.run(_SMALL_FIXTURE.read_text(encoding='utf-8'))
+
+    def drop_small_fixture(self) -> None:
+        """The database as build_small_fixture found it, less any row it replaced."""
+        if self.small_fixture_saved is None:
+            return
+        block, completed, posts_id, posts_called, permlink_id, permlink_called, bm25 = self.small_fixture_saved
+        self.run(_SMALL_FIXTURE_DROP.read_text(encoding='utf-8'))
+        with self.conn.cursor() as cur:
+            cur.execute("UPDATE hafd.contexts SET current_block_num = %s WHERE name = 'hivemind_app'", (block,))
+            cur.execute('UPDATE hivemind_app.hive_state SET last_completed_block_num = %s', (completed,))
+            cur.execute(
+                "SELECT setval('hivemind_app.hive_posts_id_seq', %s, %s), "
+                "setval('hivemind_app.hive_permlink_data_id_seq', %s, %s)",
+                (posts_id, posts_called, permlink_id, permlink_called),
+            )
+        self.run(f'DROP INDEX IF EXISTS hivemind_app.{_BM25_INDEX}')
+        if bm25:
+            self.run(bm25_index_sql())
 
     def make_pre_finalization_state(self) -> None:
         """Bring the finalization's inputs to the state massive sync leaves, and save it."""
@@ -486,6 +539,8 @@ def finalization() -> Iterator[_Finalization]:
     Db.set_max_connections(fin.db)
     schema_module.pg_search_available = fin.search
     try:
+        if _SMALL_URL:
+            fin.build_small_fixture()
         for script in _FINALIZATION_SCRIPTS:
             fin.db.query_no_return((_SQL_SCRIPTS / script).read_text(encoding='utf-8'))
         fin.make_pre_finalization_state()
@@ -507,9 +562,12 @@ def finalization() -> Iterator[_Finalization]:
             raise AssertionError(f'the serial BM25 build does not reflect the batch: {fin.serial_hits}')
         yield fin
     finally:
-        DbState._db, DbState.finalization_workers, Db.max_connections, schema_module.pg_search_available = saved
-        fin.db.close()
-        fin.conn.close()
+        try:
+            fin.drop_small_fixture()
+        finally:
+            DbState._db, DbState.finalization_workers, Db.max_connections, schema_module.pg_search_available = saved
+            fin.db.close()
+            fin.conn.close()
 
 
 def _recompute_ranges() -> list[tuple[int, int]]:

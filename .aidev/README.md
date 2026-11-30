@@ -12,12 +12,13 @@ AIDEV branches (`ai/*`, `session/*`, pushes to `aidev/integration`); see
 `test-results/<suite>/junit.xml`, one test case per step, with the step's log tail as
 the failure body. `unit` also writes one case per test (`unit.xml`), `api-smoke` one
 per call (`api-smoke.xml`), `tavern` one report per tavern group (`tavern-<group>.xml`),
-`finalization` one case per test (`finalization.xml`).
+`finalization-small` and `finalization` one case per test (`finalization-small.xml`,
+`finalization.xml`).
 A step that exits 77 is recorded as skipped, with the last line it printed as the reason:
 its precondition belongs to the host environment, not to the change. Which cases skip
 is each step's own: `tavern` skips without a fixture of the tree's schema revision,
 `finalization` only without a shared hivemind provider (see
-[The `finalization` suite](#the-finalization-suite)).
+[The finalization equality test](#the-finalization-equality-test)).
 
 | Step | What |
 |---|---|
@@ -28,7 +29,8 @@ is each step's own: `tavern` skips without a fixture of the tree's schema revisi
 | `mock-wrapper` | `.aidev/app_next_block_wrapper_check.sql`: applies `scripts/ci/wrapper_for_app_next_block.sql` (which `scripts/ci/add-mocks-to-db.sh` applies in CI's `sync` and the shared hivemind's seed) twice to the stack's HAF, in a transaction it rolls back, and checks that the 3-argument `hive.app_next_block` delegates to `app_next_block_haf`, that re-applying changes nothing, the 4999979 cap with HAF's range stubbed, and that `hive.get_estimated_hive_head_block` returns `hive.get_irreversible_head_block()` with HAF's original kept as `get_estimated_hive_head_block_haf` and its EXECUTE grants matched |
 | `api-smoke` | `.aidev/hivemind_smoke.py`: PostgREST over the installed schema (as `scripts/start_postgrest.sh` starts it), then JSON-RPC calls to `/rpc/home` (`hive`, `condenser_api`, `follow_api`, `tags_api`, `bridge`, unknown API / method) and `GET /rpc/get_sync_status`, each checked against the shape an empty chain answers with, then the psql scripts of its `SQL_TESTS`; a script still running after `SQL_TEST_TIMEOUT_S` fails with what its backend waited on and who blocked it, and is terminated. A failing script's case carries its psql output and how psql ended (its exit code, or the signal that killed it and whether the container's memory cgroup did) as its failure text (`sql/<script>.log`). Each case's line in `api-smoke.log` and row in `api-smoke.tsv` is flushed as it completes, and a script's `run` line before it starts, so a killed run names the case it was in |
 | `tavern` | `.aidev/hivemind_tavern.py`: CI's tavern API suite against a per-run clone of the shared synced hivemind, with this tree's PostgREST SQL reloaded into it; see [The `tavern` step](#the-tavern-step) |
-| `finalization` | `.aidev/hivemind_finalization.py`: `tests/finalization/test_finalization_equality.py` on a per-run clone of its own; see [The `finalization` suite](#the-finalization-suite) |
+| `finalization-small` | `tests/finalization/test_finalization_equality.py` on the small fixture it builds in the stack's installed hivemind; see [The finalization equality test](#the-finalization-equality-test) |
+| `finalization` | `.aidev/hivemind_finalization.py`: the same test on a per-run clone of the shared hivemind of its own, only for a change to the finalization; see [The finalization equality test](#the-finalization-equality-test) |
 
 The install steps copy `scripts/`, `reputation_tracker/` and `hafah/` to a scratch
 directory and write the submodules' `scripts/set_version_in_sql.pgsql` there
@@ -49,7 +51,7 @@ pinned `bd170b60` includes #354, so only the `events_queue` reason remains.
 |---|---|---|
 | quick | unit, ruff | no |
 | coverage | unit | no |
-| full | `checks`: unit, ruff, install, reinstall, mock-wrapper, api-smoke, tavern; beside it `finalization`: finalization; then `db_shape` (see [The mainnet shape](#the-mainnet-shape-performanceshape-performancequeries)) | yes, and the shared hivemind |
+| full | `checks`: unit, ruff, install, reinstall, mock-wrapper, api-smoke, finalization-small, tavern; beside it `finalization`: finalization; then `db_shape` (see [The mainnet shape](#the-mainnet-shape-performanceshape-performancequeries)) | yes, and the shared hivemind |
 | canary | unit, ruff, install, reinstall, mock-wrapper, api-smoke | yes |
 | baseline | install, reinstall, api-smoke | yes |
 
@@ -61,11 +63,13 @@ only what the `run_full_tests` activity has left (at most 2100 s for all of them
 `finalization` is `concurrent: true`: it starts with the slot and runs beside `checks`
 under a wall of its own. `checks` declares 1800 s: on session24 its tavern groups
 alone outran a 15-minute wall (`rest_api_equivalence`, 43 s on steem-3, was at 79 %
-after 6 minutes). `finalization` declares the 2100 s ceiling: with four tests the
-module took 1517 s on its own on session24 (setup and serial run 460 s, the parallel
-run and comparison 640 s, the planted defects 417 s), and ran past 19 minutes beside
-the tavern groups on steem-3; with the planted defects on the shared setup, 1147 s
-(469 s, 579 s and 99 s).
+after 6 minutes). `finalization` declares the 2100 s ceiling: on the 5M fixture with
+four tests the module took 1517 s on its own on session24 (setup and serial run 460 s,
+the parallel run and comparison 640 s, the planted defects 417 s), and ran past 19
+minutes beside the tavern groups on steem-3; with the planted defects on the shared
+setup, 1147 s (469 s, 579 s and 99 s). Counting the seed wait, `run_full_tests` took
+up to about an hour more with it (1952–3685 s for #546 and #547), so it runs only for a
+change to the finalization; `finalization-small`, in `checks`, takes seconds.
 
 Not covered yet: the python API client tests and the benchmarks. They stay in GitLab CI.
 
@@ -87,7 +91,8 @@ The ids are the junit's: `tests/utils/test_x.py::test_y` (unit),
 `bridge_api_patterns.get_post.foo.tavern.yaml::Hivemind` (tavern: pytest's dotted
 classname and the file's `test_name`), `rest_api_paging/test_paging.py::test_z`
 (the plain Python tavern groups), `api-smoke::<call>`,
-`tests/finalization/test_finalization_equality.py::test_z` (finalization). The suites declare
+`tests/finalization/test_finalization_equality.py::test_z` (finalization-small in `checks`,
+finalization in `finalization`: the same ids in two suites). The suites declare
 `honor_quarantine: true`, so an id in `.aidev/known_failures.txt` (`aidev test
 quarantine <id> --reason "see #N"`) is pardoned with its tracking issue named.
 
@@ -98,12 +103,13 @@ repeat-new-tests re-run failing ids through the wrapper:
 
 It runs only the named tests, through the listed steps owning them (a `.py` under
 `tests/utils`, `tests/steem` or `tests/ci` is `unit`'s, an `api-smoke::<call>` id
-`api-smoke`'s, anything under `tests/finalization/` `finalization`'s, anything else
-`tavern`'s), and reports to
+`api-smoke`'s, anything under `tests/finalization/` `finalization-small`'s when the
+suite lists it, else `finalization`'s, anything else `tavern`'s), and reports to
 `test-results/<suite>/rerun/<n>/`, leaving the run's own reports intact. An
 `api-smoke` re-run makes only the named calls (`hivemind_smoke.py OUT CALL...`,
-named as `hivemind_smoke.py --list` prints them) after the `install` step, when
-the suite lists it, puts the schema in the stack's database.
+named as `hivemind_smoke.py --list` prints them), and a `finalization-small` re-run
+runs only the named tests, after the `install` step, when the suite lists it, puts the
+schema in the stack's database; it runs once for both.
 A tavern id re-runs its whole file: titles repeat across files (`Hivemind`). The
 wrapper maps the dotted classname back to the file by matching it against the
 tree's files rather than turning dots into slashes, because a file name may hold a
@@ -116,7 +122,8 @@ aidev's causality check reads a re-run report that does not name the id as the i
 being absent on base, so new. An id naming no test of the tree is that verdict, the
 way a test the change adds shows up on base: a unit node id pytest does not collect
 (exit 4 or 5 on `--collect-only`) or an api-smoke call `--list` does not name is
-not run and fails the re-run as the `rerun-absent` case of `junit.xml`, and a
+not run and fails the re-run as the `rerun-absent` case of `junit.xml` (so does a
+`finalization-small` node id pytest does not collect), and a
 tavern selector no SMOKETESTS group holds
 fails it as the `rerun-ids` case of `tavern-rerun-ids.xml`, written before the
 provider is asked for anything; a finalization selector naming no file under
@@ -129,9 +136,10 @@ id failing on base. Another owning step's reports are kept.
 Each rule's `file_pattern` accepts only what that slot's steps run, as ids and as
 the changed files repeat-new-tests repeats: `quick` and `canary` the unit tests,
 `full`'s `checks` also the tavern files under `tests/api_tests/hivemind/tavern/` (not
-`tavern_full_sync/`) and the `rest_api_*` modules, `full`'s `finalization` only the
-modules of `tests/finalization/` (`.aidev/run-checks.sh full-finalization finalization
---rerun <node id>`). `full`'s `checks`, `canary` and
+`tavern_full_sync/`) and the `rest_api_*` modules and, through `finalization-small`,
+the modules of `tests/finalization/`; `full`'s `finalization` only the latter
+(`.aidev/run-checks.sh full-finalization finalization --rerun <node id>`, on the 5M
+fixture, never repeated as a new test). `full`'s `checks`, `canary` and
 `baseline`, which run `api-smoke`, also re-run its ids; an `api-smoke` id names a
 call rather than a file, so that rule declares no `files:` and repeat-new-tests
 repeats no changed file through it. A failing step (`install`, `ruff`, a crash)
@@ -175,8 +183,8 @@ has no rule and blocks unless quarantined.
    file the step prints that no seed was requested, the miss line ends
    `seeding not requested (the tree's schema or sync recipe is uncommitted)`, and the
    fixture is seeded once the change is committed and its gate runs.
-   A missing fixture never fails the `tavern` step (the `finalization` suite, which
-   is required, handles it otherwise; see below). The next run after the seed finishes
+   A missing fixture never fails the `tavern` step (the `finalization` step, which
+   is required when it runs, handles it otherwise; see below). The next run after the seed finishes
    (about 15–20 minutes) has it. The seed fetches that commit from GitLab, so it
    succeeds only for a pushed commit whose patch level yields the revision and whose
    recipe is the requested one; otherwise the request is marked `failed` in
@@ -213,28 +221,55 @@ has no rule and blocks unless quarantined.
    `test-results/full/tavern-out/` and drops the clone, also when the run fails. A
    clone a killed run leaves behind is reaped after 6 hours.
 
-### The `finalization` suite
+### The finalization equality test
 
-`full`'s `finalization` suite (`.aidev/run-checks.sh full-finalization finalization`,
-reports in `test-results/full-finalization/`) runs
-`tests/finalization/test_finalization_equality.py` through
-`.aidev/hivemind_finalization.py`. The test rewrites hive_votes, hive_posts and the
-caches of the database it is given, so the step takes a clone of its own, of the
-template the `tavern` step would take (steps 1–3 above, run id `finalization-…`,
-without the PostgREST reload, which the test reads nothing of), and drops it when the
-run ends, also when it fails. On the clone the test puts the finalization's inputs
-back to their pre-finalization state, runs the post-sync finalization serially
-(CLUSTER, the one-range recompute, BM25 after it) and as `DbState` runs it now (the
-index phase CLUSTERing and vacuuming hive_votes beside the BM25 build, the recompute
-over post id ranges on 4 connections), and requires the same hive_posts, hive_votes
-and its ordering mark, feed cache, notifications and valid indexes. Planted defects
-(one recompute with a range dropped and another applied twice, the hive_votes
-ordering without its CLUSTER) share
-the one setup and serial run and must be caught. `finalization-tests.log` ends with
-pytest's `--durations` table. A re-run takes its node ids
-(`tests/finalization/<module>.py[::<test>]`).
+`tests/finalization/test_finalization_equality.py` puts the finalization's inputs of
+the database it is given back to their pre-finalization state, runs the post-sync
+finalization serially (CLUSTER, the one-range recompute, BM25 after it) and as
+`DbState` runs it now (the index phase CLUSTERing and vacuuming hive_votes beside the
+BM25 build, the recompute over post id ranges on 4 connections), and requires the same
+hive_posts, hive_votes and its ordering mark, feed cache, notifications and valid
+indexes. Planted defects (one recompute with a range dropped and another applied
+twice, the hive_votes ordering without its CLUSTER, a BM25 index built before the
+batch, the reputation rescore handed over to live sync) share the one setup and serial
+run and must be caught. It rewrites hive_votes, hive_posts and the caches, so each
+step gives it a database nobody else reads. Two steps run it:
 
-The suite is required, so unlike the `tavern` step it does not skip without a
+- **`finalization-small`**, in `full`'s `checks` after `api-smoke`, for every change.
+  The test builds `tests/finalization/small_fixture.sql` in the hivemind `install`
+  and `reinstall` left in the stack's HAF testnet (`HIVEMIND_FINALIZATION_SMALL_DB_URL`
+  names it): 3,000 posts, about 6,000 votes, the replies' notifications, reblogs,
+  mutes and reputations, derived from the post id so every run builds the same rows,
+  and made to cover what the test guards (every recompute range starting and ending
+  on a stale post, replies across ranges, votes in an order unrelated to post order,
+  the last batch's new and replaced bodies, scores to rescore and to cut). The module
+  takes about 4 s and writes `finalization-small.xml`. It needs no shared hivemind,
+  so it runs on every host the stack runs on. Without an installed hivemind it fails
+  as itself.
+- **`finalization`**, `full`'s suite of its own (`.aidev/run-checks.sh
+  full-finalization finalization`, reports in `test-results/full-finalization/`), on
+  the 5M fixture, through `.aidev/hivemind_finalization.py`: a clone of its own of the
+  template the `tavern` step would take (steps 1–3 above, run id `finalization-…`,
+  without the PostgREST reload, which the test reads nothing of), dropped when the
+  run ends, also when it fails. `finalization-tests.log` ends with pytest's
+  `--durations` table. A re-run takes its node ids
+  (`tests/finalization/<module>.py[::<test>]`).
+
+The 5M run adds the scale, which only a change to the finalization can move. So the
+`finalization` step runs it only for a change touching one of `FINALIZATION_INPUTS`,
+defined in `.aidev/run-checks.sh` and nowhere else: `hive/db/db_state.py`,
+`hive/indexer/sync.py`, `hive/db/schema.py`, the finalization SQL
+(`update_posts_rshares.sql`, `reputation_notification_scores.sql`,
+`update_feed_cache.sql`, `clear_muted_notifications.sql`,
+`schema/register_indexes.sql`), `tests/finalization/` and
+`.aidev/hivemind_finalization.py`. It reads the change from what the gate gives
+every suite: `AIDEV_BASE_REF` and the list `AIDEV_CHANGED_FILES_FILE` names (a
+deleted path counts). For any other change it runs nothing and passes as the case
+`finalization-not-applicable` of `junit.xml`, its output naming the base and how many
+paths changed: not a skip, and no case `finalization`. Without that context (a run by
+hand, a gate that could not list the change) and in a re-run, it runs.
+
+When it runs the step is required, so unlike the `tavern` step it does not skip without a
 template of the tree's schema revision: the change most likely to break the
 finalization is the one that bumps the revision, which has no seed yet. After
 requesting the seed (step 2 above) it:

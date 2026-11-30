@@ -53,22 +53,29 @@
 #   - tavern     CI's tavern API suite against a clone of the shared synced hivemind
 #                (sandbox.external hivemind), with this tree's PostgREST SQL reloaded
 #                into it: .aidev/hivemind_tavern.py; one junit report per group
-#   - finalization  the parallel post-sync finalization against the serial one on a clone
-#                of the shared synced hivemind of its own:
-#                tests/finalization/test_finalization_equality.py run by
-#                .aidev/hivemind_finalization.py; one junit case per test in finalization.xml
+#   - finalization-small  the parallel post-sync finalization against the serial one on
+#                the small fixture (tests/finalization/small_fixture.sql) the test builds in
+#                the stack's installed hivemind, so after install or reinstall:
+#                tests/finalization/test_finalization_equality.py; one junit case per test
+#                in finalization-small.xml
+#   - finalization  the same test on a clone of the shared synced hivemind of its own, run
+#                by .aidev/hivemind_finalization.py; one junit case per test in
+#                finalization.xml. Only for a change to FINALIZATION_INPUTS: for any other
+#                change it runs nothing and passes as the case finalization-not-applicable,
+#                which names why. Without the gate's change context (AIDEV_BASE_REF and
+#                AIDEV_CHANGED_FILES_FILE, as in a run by hand) and in a re-run it runs.
 #
-# install, reinstall, mock-wrapper and api-smoke need the HAF stack (.aidev/test-stack.compose.yml),
-# tavern and finalization the shared hivemind service. A step exiting 77 is skipped, not
+# install, reinstall, mock-wrapper, api-smoke and finalization-small need the HAF stack
+# (.aidev/test-stack.compose.yml), tavern and finalization the shared hivemind service. A step exiting 77 is skipped, not
 # failed: its precondition is the host environment's (tavern: no fixture for this tree's
 # schema revision yet; tavern, finalization: no shared hivemind provider configured);
 # the last line it printed is the reason.
 # Reports go to test-results/<suite>/: junit.xml (one case per step) plus
-# unit.xml, api-smoke.xml, tavern-<group>.xml and finalization.xml, one case per test. A step that
+# unit.xml, api-smoke.xml, tavern-<group>.xml, finalization-small.xml and finalization.xml, one case per test. A step that
 # exits 1 with failures recorded there is reported skipped in junit.xml, pointing
 # at them (.aidev/junit_cases.py), so each failure is reported once, under the
 # test's own id, where .aidev/known_failures.txt or a re-run can name it. Exit 1 is
-# how unit, api-smoke, tavern and finalization say their failures are recorded per test; a step
+# how unit, api-smoke, tavern and both finalization steps say their failures are recorded per test; a step
 # failing any other way (a crash, a group that wrote no report) fails as itself.
 #
 # --rerun runs only the named tests, through the listed steps that own them, and
@@ -80,17 +87,19 @@
 # removes it. Each argument is a test id as the junit reports name it, or a file:
 #   - `<path>.py[::<test>]` under one of UNIT_DIRS: unit, the node id as given;
 #   - `api-smoke::<call>`: api-smoke, only those calls (`hivemind_smoke.py --list`);
-#   - `tests/finalization/<module>.py[::<test>]`: finalization, the node id as given;
+#   - `tests/finalization/<module>.py[::<test>]`: finalization-small when it is listed (after
+#     install when that is listed too), else finalization; the node id as given;
 #   - anything else: tavern, as .aidev/hivemind_tavern.py's selectors — a tavern id
 #     (`<dotted.path>.tavern.yaml::<title>`, which re-runs its whole file), a tavern
 #     file, or a rest_api_* test (`<group>/<module>.py::<test>`).
-# unit runs from the checkout, tavern and finalization each on a clone of its own; api-smoke's calls need
-# the schema, so install runs first when it is listed. The exit status is 0 only
+# unit runs from the checkout, tavern and finalization each on a clone of its own; api-smoke's calls and
+# finalization-small's tests need the schema, so install runs first when it is listed. The exit status is 0 only
 # when every named test ran and passed: an argument no listed step owns, or an
 # owning step that skips, fails the re-run, since a test that never ran must not
 # read as passing. An id naming no test of this tree (a unit node id pytest does
 # not collect, an api-smoke call hivemind_smoke.py does not make, a tavern selector
-# no group holds, a finalization selector naming no file under tests/finalization) is a verdict, not here: the re-run fails with a case for it that
+# no group holds, a finalization selector naming no file under tests/finalization, a finalization-small node id the
+# collection does not find) is a verdict, not here: the re-run fails with a case for it that
 # does not name it, so aidev reads the id as absent. An owning step exiting other
 # than 0 or 1 (a skip, a crash, a setup or collection error), or api-smoke's
 # install failing, reached no verdict, and a report naming other tests would read
@@ -112,7 +121,7 @@ if [ $# -gt 0 ]; then
 fi
 for s in "${steps[@]}"; do
     case "$s" in
-        unit|ruff|install|reinstall|mock-wrapper|api-smoke|tavern|finalization) ;;
+        unit|ruff|install|reinstall|mock-wrapper|api-smoke|tavern|finalization-small|finalization) ;;
         *) echo "unknown step: $s" >&2; exit 2 ;;
     esac
 done
@@ -526,6 +535,51 @@ mock_wrapper() {
     psql "$ADMIN_URL" -X -v ON_ERROR_STOP=1 -f .aidev/app_next_block_wrapper_check.sql
 }
 
+# The equality test on the small fixture, which it builds in the hivemind install or reinstall left in the stack.
+finalization_small() {  # [NODE_ID...]  (repository-relative; default: tests/finalization)
+    ensure_version
+    local scratch id rc=0
+    local -a targets=()
+    [ "$(psql "$ADMIN_URL" -Atc "select to_regclass('hivemind_app.hive_posts') is not null")" = t ] \
+        || { echo "no hivemind installed in $ADMIN_URL to build the small fixture in (run install first)"; return 2; }
+    if [ $# -gt 0 ]; then
+        for id in "$@"; do targets+=("$root/$id"); done
+    else
+        targets=("$root/tests/finalization")
+    fi
+    scratch="$(mktemp -d)"
+    (cd "$scratch" && HIVEMIND_FINALIZATION_SMALL_DB_URL="$HIVEMIND_TEST_USER_URL" PYTHONPATH="$root" \
+        python3 -m pytest -p no:cacheprovider --rootdir="$root" -v --tb=short --durations=0 \
+        --junitxml="$out/finalization-small.xml" -o junit_suite_name=finalization-small "${targets[@]}") || rc=$?
+    rm -rf "$scratch"
+    return "$rc"
+}
+
+# The changes the finalization step runs the equality test on the 5M fixture for: the finalization's code, the SQL
+# it runs, the test and its runner. finalization-small runs the test's logic for every change; the 5M run adds the
+# scale, which only a change to these can move.
+FINALIZATION_INPUTS='^(hive/db/db_state\.py|hive/indexer/sync\.py|hive/db/schema\.py'
+FINALIZATION_INPUTS+='|hive/db/sql_scripts/(update_posts_rshares|reputation_notification_scores|update_feed_cache|clear_muted_notifications)\.sql'
+FINALIZATION_INPUTS+='|hive/db/sql_scripts/schema/register_indexes\.sql|tests/finalization/.+|\.aidev/hivemind_finalization\.py)$'
+
+# Print why the 5M finalization run does not apply to this change, else exit 1: it applies unless the gate published
+# the change (AIDEV_BASE_REF, AIDEV_CHANGED_FILES_FILE) and none of its paths, deleted ones included, is one of
+# FINALIZATION_INPUTS.
+finalization_not_applicable() {
+    local changed="${AIDEV_CHANGED_FILES_FILE:-}" inputs
+    if [ -z "${AIDEV_BASE_REF:-}" ] || [ ! -r "$changed" ]; then
+        echo "finalization: no change context (AIDEV_BASE_REF, AIDEV_CHANGED_FILES_FILE), so it runs" >&2
+        return 1
+    fi
+    inputs="$(sed 's/^D\t//' "$changed" | grep -E "$FINALIZATION_INPUTS" | tr '\n' ' ')"
+    if [ -n "$inputs" ]; then
+        echo "finalization: runs for the finalization inputs changed since $AIDEV_BASE_REF: $inputs" >&2
+        return 1
+    fi
+    echo "not applicable: none of the $(grep -c . "$changed") paths changed since $AIDEV_BASE_REF is a finalization" \
+        "input (FINALIZATION_INPUTS in .aidev/run-checks.sh), so the equality test ran on the small fixture only"
+}
+
 # Whether NODE_ID may name a test of this tree: pytest exiting 4 (not found) or 5
 # (no tests collected) on it says it names none, unless a module failed to
 # collect; that, like any other failure, is left for the run to report as itself.
@@ -559,7 +613,10 @@ smoke_names_a_call() {  # ID
 rerun_owner() {  # ARG: the step that runs the test it names
     local file="${1%%::*}" dir
     [[ "$1" == "$SMOKE_PREFIX"* ]] && { echo api-smoke; return; }
-    [[ "$file" == tests/finalization/* ]] && { echo finalization; return; }
+    if [[ "$file" == tests/finalization/* ]]; then
+        if [[ " ${steps[*]} " == *" finalization-small "* ]]; then echo finalization-small; else echo finalization; fi
+        return
+    fi
     if [[ "$file" == *.py ]]; then
         for dir in "${UNIT_DIRS[@]}"; do
             [[ "$file" == "$dir"/* ]] && { echo unit; return; }
@@ -578,11 +635,19 @@ if [ ${#rerun[@]} -eq 0 ]; then
             mock-wrapper) step mock-wrapper "" mock_wrapper ;;
             api-smoke) step api-smoke "$out/api-smoke.xml" python3 .aidev/hivemind_smoke.py "$out" ;;
             tavern) ensure_version; step tavern "$out/tavern-*.xml" python3 .aidev/hivemind_tavern.py "$out" ;;
-            finalization) ensure_version; step finalization "$out/finalization*.xml" python3 .aidev/hivemind_finalization.py "$out" ;;
+            finalization-small) step finalization-small "$out/finalization-small.xml" finalization_small ;;
+            finalization)
+                if reason="$(finalization_not_applicable)"; then
+                    echo "== finalization: $reason" >&2
+                    printf 'case\tfinalization-not-applicable\tpass\t0\t%s\n' "$reason" >> "$cases"
+                else
+                    ensure_version
+                    step finalization "$out/finalization*.xml" python3 .aidev/hivemind_finalization.py "$out"
+                fi ;;
         esac
     done
 else
-    unit_ids=(); smoke_calls=(); tavern_ids=(); finalization_ids=(); unowned=(); absent=()
+    unit_ids=(); smoke_calls=(); tavern_ids=(); finalization_ids=(); small_ids=(); unowned=(); absent=()
     for arg in "${rerun[@]}"; do
         owner="$(rerun_owner "$arg")"
         if [[ " ${steps[*]} " != *" $owner "* ]]; then
@@ -591,6 +656,8 @@ else
             if unit_names_a_test "$arg"; then unit_ids+=("$arg"); else absent+=("$arg"); fi
         elif [ "$owner" = api-smoke ]; then
             if smoke_names_a_call "$arg"; then smoke_calls+=("${arg#"$SMOKE_PREFIX"}"); else absent+=("$arg"); fi
+        elif [ "$owner" = finalization-small ]; then
+            if unit_names_a_test "$arg"; then small_ids+=("$arg"); else absent+=("$arg"); fi
         elif [ "$owner" = finalization ]; then
             finalization_ids+=("$arg")
         else
@@ -598,11 +665,12 @@ else
         fi
     done
     [ ${#unit_ids[@]} -eq 0 ] || step unit "$out/unit.xml" unit "${unit_ids[@]}"
-    if [ ${#smoke_calls[@]} -gt 0 ]; then
+    if [ ${#smoke_calls[@]} -gt 0 ] || [ ${#small_ids[@]} -gt 0 ]; then
         if [[ " ${steps[*]} " != *" install "* ]] || step install "" install; then
-            step api-smoke "$out/api-smoke.xml" python3 .aidev/hivemind_smoke.py "$out" "${smoke_calls[@]}"
+            [ ${#smoke_calls[@]} -eq 0 ] || step api-smoke "$out/api-smoke.xml" python3 .aidev/hivemind_smoke.py "$out" "${smoke_calls[@]}"
+            [ ${#small_ids[@]} -eq 0 ] || step finalization-small "$out/finalization-small.xml" finalization_small "${small_ids[@]}"
         elif [[ " ${no_verdict[*]} " != *" install "* ]]; then
-            # The calls never ran: a report naming only install would read as them being absent.
+            # The calls and tests never ran: a report naming only install would read as them being absent.
             no_verdict+=(install)
         fi
     fi

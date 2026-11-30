@@ -359,6 +359,81 @@ def test_the_tavern_step_does_not_own_a_finalization_test(tavern_tree: Path) -> 
     assert message == f're-run ids no listed step runs: {test_id}'
 
 
+def _change(tree: Path, monkeypatch: pytest.MonkeyPatch, paths: list[str] | None) -> None:
+    """The change context the gate publishes, listing `paths`; none at all for None."""
+    if paths is None:
+        monkeypatch.delenv('AIDEV_BASE_REF', raising=False)
+        monkeypatch.setenv('AIDEV_CHANGED_FILES_FILE', str(tree / 'no-changed-files.txt'))
+        return
+    changed = tree / 'changed-files.txt'
+    changed.write_text(''.join(f'{path}\n' for path in paths))
+    monkeypatch.setenv('AIDEV_BASE_REF', 'c' * 40)
+    monkeypatch.setenv('AIDEV_CHANGED_FILES_FILE', str(changed))
+
+
+def test_the_finalization_step_runs_nothing_for_a_change_outside_the_finalization_and_says_so(
+    tavern_tree: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _change(tavern_tree, monkeypatch, ['hive/indexer/votes.py', 'D\tdocs/old.md', '.aidev/run-checks.sh'])
+
+    proc = _run(tavern_tree, 'full-finalization', 'finalization')
+
+    assert proc.returncode == 0
+    junit = tavern_tree / 'test-results' / 'full-finalization' / 'junit.xml'
+    assert _cases(junit) == {'finalization-not-applicable': ('pass', '')}
+    output = ET.parse(junit).getroot().findtext('testcase/system-out') or ''
+    assert output.startswith(f'not applicable: none of the 3 paths changed since {"c" * 40} is a finalization input')
+    assert not (tavern_tree / 'test-results' / 'full-finalization' / 'finalization.log').exists()
+
+
+@pytest.mark.parametrize(
+    'paths',
+    [
+        pytest.param(['README.md', 'hive/db/db_state.py'], id='finalization code'),
+        pytest.param(['D\thive/db/sql_scripts/update_posts_rshares.sql'], id='deleted finalization SQL'),
+        pytest.param(['tests/finalization/small_fixture.sql'], id='the test'),
+        pytest.param(None, id='no change context'),
+    ],
+)
+def test_the_finalization_step_runs_for_a_change_to_the_finalization_or_an_unknown_change(
+    tavern_tree: Path, monkeypatch: pytest.MonkeyPatch, paths: list[str] | None
+) -> None:
+    _change(tavern_tree, monkeypatch, paths)
+
+    proc = _run(tavern_tree, 'full-finalization', 'finalization')
+
+    # It ran: without a provider configured, the one way it skips.
+    assert proc.returncode == 0
+    outcome, message = _cases(tavern_tree / 'test-results' / 'full-finalization' / 'junit.xml')['finalization']
+    assert outcome == 'skipped'
+    assert 'AIDEV_EXTERNAL_HIVEMIND_HOST/PORT unset' in message
+
+
+def test_a_finalization_rerun_runs_on_the_small_fixture_where_the_suite_lists_it(
+    tavern_tree: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv('HIVEMIND_TEST_DB_HOST', 'haf.invalid')
+
+    proc = _run(tavern_tree, 'full', 'unit', 'finalization-small', '--rerun', f'{_FINALIZATION_TEST}::test_x')
+
+    # No hivemind to build the fixture in: no verdict, and not the 5M step.
+    assert proc.returncode == 1
+    rerun = tavern_tree / 'test-results' / 'full' / 'rerun' / '1'
+    assert _cases(rerun / 'junit.xml.no-verdict') == {'finalization-small': ('failure', 'exit 2')}
+    assert 'no hivemind installed' in (rerun / 'finalization-small.log').read_text()
+
+
+def test_a_small_fixture_rerun_of_a_test_not_in_the_tree_is_a_verdict_of_absent(tavern_tree: Path) -> None:
+    missing = 'tests/finalization/test_gone.py::test_x'
+
+    proc = _run(tavern_tree, 'full', 'unit', 'finalization-small', '--rerun', missing)
+
+    assert proc.returncode == 1
+    assert _cases(tavern_tree / 'test-results' / 'full' / 'rerun' / '1' / 'junit.xml') == {
+        'rerun-absent': ('failure', f're-run ids naming no test of this tree: {missing}')
+    }
+
+
 _SMOKE_SQL_ID = 'api-smoke::sql/tests/sql/post_batches_staged_join.sql'
 
 # An api-smoke step stand-in: the real call list; a run keeps its argv, writes a report passing the
