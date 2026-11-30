@@ -471,7 +471,8 @@ BEGIN
         RETURN;
     END IF;
 
-    SELECT ARRAY_AGG(account_id) INTO _team_members
+    -- The order sets each member's notification id (its counter in the block), so it must not follow the plan.
+    SELECT ARRAY_AGG(account_id ORDER BY account_id) INTO _team_members
     FROM hivemind_app.hive_roles
     WHERE community_id = _community_id
       AND role_id >= 4; -- better or equal to mod
@@ -511,7 +512,8 @@ BEGIN
         type_id = CASE WHEN jsonb_exists(_props, 'type_id') THEN (_props->>'type_id')::INTEGER ELSE type_id END
     WHERE id = _community_id;
 
-    SELECT ARRAY_AGG(account_id) INTO _team_members
+    -- The order sets each member's notification id (its counter in the block), so it must not follow the plan.
+    SELECT ARRAY_AGG(account_id ORDER BY account_id) INTO _team_members
     FROM hivemind_app.hive_roles
     WHERE community_id = _community_id
       AND role_id >= 4; --  better or equal to mod

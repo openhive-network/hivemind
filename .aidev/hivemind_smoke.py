@@ -262,6 +262,7 @@ SQL_TESTS = [
     "tests/sql/recalculate_votes_children_rerun.sql",
     "tests/sql/recalculate_votes_children_split.sql",
     "tests/sql/order_hive_votes_cluster.sql",
+    "tests/sql/community_team_order.sql",
     "tests/sql/autovacuum_insert_reloptions.sql",
     "tests/sql/staging_autovacuum_off.sql",
     "tests/sql/vote_batch_analyze_gate.sql",
