@@ -7,7 +7,8 @@ CASES is a file of tab-separated lines the script appended as it went:
 
     case<TAB>NAME<TAB>pass|fail|skip<TAB>SECONDS<TAB>MESSAGE[<TAB>LOG[<TAB>TESTS_JUNIT]]
 
-A failing case's body is the tail of LOG when one is given. TESTS_JUNIT names
+A failing case's body is the tail of LOG when one is given, a passing case's its
+MESSAGE, when it has one, as the case's output. TESTS_JUNIT names
 the per-test junit the step wrote, a path or a glob (a step may write one per
 group): when they record at least one failure, the step case is written
 skipped, pointing at them, so each failure is reported once, under the test's
@@ -72,6 +73,8 @@ def main(junit: str, suite: str, cases_file: str) -> None:
             body.append(f"{head}<failure message={quoteattr(message)}>{escape(log_tail(log))}</failure></testcase>")
         elif status == "skip":
             body.append(f"{head}<skipped message={quoteattr(message)}/></testcase>")
+        elif message:
+            body.append(f"{head}<system-out>{escape(message)}</system-out></testcase>")
         else:
             body.append(f"{head}</testcase>")
     failures = sum(1 for case in cases if case[1] == "fail")
