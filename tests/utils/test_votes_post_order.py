@@ -1,6 +1,7 @@
 """Guard the rewrite of hive_votes in post order at an initial sync's index restore.
 
-The registered (post_id, voter_id) index is built from its registered command,
+The ordering's session raises its maintenance settings to the ordering's floor,
+then the registered (post_id, voter_id) index is built from its registered command,
 hive_votes is clustered on it and vacuumed, and only then are its other indexes
 restored. A rerun that finds the index already clustered, and every restore
 outside an initial sync, leaves the table as it is. CLUSTER sets the mark when it
@@ -39,6 +40,7 @@ class _Database:
 
     def __init__(self, registered: bool = True, clustered: bool = False) -> None:
         self.statements: list[str] = []
+        self.parameters: dict[str, dict[str, Any]] = {}
         self.registered = registered
         self.clustered = clustered
         self.exit_at: str | None = None
@@ -53,6 +55,8 @@ class _Database:
     def query_no_return(self, sql: str, **kwargs: Any) -> None:
         with self._lock:
             self.statements.append(sql)
+            if kwargs:
+                self.parameters[sql] = kwargs
         if sql == self.exit_at:
             raise _ProcessExit
         if sql == _CLUSTER:
@@ -134,6 +138,22 @@ def test_ordering_logs_the_maintenance_settings_it_ran_with(caplog: pytest.LogCa
         '100 of 100 pages all-visible; maintenance_work_mem 8GB, max_parallel_maintenance_workers 4, '
         'max_parallel_workers 12'
     )
+
+
+@pytest.mark.parametrize(
+    ('memory_mb', 'session_memory'),
+    [pytest.param(65536.0, '4096MB', id='64GB'), pytest.param(1048576.0, '8192MB', id='1TB')],
+)
+def test_ordering_raises_its_sessions_maintenance_settings_before_building_the_index(
+    memory_mb: float, session_memory: str
+) -> None:
+    database = _Database()
+    with _db_state(database), patch('hive.db.db_state.get_memory_amount', lambda: memory_mb):
+        DbState.ensure_indexes_are_enabled()
+
+    [raising] = [sql for sql in database.statements if "set_config('max_parallel_maintenance_workers'" in sql]
+    assert database.statements.index(raising) < database.statements.index(_COMMAND)
+    assert database.parameters[raising] == {'memory': session_memory, 'workers': 8}
 
 
 def test_rerun_after_the_rewrite_does_not_cluster_again() -> None:
