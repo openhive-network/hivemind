@@ -9,6 +9,7 @@ and one after it does not. A BM25 build running beside the rewrite does not hold
 the vacuum back.
 """
 
+import logging
 import threading
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
@@ -69,7 +70,15 @@ class _Database:
                 return None
             return MagicMock(_mapping={'command': _COMMAND, 'clustered': self.clustered})
         assert 'relallvisible' in sql, sql
-        return MagicMock(_mapping={'relpages': 100, 'relallvisible': 100})
+        return MagicMock(
+            _mapping={
+                'relpages': 100,
+                'relallvisible': 100,
+                'maintenance_work_mem': '8GB',
+                'max_parallel_maintenance_workers': '4',
+                'max_parallel_workers': '12',
+            }
+        )
 
 
 def _run_in_order(
@@ -113,6 +122,18 @@ def test_initial_sync_clusters_hive_votes_before_restoring_its_indexes() -> None
     assert _ordering_statements(statements) == _ORDERING
     assert statements.index(_VACUUM) < statements.index(_RESTORE_HIVE_VOTES)
     assert database.clustered
+
+
+def test_ordering_logs_the_maintenance_settings_it_ran_with(caplog: pytest.LogCaptureFixture) -> None:
+    database = _Database()
+    with _db_state(database), caplog.at_level(logging.INFO, logger='hive.db.db_state'):
+        DbState.ensure_indexes_are_enabled()
+
+    [ordered] = [r.getMessage() for r in caplog.records if r.getMessage().startswith('[MASSIVE] Ordered ')]
+    assert ordered.endswith(
+        '100 of 100 pages all-visible; maintenance_work_mem 8GB, max_parallel_maintenance_workers 4, '
+        'max_parallel_workers 12'
+    )
 
 
 def test_rerun_after_the_rewrite_does_not_cluster_again() -> None:

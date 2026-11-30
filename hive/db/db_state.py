@@ -480,19 +480,31 @@ WHERE ic.table_name = '{table}' AND ic.index_constraint_name = '{cls._VOTES_ORDE
             cluster_time = perf_counter() - time_start - index_time
             cls._run_vacuum(db, "order_vacuum", f"VACUUM (FREEZE, ANALYZE) {table}")
             vacuum_time = perf_counter() - time_start - index_time - cluster_time
-            visibility = db_mgr.db.query_row(
-                f"SELECT relpages, relallvisible FROM pg_class WHERE oid = '{table}'::regclass"
+            # The settings the session ran the build, CLUSTER and VACUUM with: their
+            # durations depend on them as much as on the load other apps put on the host.
+            state = db_mgr.db.query_row(
+                f"""
+SELECT relpages, relallvisible,
+       current_setting('maintenance_work_mem') AS maintenance_work_mem,
+       current_setting('max_parallel_maintenance_workers') AS max_parallel_maintenance_workers,
+       current_setting('max_parallel_workers') AS max_parallel_workers
+FROM pg_class WHERE oid = '{table}'::regclass
+"""
             )._mapping
             log.info(
                 "[MASSIVE] Ordered %s by post_id in %.4fs (index build %.4fs, CLUSTER %.4fs, VACUUM %.4fs); "
-                "%s of %s pages all-visible",
+                "%s of %s pages all-visible; maintenance_work_mem %s, max_parallel_maintenance_workers %s, "
+                "max_parallel_workers %s",
                 table,
                 perf_counter() - time_start,
                 index_time,
                 cluster_time,
                 vacuum_time,
-                visibility['relallvisible'],
-                visibility['relpages'],
+                state['relallvisible'],
+                state['relpages'],
+                state['maintenance_work_mem'],
+                state['max_parallel_maintenance_workers'],
+                state['max_parallel_workers'],
             )
 
     @classmethod
