@@ -1,7 +1,7 @@
 """Guard the rewrite of hive_votes in post order at an initial sync's index restore.
 
 The ordering's session raises its maintenance settings to the ordering's floor,
-then the registered (post_id, voter_id) index is built from its registered command,
+sized from the database server's settings and not the indexer host's RAM, then the registered (post_id, voter_id) index is built from its registered command,
 hive_votes is clustered on it and vacuumed, and only then are its other indexes
 restored. A rerun that finds the index already clustered, and every restore
 outside an initial sync, leaves the table as it is. CLUSTER sets the mark when it
@@ -11,6 +11,7 @@ the vacuum back.
 """
 
 import logging
+import sys
 import threading
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
@@ -19,6 +20,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+import hive.conf
+from hive.conf import Conf
 from hive.db.db_state import DbState
 
 _COMMAND = 'create index if not exists hive_votes_post_id_voter_id_idx on hivemind_app.hive_votes (post_id, voter_id)'
@@ -141,19 +144,74 @@ def test_ordering_logs_the_maintenance_settings_it_ran_with(caplog: pytest.LogCa
 
 
 @pytest.mark.parametrize(
-    ('memory_mb', 'session_memory'),
-    [pytest.param(65536.0, '4096MB', id='64GB'), pytest.param(1048576.0, '8192MB', id='1TB')],
+    'host_memory_mb', [pytest.param(4096.0, id='4GB host'), pytest.param(253952.0, id='248GB host')]
 )
-def test_ordering_raises_its_sessions_maintenance_settings_before_building_the_index(
-    memory_mb: float, session_memory: str
+def test_ordering_raises_its_sessions_maintenance_settings_before_building_the_index_whatever_the_host(
+    host_memory_mb: float,
 ) -> None:
     database = _Database()
-    with _db_state(database), patch('hive.db.db_state.get_memory_amount', lambda: memory_mb):
+    with (
+        _db_state(database),
+        patch.object(DbState, 'votes_order_maintenance_work_mem', '1GB'),
+        patch('hive.utils.misc.psutil.virtual_memory', lambda: MagicMock(total=host_memory_mb * 1024 * 1024)),
+    ):
         DbState.ensure_indexes_are_enabled()
 
     [raising] = [sql for sql in database.statements if "set_config('max_parallel_maintenance_workers'" in sql]
     assert database.statements.index(raising) < database.statements.index(_COMMAND)
-    assert database.parameters[raising] == {'memory': session_memory, 'workers': 8}
+    assert database.parameters[raising] == {'memory': '1GB', 'shared_buffers_fraction': 8, 'workers': 8}
+    assert "current_setting('shared_buffers')" in raising
+    assert "current_setting('max_parallel_workers')" in raising
+
+
+def test_ordering_with_its_floor_turned_off_keeps_the_servers_maintenance_settings() -> None:
+    database = _Database()
+    with _db_state(database), patch.object(DbState, 'votes_order_maintenance_work_mem', '0'):
+        DbState.ensure_indexes_are_enabled()
+
+    assert not [sql for sql in database.statements if 'set_config(' in sql]
+    assert _ordering_statements(database.statements) == _ORDERING
+
+
+def _parsed_conf(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest, *argv: str) -> Conf:
+    monkeypatch.setattr(sys, 'argv', ['hive', 'sync', *argv])
+    monkeypatch.setattr(hive.conf, 'REPTRACKER_SCHEMA_NAME', hive.conf.REPTRACKER_SCHEMA_NAME)
+    root = logging.getLogger()
+    level = root.level
+    request.addfinalizer(lambda: root.setLevel(level))
+    conf = Conf()
+    # configargparse keeps one parser per name; a fresh name gets a parser with no arguments added yet.
+    conf.init_argparse(name=request.node.nodeid)
+    return conf
+
+
+@pytest.mark.parametrize(
+    ('argv', 'env', 'floor'),
+    [
+        ((), None, '1GB'),
+        ((), '0', '0'),
+        (('--votes-order-maintenance-work-mem=256MB',), '2GB', '256MB'),
+    ],
+    ids=['default', 'env-off', 'option-over-env'],
+)
+def test_the_ordering_floor_is_configurable_and_on_by_default(
+    monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest, argv: tuple[str, ...], env: str | None, floor: str
+) -> None:
+    if env is None:
+        monkeypatch.delenv('VOTES_ORDER_MAINTENANCE_WORK_MEM', raising=False)
+    else:
+        monkeypatch.setenv('VOTES_ORDER_MAINTENANCE_WORK_MEM', env)
+
+    assert _parsed_conf(monkeypatch, request, *argv).get('votes_order_maintenance_work_mem') == floor
+
+
+@pytest.mark.parametrize('value', ['8', '1.5GB', '-1GB', "1GB'; SELECT 1; --"])
+def test_the_ordering_floor_refuses_a_size_without_a_whole_number_and_unit(
+    monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest, value: str
+) -> None:
+    monkeypatch.delenv('VOTES_ORDER_MAINTENANCE_WORK_MEM', raising=False)
+    with pytest.raises(SystemExit):
+        _parsed_conf(monkeypatch, request, f'--votes-order-maintenance-work-mem={value}')
 
 
 def test_rerun_after_the_rewrite_does_not_cluster_again() -> None:
