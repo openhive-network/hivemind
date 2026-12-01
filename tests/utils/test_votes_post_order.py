@@ -1,12 +1,15 @@
 """Guard the rewrite of hive_votes in post order at an initial sync's index restore.
 
 The ordering's session raises its maintenance settings to the ordering's floor,
-sized from the database server's settings and not the indexer host's RAM, then the registered (post_id, voter_id) index is built from its registered command,
-hive_votes is clustered on it and vacuumed, and only then are its other indexes
-restored. A rerun that finds the index already clustered, and every restore
-outside an initial sync, leaves the table as it is. CLUSTER sets the mark when it
-commits, so a restart after an interruption before that clusters the table again,
-and one after it does not. A BM25 build running beside the rewrite does not hold
+sized from the database server's settings and not the indexer host's RAM, then
+drops the primary key and unique constraint, then the registered (post_id, voter_id)
+index is built from its registered command, hive_votes is clustered on it and
+vacuumed, and only then are its other indexes restored, beside the builds of the two
+constraints' unique indexes, which then become the constraints. A rerun that finds
+the index already clustered, and every restore outside an initial sync, leaves the
+table as it is. CLUSTER sets the mark when it commits, so a restart after an
+interruption before that clusters the table again, and one after it does not; either
+ends with both constraints. A BM25 build running beside the rewrite does not hold
 the vacuum back.
 """
 
@@ -15,13 +18,14 @@ import sys
 import threading
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
-from typing import Any
+from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 import hive.conf
 from hive.conf import Conf
+from hive.db.adapter import Db
 from hive.db.db_state import DbState
 
 _COMMAND = 'create index if not exists hive_votes_post_id_voter_id_idx on hivemind_app.hive_votes (post_id, voter_id)'
@@ -29,6 +33,15 @@ _CLUSTER = 'CLUSTER hivemind_app.hive_votes USING hive_votes_post_id_voter_id_id
 _VACUUM = 'VACUUM (FREEZE, ANALYZE) hivemind_app.hive_votes'
 _RESTORE_HIVE_VOTES = "SELECT hive.app_restore_indexes('hivemind_app', 'hivemind_app.hive_votes')"
 _ORDERING = [_COMMAND, _CLUSTER, _VACUUM]
+_PKEY = 'hive_votes_pkey'
+_UK = 'hive_votes_voter_id_author_id_permlink_id_uk'
+_DROP_CONSTRAINTS = (
+    f'ALTER TABLE hivemind_app.hive_votes DROP CONSTRAINT IF EXISTS {_PKEY}, DROP CONSTRAINT IF EXISTS {_UK}'
+)
+_BUILD_PKEY = f'CREATE UNIQUE INDEX IF NOT EXISTS {_PKEY} ON hivemind_app.hive_votes (id)'
+_BUILD_UK = f'CREATE UNIQUE INDEX IF NOT EXISTS {_UK} ON hivemind_app.hive_votes (voter_id, author_id, permlink_id)'
+_ADD_PKEY = f'ALTER TABLE hivemind_app.hive_votes ADD CONSTRAINT {_PKEY} PRIMARY KEY USING INDEX {_PKEY}'
+_ADD_UK = f'ALTER TABLE hivemind_app.hive_votes ADD CONSTRAINT {_UK} UNIQUE USING INDEX {_UK}'
 
 
 class _ProcessExit(BaseException):
@@ -38,7 +51,8 @@ class _ProcessExit(BaseException):
 class _Database:
     """A connection recording its statements, whose registration row carries the clustering mark it keeps.
 
-    CLUSTER sets the mark only once it has completed.
+    CLUSTER sets the mark only once it has completed. hive_votes' constraints are
+    dropped and added by the statements that do so.
     """
 
     def __init__(self, registered: bool = True, clustered: bool = False) -> None:
@@ -46,6 +60,7 @@ class _Database:
         self.parameters: dict[str, dict[str, Any]] = {}
         self.registered = registered
         self.clustered = clustered
+        self.constraints = {_PKEY, _UK}
         self.exit_at: str | None = None
         self._lock = threading.Lock()
 
@@ -64,11 +79,15 @@ class _Database:
             raise _ProcessExit
         if sql == _CLUSTER:
             self.clustered = True
+        elif sql == _DROP_CONSTRAINTS:
+            self.constraints.clear()
+        elif sql in (_ADD_PKEY, _ADD_UK):
+            self.constraints.add(_PKEY if sql == _ADD_PKEY else _UK)
 
     query_no_return_autocommit = query_no_return
 
     def query_col(self, sql: str, **kwargs: Any) -> list[Any]:
-        return []
+        return sorted(self.constraints) if 'pg_constraint' in sql else []
 
     def query_row(self, sql: str) -> Any:
         if 'hafd.indexes_constraints' in sql:
@@ -131,6 +150,20 @@ def test_initial_sync_clusters_hive_votes_before_restoring_its_indexes() -> None
     assert database.clustered
 
 
+def test_cluster_rebuilds_neither_constraint_and_they_are_rebuilt_beside_the_restore() -> None:
+    database = _Database()
+    with _db_state(database):
+        DbState.ensure_indexes_are_enabled()
+
+    statements = database.statements
+    assert statements.index(_DROP_CONSTRAINTS) < statements.index(_CLUSTER)
+    after_vacuum = statements[statements.index(_VACUUM) :]
+    builds = [_RESTORE_HIVE_VOTES, _BUILD_PKEY, _BUILD_UK]
+    assert set(builds) <= set(after_vacuum)
+    assert max(statements.index(sql) for sql in builds) < min(statements.index(_ADD_PKEY), statements.index(_ADD_UK))
+    assert database.constraints == {_PKEY, _UK}
+
+
 def test_ordering_logs_the_maintenance_settings_it_ran_with(caplog: pytest.LogCaptureFixture) -> None:
     database = _Database()
     with _db_state(database), caplog.at_level(logging.INFO, logger='hive.db.db_state'):
@@ -157,11 +190,14 @@ def test_ordering_raises_its_sessions_maintenance_settings_before_building_the_i
     ):
         DbState.ensure_indexes_are_enabled()
 
-    [raising] = [sql for sql in database.statements if "set_config('max_parallel_maintenance_workers'" in sql]
-    assert database.statements.index(raising) < database.statements.index(_COMMAND)
-    assert database.parameters[raising] == {'memory': '1GB', 'shared_buffers_fraction': 8, 'workers': 8}
-    assert "current_setting('shared_buffers')" in raising
-    assert "current_setting('max_parallel_workers')" in raising
+    # The ordering's session, then each constraint build's.
+    raising = [sql for sql in database.statements if "set_config('max_parallel_maintenance_workers'" in sql]
+    assert len(raising) == 3
+    assert database.statements.index(raising[0]) < database.statements.index(_COMMAND)
+    for sql in raising:
+        assert database.parameters[sql] == {'memory': '1GB', 'shared_buffers_fraction': 8, 'workers': 8}
+        assert "current_setting('shared_buffers')" in sql
+        assert "current_setting('max_parallel_workers')" in sql
 
 
 def test_ordering_with_its_floor_turned_off_keeps_the_servers_maintenance_settings() -> None:
@@ -260,8 +296,10 @@ def test_ordering_interrupted_before_cluster_completes_is_redone_on_restart(exit
     with _db_state(database):
         DbState.ensure_indexes_are_enabled()
 
-    assert database.statements == uninterrupted.statements
+    # The restore and the constraint builds run on threads of their own, in any order.
+    assert sorted(database.statements) == sorted(uninterrupted.statements)
     assert database.clustered
+    assert database.constraints == {_PKEY, _UK}
 
 
 @pytest.mark.parametrize('exit_at', [_VACUUM, _RESTORE_HIVE_VOTES])
@@ -279,6 +317,29 @@ def test_ordering_interrupted_after_cluster_completes_is_not_redone_on_restart(e
 
     assert _ordering_statements(database.statements) == []
     assert _RESTORE_HIVE_VOTES in database.statements
+    assert database.constraints == {_PKEY, _UK}
+
+
+def test_a_start_after_a_stop_before_the_constraints_are_rebuilt_rebuilds_them_and_only_them() -> None:
+    database = _Database()
+    database.exit_at = _BUILD_PKEY
+    with _db_state(database), pytest.raises(_ProcessExit):
+        DbState.ensure_indexes_are_enabled()
+    assert database.clustered
+    assert _PKEY not in database.constraints
+
+    database.exit_at = None
+    database.statements = []
+    DbState.ensure_votes_constraints(cast(Db, database))
+
+    assert database.constraints == {_PKEY, _UK}
+    assert _ordering_statements(database.statements) == []
+    assert _RESTORE_HIVE_VOTES not in database.statements
+
+    database.statements = []
+    DbState.ensure_votes_constraints(cast(Db, database))
+
+    assert [sql for sql in database.statements if 'CONSTRAINT' in sql or 'UNIQUE INDEX' in sql] == []
 
 
 def _run_in_threads(
@@ -299,7 +360,7 @@ def test_bm25_build_runs_beside_the_ordering_without_holding_back_its_vacuum() -
         assert votes_restored.wait(timeout=10), 'the hive_votes restore waited for the BM25 build'
         database.query_no_return('bm25 built')
 
-    def restore(db: Any, full_table_name: str) -> None:
+    def restore(db: Any, full_table_name: str, synchronized_scans: bool = False) -> None:
         database.query_no_return(f"SELECT hive.app_restore_indexes('hivemind_app', '{full_table_name}')")
         if full_table_name == 'hivemind_app.hive_votes':
             votes_restored.set()

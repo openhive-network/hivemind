@@ -189,6 +189,15 @@ class DbState:
     # freeze run beside the ordering on the server's own settings.
     _VOTES_ORDER_SHARED_BUFFERS_FRACTION = 8
     _VOTES_ORDER_WORKERS = 8
+    # hive_votes' primary key and unique constraint, by name: the indexes massive sync
+    # keeps, as its vote upsert names the unique one. CLUSTER rebuilds every index of the
+    # table, each with a scan of the heap of its own after the rewrite, so the ordering
+    # drops these two first and rebuilds them beside the table's registered indexes,
+    # whose concurrent builds share one scan of the heap (synchronize_seqscans).
+    _VOTES_CONSTRAINTS = {
+        'hive_votes_pkey': ('PRIMARY KEY', 'id'),
+        'hive_votes_voter_id_author_id_permlink_id_uk': ('UNIQUE', 'voter_id, author_id, permlink_id'),
+    }
 
     # The full recompute splits the post ids into this many ranges per connection, so
     # that a connection finishing a sparse range early takes another.
@@ -440,9 +449,16 @@ class DbState:
         log.info("[MASSIVE] Dropped all registered indexes in %.4fs", perf_counter() - time_start)
 
     @classmethod
-    def _restore_indexes_per_table(cls, db, full_table_name) -> None:
-        """Restore indexes for a single table using HAF API. Runs in a thread."""
+    def _restore_indexes_per_table(cls, db: Db, full_table_name: str, synchronized_scans: bool = False) -> None:
+        """Restore indexes for a single table using HAF API. Runs in a thread.
+
+        With `synchronized_scans`, the builds' heap scans join a concurrent scan of
+        the table where it is (synchronize_seqscans); an index build sorts what it
+        reads, so where its scan starts does not change the index.
+        """
         with AutoDbDisposer(db, f'restore_idx_{full_table_name}') as db_mgr:
+            if synchronized_scans:
+                db_mgr.db.query_no_return("SET synchronize_seqscans = on")
             log.info("[MASSIVE] Restoring indexes for %s", full_table_name)
             time_start = perf_counter()
             cls._retry_ddl(
@@ -460,9 +476,13 @@ class DbState:
         CLUSTER needs an index to name the order, so the registered
         _VOTES_ORDER_INDEX is built first, from its registered command: being
         CREATE INDEX IF NOT EXISTS, the restore that follows keeps the index
-        CLUSTER rebuilt instead of building it a third time. CLUSTER marks the
-        index clustered, which is how a rerun after a crash knows the rewrite is
-        done (an index drop of massive sync clears the mark). The vacuum sets the
+        CLUSTER rebuilt instead of building it a third time. CLUSTER refuses an
+        invalid or partial index, so that first build cannot be made cheaper.
+        The _VOTES_CONSTRAINTS are dropped before CLUSTER, so that it rebuilds the
+        order index alone; the caller rebuilds them (_restore_votes_constraints),
+        and so does the next start after a stop in between (ensure_votes_constraints).
+        CLUSTER marks the index clustered, which is how a rerun after a crash knows
+        the rewrite is done (an index drop of massive sync clears the mark). The vacuum sets the
         visibility map the rewrite left empty; when other apps' snapshots keep it
         from doing so, the VisibilityWatch of live sync finishes it. CLUSTER keeps
         each row's xmin, so a BM25 build running beside it does not keep the
@@ -491,6 +511,10 @@ WHERE ic.table_name = '{table}' AND ic.index_constraint_name = '{cls._VOTES_ORDE
             log.info("[MASSIVE] Ordering %s by %s", table, cls._VOTES_ORDER_INDEX)
             cls._raise_votes_order_maintenance_settings(db_mgr.db)
             time_start = perf_counter()
+            drops = ', '.join(f'DROP CONSTRAINT IF EXISTS {name}' for name in cls._VOTES_CONSTRAINTS)
+            cls._retry_ddl(
+                lambda: db_mgr.db.query_no_return(f"ALTER TABLE {table} {drops}"), f"drop the constraints of {table}"
+            )
             cls._retry_ddl(
                 lambda: db_mgr.db.query_no_return(row._mapping['command']), f"build {cls._VOTES_ORDER_INDEX}"
             )
@@ -558,7 +582,71 @@ SELECT set_config('maintenance_work_mem',
     @classmethod
     def _order_and_restore_hive_votes(cls, db: Db, full_table_name: str) -> None:
         cls._order_hive_votes_by_post(db)
-        cls._restore_indexes_per_table(db, full_table_name)
+        cls._restore_votes_constraints(db, [(cls._restore_indexes_per_table, [db, full_table_name, True])])
+
+    @classmethod
+    def ensure_votes_constraints(cls, db: Db) -> None:
+        """Rebuild, on clones of `db`, the _VOTES_CONSTRAINTS a stop during the hive_votes ordering left missing.
+
+        A no-op when both exist. Runs before anything writes hive_votes after a
+        start: a replayed batch's vote upsert needs the unique constraint.
+        """
+        cls._restore_votes_constraints(db, [])
+
+    @classmethod
+    def _restore_votes_constraints(cls, db: Db, beside: Sequence[tuple[Callable[..., Any], Sequence[Any]]]) -> None:
+        """Build the missing _VOTES_CONSTRAINTS' indexes beside the `beside` tasks, then make them the constraints.
+
+        Each index is built on a connection of its own, its scan synchronized with
+        the others' (see _restore_indexes_per_table), with CREATE UNIQUE INDEX:
+        it takes the ShareLock other index builds share, where ALTER TABLE ADD
+        CONSTRAINT takes an ACCESS EXCLUSIVE lock for the whole build. ADD
+        CONSTRAINT ... USING INDEX then only marks the built index. An index left
+        built without its constraint by a stop in between is reused.
+        """
+        table = f'{SCHEMA_NAME}.hive_votes'
+        with AutoDbDisposer(db, 'votes_constraints') as db_mgr:
+            present = set(
+                db_mgr.db.query_col(
+                    f"SELECT conname FROM pg_constraint WHERE conrelid = '{table}'::regclass AND contype IN ('p', 'u')"
+                )
+            )
+            missing = [name for name in cls._VOTES_CONSTRAINTS if name not in present]
+            if not missing and not beside:
+                return
+            if missing:
+                log.info("[MASSIVE] Rebuilding %s of %s", ', '.join(missing), table)
+            time_start = perf_counter()
+            tasks = list(beside) + [(cls._build_votes_constraint_index, [db, name]) for name in missing]
+            with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
+                futures = [pool.submit(method, *args) for method, args in tasks]
+            for future in futures:
+                future.result()
+            for name in missing:
+                kind, _ = cls._VOTES_CONSTRAINTS[name]
+                cls._retry_ddl(
+                    lambda name=name, kind=kind: db_mgr.db.query_no_return(
+                        f"ALTER TABLE {table} ADD CONSTRAINT {name} {kind} USING INDEX {name}"
+                    ),
+                    f"add constraint {name}",
+                )
+            if missing:
+                log.info("[MASSIVE] Rebuilt %s of %s in %.4fs", ', '.join(missing), table, perf_counter() - time_start)
+
+    @classmethod
+    def _build_votes_constraint_index(cls, db: Db, name: str) -> None:
+        _, columns = cls._VOTES_CONSTRAINTS[name]
+        with AutoDbDisposer(db, f'build_{name}') as db_mgr:
+            cls._raise_votes_order_maintenance_settings(db_mgr.db)
+            db_mgr.db.query_no_return("SET synchronize_seqscans = on")
+            time_start = perf_counter()
+            cls._retry_ddl(
+                lambda: db_mgr.db.query_no_return(
+                    f"CREATE UNIQUE INDEX IF NOT EXISTS {name} ON {SCHEMA_NAME}.hive_votes ({columns})"
+                ),
+                f"build {name}",
+            )
+            log.info("[MASSIVE] Built %s in %.4fs", name, perf_counter() - time_start)
 
     @classmethod
     def _restore_bm25_index(cls, db) -> None:

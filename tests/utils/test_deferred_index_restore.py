@@ -34,7 +34,8 @@ def _db_state(initial_sync: bool, max_post_id: int = 0) -> Iterator[list[str]]:
     statements: list[str] = []
     db = MagicMock()
     db.query_all.return_value = []
-    db.query_col.return_value = []
+    # hive_votes keeps its primary key and unique constraint, so none is rebuilt.
+    db.query_col.side_effect = lambda sql, **kwargs: list(DbState._VOTES_CONSTRAINTS) if 'pg_constraint' in sql else []
     db.clone.return_value = db
     db.query_no_return.side_effect = statements.append
 

@@ -182,6 +182,10 @@ class SyncHiveDb:
         # crash-looping the process.
         self._check_unlogged_data_consistency()
 
+        # A stop during the hive_votes ordering may have left the table without the
+        # unique constraint a replayed batch's vote upsert names.
+        DbState.ensure_votes_constraints(self._db)
+
         # Check for unfinished batch from prior crash
         self._replay_crashed_batch()
 

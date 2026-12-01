@@ -60,3 +60,55 @@ Seconds for each of two repeats.
   37.4 s against 59 s with them. Rebuilding those two indexes is about a third of `CLUSTER`.
   Removing that, together with the order-index build that `CLUSTER` makes redundant, would
   take fewer passes over the heap rather than faster ones. That is the follow-up to #553.
+
+# Dropping the primary key and unique constraint before CLUSTER (#554)
+
+`CLUSTER` rebuilds every index the table has, and each rebuild scans the new heap again.
+#554 drops the primary key and the unique constraint before `CLUSTER`, so `CLUSTER` rebuilds
+only the order index. Their unique indexes are then built on two connections of their own,
+at the same time as the table's registered-index restore, and attached with
+`ADD CONSTRAINT ... USING INDEX` (`DbState._restore_votes_constraints`).
+
+`constraints.sh` runs the ordering and the restore of the three other registered indexes on
+`run.sh`'s table and container. It runs them each way: `cluster` as before, `rebuild` as #554
+does, and `all`, which builds all five indexes on separate sessions at once. For each step it
+reports the seconds, the heap blocks read from outside `shared_buffers` and the bytes the
+container read from disk (its cgroup's `io.stat`, which includes the sorts' temporary files).
+Both read counts are in heap sizes. The settings were 256 MB and 8 workers (this change's
+8 GB and 8 workers, scaled), and every session had `synchronize_seqscans` on, as the
+ordering's build sessions now set it. The runs were on the same shared host as above.
+
+| method, run | order index | CLUSTER | VACUUM | restore | total | heap reads | disk reads |
+|---|---|---|---|---|---|---|---|
+| cluster, 1 | 6.5 s | 62.0 s (3.93) | 3.7 s | 23.9 s (2.97) | 96.2 s | 8.89 | 10.80 |
+| cluster, 2 | 9.3 s | 71.4 s (3.94) | 7.5 s | 24.8 s (2.97) | 113.9 s | 8.91 | 11.16 |
+| cluster, 3 | 13.0 s | 48.9 s (3.94) | 5.4 s | 25.0 s (2.97) | 92.3 s | 8.91 | 11.10 |
+| **rebuild, 1** | 5.6 s | 44.1 s (1.95) | 8.7 s | 26.5 s (4.59) | 84.9 s | 8.54 | 9.95 |
+| **rebuild, 2** | 8.3 s | 38.9 s (1.95) | 5.4 s | 34.6 s (4.83) | 87.6 s | 8.78 | 10.04 |
+| **rebuild, 3** | 10.0 s | 35.8 s (1.95) | 4.8 s | 32.9 s (4.75) | 84.6 s | 8.70 | 10.76 |
+| all, 1 | 10.8 s | 75.9 s (1.95) | 12.6 s | 46.6 s (4.53) | 146.2 s | 8.48 | 9.80 |
+| all, 2 | 17.2 s | 74.3 s (1.95) | 8.6 s | 43.8 s (4.73) | 144.1 s | 8.68 | 10.50 |
+
+The numbers in brackets are the step's heap reads.
+
+- `CLUSTER` reads the heap 1.95 times instead of 3.94: two full passes are gone. It takes
+  39.6 s on average instead of 60.8 s (35% shorter), and the step takes 85.7 s instead of
+  100.8 s (15% shorter).
+- The two passes come back as builds that run beside the restore. The restore step reads
+  1.6 to 1.9 heap sizes more, and takes 2 to 10 s longer.
+- The concurrent builds share little of what they read. Over the whole step, heap reads fall
+  by 0.1 to 0.4 heap sizes and disk reads by about 0.8 (11.02 to 10.25 on average).
+  `synchronize_seqscans` only starts a scan where another one currently is. It does not keep
+  them together, and builds whose sorts consume tuples at different rates drift apart.
+  Building all five indexes at once shares no more, and the `all` runs fell into a period
+  when the host was busier (their `CLUSTER`, unchanged from `rebuild`, took 75 s).
+
+So the change takes two passes off `CLUSTER`'s serial path. It removes less than one pass of
+total I/O, about 0.8 of a heap size, from the ordering and the hive_votes index restore
+together. The order-index build before `CLUSTER` stays: `CLUSTER` refuses an invalid or
+partial index, and rebuilds the index it is given anyway. The two remaining ways to remove
+whole passes are to write hive_votes in post order during massive sync (partitioning by
+post) or to replace `CLUSTER`. A sort into a copy was measured slower (see
+`docs/hive-votes-post-order.md`).
+
+    CONTAINER=hv554-bench ./constraints.sh cluster rebuild cluster rebuild rebuild cluster all all
