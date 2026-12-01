@@ -9,17 +9,31 @@ api.syncad.com.
 ## What a sync from scratch does
 
 When an initial sync first restores its registered indexes, the `hive_votes` restore thread
-does three things before it restores that table's other indexes
+does four things before it restores that table's other indexes
 (`DbState._order_hive_votes_by_post`):
 
-1. It builds `hive_votes_post_id_voter_id_idx` from its registered command, which is
-   `CREATE INDEX IF NOT EXISTS`.
-2. It runs `CLUSTER hivemind_app.hive_votes USING hive_votes_post_id_voter_id_idx`. This
-   rewrites the heap in `(post_id, voter_id)` order and rebuilds the indexes massive sync
-   kept: the primary key, the `(voter_id, author_id, permlink_id)` unique constraint, and
-   the index from step 1. The other registered indexes are still dropped at this point.
-3. It runs `VACUUM (FREEZE, ANALYZE)` on the table, to set the visibility map and collect
+1. It drops the two indexes massive sync kept: the primary key and the
+   `(voter_id, author_id, permlink_id)` unique constraint.
+2. It builds `hive_votes_post_id_voter_id_idx` from its registered command, which is
+   `CREATE INDEX IF NOT EXISTS`. `CLUSTER` needs it to name the order, and refuses an
+   invalid or partial index, so this build cannot be skipped or made cheaper.
+3. It runs `CLUSTER hivemind_app.hive_votes USING hive_votes_post_id_voter_id_idx`. This
+   rewrites the heap in `(post_id, voter_id)` order and rebuilds every index the table has,
+   each with a scan of the new heap of its own. After step 1 that is only the index from
+   step 2.
+4. It runs `VACUUM (FREEZE, ANALYZE)` on the table, to set the visibility map and collect
    statistics.
+
+Then the thread restores the table's other registered indexes on one connection and, on
+two more, builds the unique indexes of the primary key and the unique constraint
+(`DbState._restore_votes_constraints`), all three at once. These sessions turn
+`synchronize_seqscans` back on (hivemind's connections turn it off), so their heap scans
+can share their reads. `CREATE UNIQUE INDEX` takes the `SHARE` lock other index builds
+also take; `ALTER TABLE ... ADD CONSTRAINT` would hold `ACCESS EXCLUSIVE` for the whole
+build. Once all three finish, `ADD CONSTRAINT ... USING INDEX` makes the two indexes the
+constraints, which changes only the catalog. Nothing writes `hive_votes` between step 1 and
+this point, because the restore runs with the massive pipeline drained. The vote upsert of
+the MASSIVE_WITH_INDEXES batches that follow names the unique constraint.
 
 Before step 1 the thread's session raises `maintenance_work_mem` to at least
 min(RAM/16, 8 GB) and `max_parallel_maintenance_workers` to at least 8, keeping a server
@@ -43,7 +57,10 @@ If the vacuum cannot mark the pages all-visible (another app's snapshot is older
 rows, #459), the VisibilityWatch of live sync vacuums the table again later.
 
 If the process stops after `CLUSTER` commits, `pg_index.indisclustered` shows that the
-rewrite is done, and the next start skips it. The step runs only during an initial sync
+rewrite is done, and the next start skips it. If it stops before the constraints are
+rebuilt, the next start rebuilds the missing ones before it replays any batch
+(`DbState.ensure_votes_constraints`). It reuses a unique index that was already built,
+and the index phase rebuilds them too. The step runs only during an initial sync
 (`DbState.is_initial_sync`). A catch-up massive sync on a node that has already finished
 one leaves the table unchanged.
 
@@ -70,8 +87,8 @@ rewrite is WAL-logged.
 
 Afterwards the table takes no extra disk space. While `CLUSTER` runs, the old heap stays in
 place until the command commits. The sort also spills to temporary files, roughly the size
-of the heap. Expect a transient peak of about twice the heap size (about 260 GB on mainnet),
-plus the rebuilt primary key and unique constraint.
+of the heap. Expect a transient peak of about twice the heap size (about 260 GB on mainnet).
+The primary key and unique constraint are dropped by then and come back after it.
 
 A parallel sort into an UNLOGGED copy, copied back into the truncated table, was tried
 instead (hivemind 27c626b3). It writes the table twice, and its copied tuples are neither
@@ -99,8 +116,10 @@ session therefore raises `maintenance_work_mem` to min(RAM/16, 8 GB) and
 `docs/measurements/hive-votes-ordering/` measures this against the unchanged `CLUSTER` on
 the same 40 M synthetic votes. Against a two-pass sort it shortens the step by about 40%.
 Where one pass is already enough, `CLUSTER` is about 8–29% shorter, through the parallel
-rebuild of the table's indexes. Rebuilding the primary key and unique constraint is about a
-third of `CLUSTER`.
+rebuild of the table's indexes. Rebuilding the primary key and unique constraint was about a
+third of `CLUSTER`. Since #554 `CLUSTER` no longer does that work: the same synthetic votes
+show it reading the heap twice instead of four times. The section on #554 in that note gives
+what the moved builds cost beside the restore.
 
 ## Existing nodes
 

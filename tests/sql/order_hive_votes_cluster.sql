@@ -1,5 +1,7 @@
 -- The rewrite of hive_votes in post order (DbState._order_hive_votes_by_post: the
--- order index from its registered command, then CLUSTER on it) keeps every row,
+-- primary key and unique constraint dropped, the order index from its registered
+-- command, then CLUSTER on it; DbState._restore_votes_constraints: the two
+-- constraints' unique indexes built, then made the constraints) keeps every row,
 -- stores them in (post_id, voter_id) order, and leaves the table with the same valid
 -- indexes and constraints and the index marked as the clustering one, the mark a
 -- restart reads to skip the rewrite.
@@ -57,8 +59,16 @@ BEGIN
 END;
 $$;
 
+ALTER TABLE hivemind_app.hive_votes
+  DROP CONSTRAINT IF EXISTS hive_votes_pkey, DROP CONSTRAINT IF EXISTS hive_votes_voter_id_author_id_permlink_id_uk;
 CREATE INDEX IF NOT EXISTS hive_votes_post_id_voter_id_idx ON hivemind_app.hive_votes (post_id, voter_id);
 CLUSTER hivemind_app.hive_votes USING hive_votes_post_id_voter_id_idx;
+CREATE UNIQUE INDEX IF NOT EXISTS hive_votes_pkey ON hivemind_app.hive_votes (id);
+CREATE UNIQUE INDEX IF NOT EXISTS hive_votes_voter_id_author_id_permlink_id_uk
+  ON hivemind_app.hive_votes (voter_id, author_id, permlink_id);
+ALTER TABLE hivemind_app.hive_votes ADD CONSTRAINT hive_votes_pkey PRIMARY KEY USING INDEX hive_votes_pkey;
+ALTER TABLE hivemind_app.hive_votes ADD CONSTRAINT hive_votes_voter_id_author_id_permlink_id_uk
+  UNIQUE USING INDEX hive_votes_voter_id_author_id_permlink_id_uk;
 
 DO $$
 DECLARE

@@ -53,6 +53,11 @@ fits one suite wall on a loaded host.
 The ordering's session raises maintenance_work_mem and max_parallel_maintenance_workers
 to the ordering's floor, and keeps the server's values where they are higher.
 
+The ordering drops hive_votes' primary key and unique constraint before its CLUSTER and
+rebuilds them after it. Stopped between the two, a rerun (from the start's check or from
+the index phase alone) leaves the CLUSTERed heap as it is and ends with both constraints
+and the serial run's indexes.
+
 Unlike a real initial sync, hive_votes and hive_posts keep their indexes through
 the run (putting hive_votes back in insertion order drops and rebuilds its own). With
 neither variable set every test is skipped.
@@ -180,6 +185,22 @@ class _ClusterSkippingDb(Db):
     def query_no_return(self, sql: str, **kwargs: Any) -> None:
         if not sql.lstrip().startswith('CLUSTER '):
             super().query_no_return(sql, **kwargs)
+
+
+class _StopBeforeConstraintsDb(Db):
+    """A connection, and its clones, that stop the process at the rebuild of hive_votes' constraints."""
+
+    def clone(self, name: str) -> Db:
+        return _StopBeforeConstraintsDb(self._url, name)
+
+    def query_no_return(self, sql: str, **kwargs: Any) -> None:
+        if sql.lstrip().startswith('CREATE UNIQUE INDEX'):
+            raise _Stopped(sql)
+        super().query_no_return(sql, **kwargs)
+
+
+class _Stopped(Exception):
+    """The process stopped by _StopBeforeConstraintsDb."""
 
 
 class _Finalization:
@@ -510,13 +531,35 @@ class _Finalization:
         )
 
     def order_without_cluster(self) -> dict[str, Any]:
-        """The ordering problems hive_votes is left with by its ordering with the CLUSTER left out."""
+        """The ordering problems hive_votes is left with by its ordering with the CLUSTER left out.
+
+        The constraints the ordering drops are rebuilt after it, as its caller does.
+        """
         db = _ClusterSkippingDb(self.url, 'finalization_equality_unclustered')
         try:
             DbState._order_hive_votes_by_post(db)
         finally:
             db.close()
+        DbState.ensure_votes_constraints(DbState.db())
         return self.votes_order_problems()
+
+    def votes_constraints(self) -> list[str]:
+        return self.column(
+            """
+            SELECT conname || ' ' || pg_get_constraintdef(oid) FROM pg_constraint
+            WHERE conrelid = 'hivemind_app.hive_votes'::regclass AND contype IN ('p', 'u') ORDER BY conname
+            """
+        )
+
+    def votes_indexes_unlike_the_serial_ones(self) -> list[str]:
+        votes = "definition LIKE '% ON hivemind_app.hive_votes %'"
+        return self.column(
+            f"""
+            ((SELECT definition FROM ({_INDEXES}) i WHERE {votes}) EXCEPT SELECT definition FROM fe_serial_indexes WHERE {votes})
+            UNION ALL
+            (SELECT definition FROM fe_serial_indexes WHERE {votes} EXCEPT SELECT definition FROM ({_INDEXES}) i WHERE {votes})
+            """
+        )
 
     def stale_post_ids(self) -> list[int]:
         """The posts whose saved pre-finalization values differ from the serial result's."""
@@ -637,6 +680,40 @@ def test_an_ordering_without_its_cluster_is_reported_out_of_order_and_unmarked(f
 
     assert set(problems) == {'hive_votes rows following a greater (post_id, voter_id)', 'ordering mark'}
     assert problems['ordering mark'] == f'{_ORDER_INDEX} is not marked as the clustering index'
+
+
+@pytest.mark.parametrize(
+    'checked_at_start',
+    [pytest.param(True, id='rebuilt at the start'), pytest.param(False, id='rebuilt by the index phase')],
+)
+def test_a_stop_after_the_cluster_skips_the_ordering_on_the_rerun_and_ends_with_every_constraint(
+    finalization: _Finalization, checked_at_start: bool
+) -> None:
+    constraints = finalization.votes_constraints()
+    assert len(constraints) == 2, f'hive_votes has constraints {constraints}, not its primary key and unique one'
+    finalization.restore_votes()
+    table = 'hivemind_app.hive_votes'
+    stopping = _StopBeforeConstraintsDb(finalization.url, 'finalization_equality_stopped')
+    try:
+        with pytest.raises(_Stopped):
+            DbState._order_and_restore_hive_votes(stopping, table)
+    finally:
+        stopping.close()
+    assert finalization.votes_constraints() == []
+    assert finalization.votes_order_problems() == {}, 'the stop came before the CLUSTER, so the check measures nothing'
+    heap = finalization.one(f"SELECT relfilenode FROM pg_class WHERE oid = '{table}'::regclass")
+
+    if checked_at_start:
+        DbState.ensure_votes_constraints(DbState.db())
+    DbState._order_and_restore_hive_votes(DbState.db(), table)
+
+    assert finalization.one(f"SELECT relfilenode FROM pg_class WHERE oid = '{table}'::regclass") == heap, (
+        'the rerun ordered hive_votes again'
+    )
+    assert finalization.votes_constraints() == constraints
+    assert finalization.votes_order_problems() == {}
+    assert finalization.differing_rows('hive_votes') == 0
+    assert finalization.votes_indexes_unlike_the_serial_ones() == []
 
 
 # Reputation-scored notifications written while the rescore is pending, scored from reputations
