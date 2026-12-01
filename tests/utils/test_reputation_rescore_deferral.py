@@ -11,6 +11,7 @@ from typing import Any
 from unittest.mock import MagicMock, patch
 
 from hive.db.db_state import DbState
+from hive.indexer.sync import SyncHiveDb
 
 
 class _FakeHaf:
@@ -40,8 +41,12 @@ class _FakeHaf:
         raise AssertionError(f"unexpected query: {sql}")
 
     def _query_all(self, sql: str, **kwargs: Any) -> Any:
-        assert '_reputation_rescore_pending' in sql and "'reptracker_app'" in sql, sql
-        return [] if self.pending_block is None else [(self.pending_block, self.reptracker_block)]
+        assert '_reputation_rescore_pending' in sql, sql
+        if self.pending_block is None:
+            return []
+        if "'reptracker_app'" in sql:
+            return [(self.pending_block, self.reptracker_block)]
+        return [(self.pending_block,)]
 
     def _execute(self, sql: str, **kwargs: Any) -> None:
         sql = ' '.join(sql.split())
@@ -165,3 +170,79 @@ def test_the_finalization_left_rescore_runs_in_live_sync_after_reptracker_catche
     _live(haf, 210)
     assert haf.rescored()
     assert haf.pending_block is None
+
+
+def _stop_at_test_max_block(haf: _FakeHaf, reptracker_step: int = 10, stops_at: int | None = None) -> list[Any]:
+    """Reach --test-max-block at block 200 (an initial sync, no live sync after it), recording what ran in order.
+
+    Each poll of reptracker advances it by `reptracker_step` blocks; its block processor
+    exits once it reaches `stops_at`.
+    """
+    calls: list[Any] = []
+
+    def finalize(last_imported: int, last_completed: int) -> bool:
+        completed, finalization_calls = _finish(haf)
+        calls.extend(finalization_calls)
+        return completed
+
+    def rescore(db: Any) -> None:
+        calls.append(('rescore', haf.reptracker_block))
+        haf.pending_block = None
+
+    def poll(seconds: float) -> None:
+        haf.reptracker_block += reptracker_step
+        if stops_at is not None and haf.reptracker_block >= stops_at:
+            haf.reptracker_block = stops_at
+            haf.processor_running = False
+
+    sync = SyncHiveDb.__new__(SyncHiveDb)
+    sync._db = MagicMock()
+    sync._massive_consume_blocks_futures = None
+    sync._last_block_to_process = 200
+    with (
+        patch('hive.indexer.sync.can_continue_thread', return_value=True),
+        patch.object(SyncHiveDb, '_drain_massive_pipeline', staticmethod(lambda: True)),
+        patch.object(SyncHiveDb, '_on_stop_synchronization', lambda *a, **kw: calls.append(('stop',))),
+        patch('hive.indexer.sync.Blocks.last_completed', return_value=100),
+        patch.object(DbState, 'ensure_indexes_are_enabled'),
+        patch.object(DbState, 'ensure_finalize_massive_sync', staticmethod(finalize)),
+        patch.object(DbState, 'db', staticmethod(lambda: haf.db)),
+        patch.object(DbState, '_finish_reputation_notification_scores', staticmethod(rescore)),
+        patch('hive.signals.can_continue_thread', lambda: True),
+        patch('hive.db.db_state.sleep', side_effect=poll),
+    ):
+        assert sync._break_requested(200, active_connections_before=[])
+    return calls
+
+
+def test_a_sync_stopping_at_test_max_block_behind_reptracker_rescores_before_it_stops() -> None:
+    """No live sync follows to run the rescore finalization left pending: it waits for reptracker and runs it."""
+    haf = _FakeHaf(120)
+    calls = _stop_at_test_max_block(haf)
+    assert calls == [('marker', 200), ('rescore', 200), ('stop',)]
+    assert haf.pending_block is None
+
+
+def test_a_sync_stopping_at_test_max_block_rescores_when_reptracker_stops_short() -> None:
+    haf = _FakeHaf(120)
+    calls = _stop_at_test_max_block(haf, stops_at=150)
+    assert calls == [('marker', 200), ('rescore', 150), ('stop',)]
+    assert haf.pending_block is None
+
+
+def test_a_sync_stopping_at_test_max_block_with_reptracker_caught_up_rescores_once() -> None:
+    haf = _FakeHaf(250)
+    calls = _stop_at_test_max_block(haf)
+    assert calls == [('rescore', 250), ('marker', None), ('stop',)]
+
+
+def test_a_shutdown_while_waiting_for_reptracker_leaves_the_rescore_pending() -> None:
+    haf = _FakeHaf(120, pending_block=200)
+    with (
+        patch.object(DbState, 'db', staticmethod(lambda: haf.db)),
+        patch('hive.signals.can_continue_thread', lambda: False),
+        patch('hive.db.db_state.sleep', side_effect=AssertionError('waited after a shutdown request')),
+    ):
+        DbState.finish_pending_reputation_rescore()
+    assert haf.pending_block == 200
+    assert not haf.rescored()
