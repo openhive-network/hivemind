@@ -119,6 +119,8 @@ class DbState:
     # A pending reputation notification rescore logs its wait every this many live ranges.
     _REPTRACKER_LOG_EVERY_CHECKS = 100
     _rescore_wait_checks = 0
+    # A sync with no live sync to follow polls reptracker this often for a pending rescore.
+    _REPTRACKER_POLL_SECONDS = 1.0
 
     # Max retries for DDL operations that can deadlock with other HAF apps
     # (e.g. proxy-whitelist reading hivemind tables while hivemind drops FKs).
@@ -1299,6 +1301,40 @@ SELECT set_config('maintenance_work_mem',
             reptracker_block,
             perf_counter() - time_start,
         )
+
+    @classmethod
+    def finish_pending_reputation_rescore(cls) -> None:
+        """Run a rescore finalization left to live sync, for a sync that stops with no live sync to follow.
+
+        A sync stopped at --test-max-block (a test fixture's seed) never runs a live range,
+        so a rescore left pending would leave the notifications scored from the reputations
+        known when they were written. This waits, while a reputation_tracker block processor
+        runs, for reptracker to reach the pending block, then rescores as finalization would
+        have; with no processor running it rescores from the reputations as they are.
+        A shutdown requested meanwhile leaves the rescore pending. A no-op when nothing is pending.
+        """
+        db = cls.db()
+        rows = db.query_all(f"SELECT block_num FROM {SCHEMA_NAME}._reputation_rescore_pending LIMIT 1")
+        if not rows:
+            return
+        pending_block = rows[0][0]
+        checks = 0
+        while cls._reptracker_block(db) < pending_block and cls._reptracker_block_processor_running(db):
+            if cls._interrupted("pending reputation notification rescore"):
+                return
+            if checks % cls._REPTRACKER_LOG_EVERY_CHECKS == 0:
+                log.info(
+                    "No live sync follows: waiting for %s (block %d) to reach block %d "
+                    "to rescore reputation notifications",
+                    REPTRACKER_SCHEMA_NAME,
+                    cls._reptracker_block(db),
+                    pending_block,
+                )
+            checks += 1
+            sleep(cls._REPTRACKER_POLL_SECONDS)
+        # Logs the warning when reptracker stopped short of the block.
+        cls._reputation_rescore_due(db, pending_block)
+        cls._finish_reputation_notification_scores(db)
 
     @classmethod
     def _reputation_rescore_sql(cls) -> tuple[str, str]:

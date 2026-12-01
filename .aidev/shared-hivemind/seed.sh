@@ -142,6 +142,12 @@ if [[ ! "$head_block" =~ ^[0-9]+$ ]] || [ "$head_block" -lt "$MAX_BLOCK" ]; then
     echo "hivemind stopped at block '$head_block', short of $MAX_BLOCK; not freezing it" >&2
     exit 1
 fi
+# Its reputation notification scores would stay as written: no live sync runs here.
+pending="$(psql_pg -d "$USER_URL" -Atc 'select count(*) from hivemind_app._reputation_rescore_pending')"
+if [ "$pending" != "0" ]; then
+    echo "hivemind left its reputation notification rescore pending; not freezing it" >&2
+    exit 1
+fi
 
 echo "== freezing $template (head block $head_block)"
 cd /
