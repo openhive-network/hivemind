@@ -93,6 +93,7 @@ class SyncHiveDb:
         Community.start_block = self._conf.get("community_start_block")
         DbState.vacuum_workers = self._conf.get("vacuum_workers")
         DbState.finalization_workers = self._conf.get("finalization_workers")
+        DbState.votes_order_maintenance_work_mem = self._conf.get("votes_order_maintenance_work_mem")
         try:
             DbState.initialize(self._enter_sync, self._upgrade_schema)
         except TableSchemaBehindError as exc:

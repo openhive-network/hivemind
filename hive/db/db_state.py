@@ -113,6 +113,9 @@ class DbState:
     vacuum_workers = 4
     # Connections of finalization's range-split recompute; set from --finalization-workers.
     finalization_workers = 4
+    # The hive_votes ordering session's maintenance_work_mem floor; set from
+    # --votes-order-maintenance-work-mem.
+    votes_order_maintenance_work_mem = '1GB'
     _VACUUM_CONNECT_ATTEMPTS = 5
     _VACUUM_CONNECT_BACKOFF_SECONDS = 2.0
     _VISIBILITY_VACUUM_NAME = "visibility_vacuum"
@@ -176,11 +179,15 @@ class DbState:
     # sorts the whole table in maintenance_work_mem: when its sorted runs (each about
     # that size) outnumber what the memory merges at once (one per 272kB of it), the
     # merge takes another pass over the table, as PostgreSQL's default 64MB does on
-    # mainnet's 1.2 billion votes. A parallel index build gives each participant 32MB
-    # of it at least, so 64MB also leaves the order index build, and CLUSTER's rebuild
-    # of the table's indexes, one worker whatever max_parallel_maintenance_workers says.
-    _VOTES_ORDER_MEMORY_FRACTION = 16
-    _VOTES_ORDER_MAX_MEMORY_MB = 8192
+    # mainnet's 1.2 billion votes (130GB; about 190MB merges it in one). A parallel
+    # index build gives each participant 32MB of it at least, so 64MB also leaves the
+    # order index build, and CLUSTER's rebuild of the table's indexes, one worker
+    # whatever max_parallel_maintenance_workers says. The floor is sized from the
+    # database server, which need not be the indexer's host: the memory one at most an
+    # eighth of its shared_buffers, the workers at most half its max_parallel_workers,
+    # since the other tables' index restores, the BM25 build and hive_post_data's
+    # freeze run beside the ordering on the server's own settings.
+    _VOTES_ORDER_SHARED_BUFFERS_FRACTION = 8
     _VOTES_ORDER_WORKERS = 8
 
     # The full recompute splits the post ids into this many ranges per connection, so
@@ -524,19 +531,27 @@ FROM pg_class WHERE oid = '{table}'::regclass
 
     @classmethod
     def _raise_votes_order_maintenance_settings(cls, db: Db) -> None:
-        """Raise the session's maintenance settings to the ordering's floor; a higher server value stays."""
-        memory = f'{min(int(get_memory_amount() / cls._VOTES_ORDER_MEMORY_FRACTION), cls._VOTES_ORDER_MAX_MEMORY_MB)}MB'
+        """Raise the session's maintenance settings to the ordering's floor; a higher server value stays.
+
+        A floor of 0 leaves both at the server's values.
+        """
+        if cls.votes_order_maintenance_work_mem == '0':
+            return
         db.query_no_return(
             """
 SELECT set_config('maintenance_work_mem',
-                  CASE WHEN pg_size_bytes(current_setting('maintenance_work_mem')) < pg_size_bytes(:memory)
-                       THEN :memory ELSE current_setting('maintenance_work_mem') END,
+                  GREATEST(pg_size_bytes(current_setting('maintenance_work_mem')),
+                           LEAST(pg_size_bytes(:memory),
+                                 pg_size_bytes(current_setting('shared_buffers')) / :shared_buffers_fraction))
+                  / 1024 || 'kB',
                   FALSE),
        set_config('max_parallel_maintenance_workers',
-                  GREATEST(current_setting('max_parallel_maintenance_workers')::INT, :workers)::TEXT,
+                  GREATEST(current_setting('max_parallel_maintenance_workers')::INT,
+                           LEAST(:workers, current_setting('max_parallel_workers')::INT / 2))::TEXT,
                   FALSE)
 """,
-            memory=memory,
+            memory=cls.votes_order_maintenance_work_mem,
+            shared_buffers_fraction=cls._VOTES_ORDER_SHARED_BUFFERS_FRACTION,
             workers=cls._VOTES_ORDER_WORKERS,
         )
 

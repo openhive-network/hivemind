@@ -21,10 +21,10 @@ does three things before it restores that table's other indexes
 3. It runs `VACUUM (FREEZE, ANALYZE)` on the table, to set the visibility map and collect
    statistics.
 
-Before step 1 the thread's session raises `maintenance_work_mem` to at least
-min(RAM/16, 8 GB) and `max_parallel_maintenance_workers` to at least 8, keeping a server
-value that is higher (`DbState._raise_votes_order_maintenance_settings`). See "Maintenance
-settings" below.
+Before step 1 the thread's session raises `maintenance_work_mem` and
+`max_parallel_maintenance_workers` to a floor sized from the database server, keeping a
+server value that is higher (`DbState._raise_votes_order_maintenance_settings`). See
+"Maintenance settings" below.
 
 The restore that follows skips the index from step 1, because it already exists. The other
 tables restore their indexes in parallel threads, so they don't wait for this step. Hivemind
@@ -92,9 +92,31 @@ checkpoint:
 `CLUSTER` sorts the whole heap in `maintenance_work_mem`. PostgreSQL's default of 64 MB makes
 that sort take a second merge pass over mainnet's 1.2 billion votes. It also leaves a
 parallel index build one worker, since each participant gets at least 32 MB. The ordering's
-session therefore raises `maintenance_work_mem` to min(RAM/16, 8 GB) and
-`max_parallel_maintenance_workers` to 8 when the server's values are lower. The
-`max_parallel_workers` pool shared with the other apps still bounds the workers it launches.
+session therefore raises, where the server's values are lower:
+
+- `maintenance_work_mem` to `--votes-order-maintenance-work-mem`
+  (`VOTES_ORDER_MAINTENANCE_WORK_MEM`, default 1 GB), but at most to an eighth of the server's
+  `shared_buffers`.
+- `max_parallel_maintenance_workers` to 8, but at most to half the server's
+  `max_parallel_workers`.
+
+`--votes-order-maintenance-work-mem=0` keeps both at the server's values.
+
+About 190 MB already merges mainnet's 130 GB heap in one pass, and 1 GB gives each of 9
+participants of a parallel build over 100 MB, so a larger floor buys little. The floor comes
+from the database server's settings, not from the RAM of the host the indexer runs on: the
+two are often different machines (a CI gate cloning a database on a shared server, or a HAF
+container limited below its host's RAM). The ordering doesn't run alone either. The other
+tables' index restores, the BM25 build and `hive_post_data`'s freeze run beside it with the
+server's own settings, and their parallel builds draw on the same `max_parallel_workers`
+pool, which also bounds the workers the ordering launches.
+
+Until #558 the floor was min(RAM/16, 8 GB) of the indexer's host with 8 workers. On a CI
+gate host with 247 GB of RAM that set 8 GB, twice the shared test server's own 4 GB inside
+a 40 GB container, and the server's backends were killed. On that server (`shared_buffers`
+16 GB, `maintenance_work_mem` 4 GB, `max_parallel_maintenance_workers` 4,
+`max_parallel_workers` 8) the new rule keeps its own values whatever the gate host; on a
+server with PostgreSQL's defaults beyond `shared_buffers` 16 GB it gives 1 GB and 4 workers.
 
 `docs/measurements/hive-votes-ordering/` measures this against the unchanged `CLUSTER` on
 the same 40 M synthetic votes. Against a two-pass sort it shortens the step by about 40%.

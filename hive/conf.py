@@ -56,6 +56,13 @@ def _positive_int(value: str) -> int:
     return number
 
 
+def _memory_size(value: str) -> str:
+    size = value.strip()
+    if size != '0' and not re.fullmatch(r'[1-9][0-9]*(kB|MB|GB|TB)', size):
+        raise argparse.ArgumentTypeError(f'expected 0 or a whole number with a unit of kB, MB, GB or TB, got {value}')
+    return size
+
+
 class Conf:
     """Manages sync configuration via args, ENVs, and hive.conf."""
 
@@ -138,6 +145,16 @@ class Conf:
             help='after an initial massive sync, the connections that recompute the posts\' vote aggregates and '
             'children counts, each on its own range of posts',
             default=4,
+        )
+        add(
+            '--votes-order-maintenance-work-mem',
+            type=_memory_size,
+            env_var='VOTES_ORDER_MAINTENANCE_WORK_MEM',
+            help='when an initial sync orders hive_votes by post, its session raises the database server\'s '
+            'maintenance_work_mem to at least this, at most to an eighth of the server\'s shared_buffers, and '
+            'max_parallel_maintenance_workers to at most half its max_parallel_workers; a higher server value stays '
+            '(0 = keep both server values)',
+            default='1GB',
         )
 
         # --sync-to-s3 seems to be unnecessary
