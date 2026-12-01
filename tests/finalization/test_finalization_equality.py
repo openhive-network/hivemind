@@ -51,7 +51,8 @@ posts. They share the module's one setup and serial run, so the whole module
 fits one suite wall on a loaded host.
 
 The ordering's session raises maintenance_work_mem and max_parallel_maintenance_workers
-to the ordering's floor, and keeps the server's values where they are higher.
+to the ordering's floor, which the database server's shared_buffers and
+max_parallel_workers bound, and keeps the server's values where they are higher.
 
 Unlike a real initial sync, hive_votes and hive_posts keep their indexes through
 the run (putting hive_votes back in insertion order drops and rebuilds its own). With
@@ -66,10 +67,10 @@ neither variable set every test is skipped.
 from __future__ import annotations
 
 import os
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import psycopg2
 import psycopg2.extensions
@@ -693,25 +694,41 @@ def test_a_rescore_left_to_live_sync_gives_the_notifications_of_a_finalization_t
         finalization.run('DELETE FROM hivemind_app._reputation_rescore_pending')
 
 
+_MB = 2**20
+_GB = 2**30
+
+
 @pytest.mark.parametrize(
-    ('server', 'session'),
+    ('server', 'floor', 'session'),
     [
-        pytest.param(('64MB', '2'), ('4GB', '8'), id='below the floor'),
-        pytest.param(('16GB', '12'), ('16GB', '12'), id='above the floor'),
+        pytest.param(('64MB', '2', '8'), '1GB', (lambda eighth: min(_GB, eighth), '4'), id='below the floor'),
+        pytest.param(('16GB', '12', '8'), '1GB', (lambda eighth: 16 * _GB, '12'), id='above the floor'),
+        pytest.param(('64MB', '2', '8'), '1TB', (lambda eighth: eighth, '4'), id='floor above the server'),
+        pytest.param(('64MB', '2', '8'), '0', (lambda eighth: 64 * _MB, '2'), id='turned off'),
+        pytest.param(('64MB', '2', '2'), '1GB', (lambda eighth: min(_GB, eighth), '2'), id='few parallel workers'),
     ],
 )
 def test_the_ordering_raises_its_sessions_maintenance_settings_to_its_floor_and_keeps_higher_ones(
-    server: tuple[str, str], session: tuple[str, str]
+    server: tuple[str, str, str], floor: str, session: tuple[Callable[[int], int], str]
 ) -> None:
+    """The floor follows the server's settings, whatever the RAM of the indexer's host."""
     assert _URL is not None
     db = Db(_URL, 'finalization_equality_order_settings')
     try:
         db.query_no_return(f"SET maintenance_work_mem = '{server[0]}'")
         db.query_no_return(f'SET max_parallel_maintenance_workers = {server[1]}')
-        with patch('hive.db.db_state.get_memory_amount', lambda: 65536.0):
+        db.query_no_return(f'SET max_parallel_workers = {server[2]}')
+        shared_buffers_eighth = db.query_one("SELECT pg_size_bytes(current_setting('shared_buffers')) / 8")
+        with (
+            patch.object(DbState, 'votes_order_maintenance_work_mem', floor),
+            patch('hive.utils.misc.psutil.virtual_memory', lambda: MagicMock(total=2**40)),
+        ):
             DbState._raise_votes_order_maintenance_settings(db)
 
-        settings = (db.query_one('SHOW maintenance_work_mem'), db.query_one('SHOW max_parallel_maintenance_workers'))
-        assert settings == session
+        settings = (
+            db.query_one("SELECT pg_size_bytes(current_setting('maintenance_work_mem'))"),
+            db.query_one('SHOW max_parallel_maintenance_workers'),
+        )
+        assert settings == (session[0](shared_buffers_eighth), session[1])
     finally:
         db.close()
