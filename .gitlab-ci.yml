@@ -12,16 +12,28 @@ stages:
 # AIDEV branches (ai/*, session/*) and pushes to aidev/integration run no
 # pipeline: AIDEV verifies them through .aidev/project.yaml. A pipeline started
 # from the web UI or the API still runs on aidev/integration (e.g. for its MR).
-# The last two rules are the included Branch-Pipelines template's, which this
-# block replaces.
+# The other rules are the included Branch-Pipelines template's, which this
+# block replaces, each split by ref protection: RUNNER_TRUST, in every job's
+# tags, sends protected refs to the trusted runners and all others to the
+# untrusted ones (common-ci-configuration's docs/runner-trust.md).
 workflow:
   rules:
   - if: $CI_COMMIT_BRANCH =~ /^(ai|session)\//
     when: never
   - if: $CI_COMMIT_BRANCH == "aidev/integration" && $CI_PIPELINE_SOURCE !~ /^(web|api)$/
     when: never
-  - if: $CI_COMMIT_TAG
-  - if: $CI_COMMIT_BRANCH
+  - if: $CI_COMMIT_TAG && $CI_COMMIT_REF_PROTECTED == "true"
+    variables:
+      RUNNER_TRUST: "trusted"
+  - if: $CI_COMMIT_TAG && $CI_COMMIT_REF_PROTECTED != "true"
+    variables:
+      RUNNER_TRUST: "untrusted"
+  - if: $CI_COMMIT_BRANCH && $CI_COMMIT_REF_PROTECTED == "true"
+    variables:
+      RUNNER_TRUST: "trusted"
+  - if: $CI_COMMIT_BRANCH && $CI_COMMIT_REF_PROTECTED != "true"
+    variables:
+      RUNNER_TRUST: "untrusted"
 
 include:
 - template: Workflows/Branch-Pipelines.gitlab-ci.yml
@@ -232,6 +244,7 @@ default:
 .shared_tags:
   tags: &shared_tags
   - public-runner-docker
+  - $RUNNER_TRUST
 
 .start-timer:
 - ./scripts/ci/timer.sh start
@@ -451,6 +464,7 @@ prepare_haf_data:
   - echo "Using HAF image:${HAF_IMAGE_NAME} (commit:${HAF_COMMIT})"
   tags:
   - public-runner-docker
+  - $RUNNER_TRUST
   - data-cache-storage
   - fastest
 
@@ -506,6 +520,7 @@ extract-swagger-json:
     INPUT_SQL_SWAGGER_FILE: "${CI_PROJECT_DIR}/hive/db/sql_scripts/endpoints/endpoint_schema.sql"
   tags:
   - public-runner-docker
+  - $RUNNER_TRUST
 
 generate_python_api_client:
   extends: .python_api_package_generate
@@ -515,6 +530,7 @@ generate_python_api_client:
     artifacts: true
   tags:
   - public-runner-docker
+  - $RUNNER_TRUST
 
 build_python_api_client_wheel:
   extends: .python_api_package_build
@@ -524,6 +540,7 @@ build_python_api_client_wheel:
     artifacts: true
   tags:
   - public-runner-docker
+  - $RUNNER_TRUST
 
 cleanup_hivemind_haf_cache_manual:
   extends: .cleanup_cache_manual_template
@@ -532,6 +549,7 @@ cleanup_hivemind_haf_cache_manual:
     CLEANUP_PATH_PATTERN: "/cache/haf_hivemind_sync_*"
   tags:
   - public-runner-docker
+  - $RUNNER_TRUST
   - data-cache-storage
 
 # This job cleans up both Hivemind-specific cache and cache shared between projects, so it should be used in emergencies only.
@@ -543,6 +561,7 @@ cleanup_haf_cache_manual:
     CLEANUP_PATH_PATTERN: "/cache/haf_hivemind_sync_* /cache/replay_data_haf_*"
   tags:
   - public-runner-docker
+  - $RUNNER_TRUST
   - data-cache-storage
 
 # Cleans up cache after tests. Must depend on all jobs that use
@@ -560,6 +579,7 @@ cleanup_pipeline_cache:
   when: manual
   tags:
   - public-runner-docker
+  - $RUNNER_TRUST
   - data-cache-storage
 
 sync:
@@ -925,6 +945,7 @@ sync:
     - .postgrest_only_mode  # Marker file for PostgREST-only mode
   tags:
   - public-runner-docker
+  - $RUNNER_TRUST
   - data-cache-storage
   - fastest
 
@@ -1164,6 +1185,7 @@ e2e_benchmark_on_postgrest:
     - version.log
   tags:
   - public-runner-docker
+  - $RUNNER_TRUST
   - data-cache-storage
   - fastest
 
@@ -1177,6 +1199,7 @@ test_python_api_wheel:
     GIT_SUBMODULE_STRATEGY: none
   tags:
   - public-runner-docker
+  - $RUNNER_TRUST
 
 # One call of the installed wheel through the runtime package's transport, against the first public endpoint answering
 python_api_client_test:
@@ -1220,6 +1243,7 @@ python_api_client_test:
     EOF
   tags:
   - public-runner-docker
+  - $RUNNER_TRUST
 
 # Publish to registry.hive.blog - pull/retag/push only, no rebuild
 publish_images:
@@ -1238,6 +1262,7 @@ deploy_python_api_package_to_gitlab:
   - job: test_python_api_wheel
   tags:
   - public-runner-docker
+  - $RUNNER_TRUST
 
 Trigger benchmark-results-collector:
   stage: collector
