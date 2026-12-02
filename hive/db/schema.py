@@ -3,6 +3,8 @@
 import hashlib
 import logging
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -266,7 +268,26 @@ def _postgrest_scripts() -> list[str]:
     return [os.path.normpath(f'postgrest/{include.strip()}') for include in includes]
 
 
+# Taken by every session that runs setup_runtime_code. Its GRANTs and CREATE OR REPLACE statements update shared
+# catalog rows (pg_namespace ACLs, pg_default_acl, pg_proc) without waiting on another session's update of them, and
+# fail with "tuple concurrently updated" when two hivemind processes start together.
+_RUNTIME_CODE_LOCK_KEY = "hashtext('hivemind_setup_runtime_code')"
+
+
+@contextmanager
+def _runtime_code_lock(db: Db) -> Iterator[None]:
+    """Hold the session-level advisory lock that serializes setup_runtime_code across sessions."""
+    if not db.query_one(f"SELECT pg_try_advisory_lock({_RUNTIME_CODE_LOCK_KEY})"):
+        log.info("Waiting for another session to finish setting up hivemind's runtime code")
+        db.query_no_return(f"SELECT pg_advisory_lock({_RUNTIME_CODE_LOCK_KEY})")
+    try:
+        yield
+    finally:
+        db.query_no_return(f"SELECT pg_advisory_unlock({_RUNTIME_CODE_LOCK_KEY})")
+
+
 def setup_runtime_code(db) -> None:
+    """Load hivemind's runtime SQL as `db`'s role, one session at a time across all hivemind processes."""
     sql_scripts = [
         "utility_functions.sql",
         "follow_ops.sql",
@@ -304,6 +325,11 @@ def setup_runtime_code(db) -> None:
         *_postgrest_scripts(),
     ]
 
+    with _runtime_code_lock(db):
+        _load_runtime_code(db, sql_scripts)
+
+
+def _load_runtime_code(db: Db, sql_scripts: list[str]) -> None:
     sql_scripts_dir_path = Path(__file__).parent / 'sql_scripts'
     for script in sql_scripts:
         execute_sql_script(db.query_no_return, sql_scripts_dir_path / script)
