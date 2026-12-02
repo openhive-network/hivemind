@@ -374,6 +374,7 @@ def tree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         'hivemind_smoke.py',
         'hivemind_rewriter.py',
         'junit_cases.py',
+        'junit_progress.py',
     ):
         shutil.copy(AIDEV / name, root / '.aidev' / name)
     shutil.copy(FIXTURE_PY, root / '.aidev' / 'shared-hivemind' / 'shared_fixture.py')
@@ -595,6 +596,69 @@ def test_the_finalization_step_clones_a_database_of_its_own_and_drops_it_when_th
         lines[-1]
         == 'the finalization equality test failed without running its tests and recording each failure (exit 4)'
     )
+
+
+def _progress_cases(report: Path) -> list[tuple[str, str, str]]:
+    """Each case of the junit at `report`: (classname, name, its outcome's tag or 'passed')."""
+    return [
+        (case.get('classname', ''), case.get('name', ''), next((child.tag for child in case), 'passed'))
+        for case in ET.parse(report).getroot().iter('testcase')
+    ]
+
+
+def test_a_finalization_run_stopped_from_outside_leaves_the_tests_it_ended_and_the_one_it_was_in(
+    tree: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recipe = fixture.recipe_of_tree(str(tree), HAF)
+    monkeypatch.setenv('FAKE_TEMPLATES', f'{REV_B}:{recipe}')
+    (tree / 'tests' / 'finalization').mkdir(parents=True)
+    (tree / 'tests' / 'finalization' / 'test_sample.py').write_text(
+        'import os\nimport signal\n\nimport pytest\n\n\n'
+        'def test_a():\n    pass\n\n\n'
+        'def test_f():\n    assert 1 == 2\n\n\n'
+        "@pytest.mark.skip(reason='not here')\ndef test_s():\n    pass\n\n\n"
+        # The suite's timeout kills the step and pytest under it.
+        "@pytest.mark.parametrize('n', [1])\ndef test_b(n):\n    os.kill(os.getppid(), signal.SIGKILL)\n"
+        '    os.kill(os.getpid(), signal.SIGKILL)\n\n\n'
+        'def test_never():\n    pass\n'
+    )
+    out = tmp_path / 'out'
+
+    rc, _, _ = _run_step(tree, out, step='hivemind_finalization.py')
+
+    assert rc == -9
+    assert not (out / 'finalization.xml').exists()
+    classname = 'tests.finalization.test_sample'
+    assert _progress_cases(out / 'finalization-progress.xml') == [
+        (classname, 'test_a', 'passed'),
+        (classname, 'test_f', 'failure'),
+        (classname, 'test_s', 'skipped'),
+        (classname, 'test_b[1]', 'error'),
+    ]
+
+
+def test_a_finalization_run_ending_on_its_own_leaves_only_pytests_report(
+    tree: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recipe = fixture.recipe_of_tree(str(tree), HAF)
+    monkeypatch.setenv('FAKE_TEMPLATES', f'{REV_B}:{recipe}')
+    (tree / 'tests' / 'finalization').mkdir(parents=True)
+    (tree / 'tests' / 'finalization' / 'test_sample.py').write_text(
+        'import pytest\n\n\ndef test_a():\n    pass\n\n\n'
+        "def test_b():\n    assert 1 == 2\n\n\n@pytest.mark.skip(reason='not here')\ndef test_c():\n    pass\n"
+    )
+    out = tmp_path / 'out'
+
+    rc, _, _ = _run_step(tree, out, step='hivemind_finalization.py')
+
+    assert rc == 1
+    assert sorted(path.name for path in out.glob('*.xml')) == ['finalization.xml']
+    classname = 'tests.finalization.test_sample'
+    assert _progress_cases(out / 'finalization.xml') == [
+        (classname, 'test_a', 'passed'),
+        (classname, 'test_b', 'failure'),
+        (classname, 'test_c', 'skipped'),
+    ]
 
 
 def _admin_scripts(calls: list[dict[str, Any]]) -> list[str]:

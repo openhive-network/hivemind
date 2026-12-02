@@ -11,7 +11,10 @@ step would take (hivemind_tavern.clone_fixture: the tree's schema revision and
 sync recipe, a seed request on a miss), runs the test there, writing
 OUT_DIR/finalization.xml and pytest's output, its --durations table last, to
 OUT_DIR/finalization-tests.log, and drops the clone, also
-when the run fails. The PostgREST SQL is not reloaded: the test reads none of it,
+when the run fails. While pytest runs, OUT_DIR/finalization-progress.xml holds a
+case per test that has ended and the running test as an error (.aidev/junit_progress.py),
+so a run the suite's timeout kills still reports what it finished and where it was;
+pytest removes it when it ends on its own. The PostgREST SQL is not reloaded: the test reads none of it,
 and loads the finalization SQL it tests from this tree itself. .aidev/run-checks.sh
 runs this step only for a change to the finalization (FINALIZATION_INPUTS); its
 finalization-small step runs the test on the small fixture for every change.
@@ -61,9 +64,11 @@ PATCHLEVEL_SQL = hivemind_tavern.shared_fixture.PATCHLEVEL_SQL
 
 STEP = "finalization"
 TESTS = os.path.join("tests", "finalization")
-# The equality test took 1147-1517 s on its own: the rest of the 2100 s wall, less the clone and upgrade.
-SEED_WAIT = 420
+# At 5M the equality test takes about 1390 s on a steem host (2114 s on steem-13 for #564, less the 725 s of
+# its small-fixture-only tests): with this wait, the clone and an upgrade it stays inside 80 % of the 2100 s wall.
+SEED_WAIT = 240
 SEED_POLL = 30
+PROGRESS_REPORT = f"{STEP}-progress.xml"
 # hive/db/schema.py's perform_db_upgrade, in its order.
 UPGRADE_SCRIPTS = (
     "upgrade/upgrade_table_schema.sql",
@@ -173,7 +178,7 @@ def _run_tests(run_url: str, targets: list[str], out: str) -> int:
     env = dict(
         os.environ,
         HIVEMIND_FINALIZATION_DB_URL=run_url,
-        PYTHONPATH=hivemind_tavern.ROOT,
+        PYTHONPATH=os.pathsep.join((hivemind_tavern.ROOT, os.path.dirname(os.path.abspath(__file__)))),
         PYTHONFAULTHANDLER="1",
         PYTHONUNBUFFERED="1",
     )
@@ -181,6 +186,7 @@ def _run_tests(run_url: str, targets: list[str], out: str) -> int:
         sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "--rootdir", hivemind_tavern.ROOT,
         "-v", "--tb=short", "--log-level=INFO", "--durations=0",
         f"--junitxml={os.path.join(out, f'{STEP}.xml')}",
+        "-p", "junit_progress", f"--junit-progress={os.path.join(out, PROGRESS_REPORT)}",
         *targets,
     ]  # fmt: skip
     t0 = time.monotonic()

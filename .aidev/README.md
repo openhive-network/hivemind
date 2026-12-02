@@ -69,7 +69,15 @@ the parallel run and comparison 640 s, the planted defects 417 s), and ran past 
 minutes beside the tavern groups on steem-3; with the planted defects on the shared
 setup, 1147 s (469 s, 579 s and 99 s). Counting the seed wait, `run_full_tests` took
 up to about an hour more with it (1952–3685 s for #546 and #547), so it runs only for a
-change to the finalization; `finalization-small`, in `checks`, takes seconds.
+change to the finalization; `finalization-small`, in `checks`, takes seconds. With the
+stop-and-rerun and rescore hand-over tests the module grew to 2114 s on steem-13 (#564),
+and timed out at 2100 s once. Those tests check logic the small fixture covers, so at 5M
+they are skipped, which leaves about 1390 s (setup and serial run 433 s, the two parallel
+runs 437 s and 435 s, the planted defects 84 s): 66 % of the wall, and with the 240 s
+seed wait under 80 % of it. While the module runs, `finalization-progress.xml` holds a
+case for each test that has ended and the running one as an error
+(`.aidev/junit_progress.py`), so a run the wall cuts reports where it was; pytest
+removes it when the run ends on its own, `finalization.xml` then holding every case.
 
 Not covered yet: the python API client tests and the benchmarks. They stay in GitLab CI.
 
@@ -276,8 +284,8 @@ requesting the seed (step 2 above) it:
 
 1. waits for it: it polls `hivemind_shared.health()` every 30 s, printing
    `waiting for the seed of schema revision <rev> (<request state>, <n>s left)`, for up
-   to `HIVEMIND_FINALIZATION_SEED_WAIT` seconds (default 420: the test takes
-   1147–1517 s of the 2100 s wall), and runs on the template once it is listed. It
+   to `HIVEMIND_FINALIZATION_SEED_WAIT` seconds (default 240: the test takes
+   about 1390 s of the 2100 s wall), and runs on the template once it is listed. It
    stops waiting when the request is marked `failed`, and does not wait when no seed
    was requested (uncommitted schema or recipe edits). A seed takes 15–20 minutes, so
    the wait mostly helps a seed already under way;

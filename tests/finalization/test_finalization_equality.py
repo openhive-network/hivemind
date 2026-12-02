@@ -59,6 +59,9 @@ rebuilds them after it. Stopped between the two, a rerun (from the start's check
 the index phase alone) leaves the CLUSTERed heap as it is and ends with both constraints
 and the serial run's indexes.
 
+On the 5M fixture the stop-and-rerun and rescore hand-over tests are skipped: they check
+logic the small fixture covers, and at that scale only add run time.
+
 Unlike a real initial sync, hive_votes and hive_posts keep their indexes through
 the run (putting hive_votes back in insertion order drops and rebuilds its own). With
 neither variable set every test is skipped.
@@ -92,6 +95,11 @@ _URL = _SMALL_URL or os.environ.get('HIVEMIND_FINALIZATION_DB_URL')
 pytestmark = pytest.mark.skipif(
     not _URL,
     reason='neither HIVEMIND_FINALIZATION_SMALL_DB_URL nor HIVEMIND_FINALIZATION_DB_URL names a disposable database',
+)
+# Tests of the finalization's logic, not of its scale: the small fixture runs them for every change, and on
+# the 5M fixture they took 725 s of the suite's 2100 s wall.
+_small_fixture_only = pytest.mark.skipif(
+    not _SMALL_URL, reason='the small fixture checks this for every change; at 5M it adds only run time'
 )
 
 _SQL_SCRIPTS = Path(__file__).resolve().parents[2] / 'hive' / 'db' / 'sql_scripts'
@@ -683,6 +691,7 @@ def test_an_ordering_without_its_cluster_is_reported_out_of_order_and_unmarked(f
     assert problems['ordering mark'] == f'{_ORDER_INDEX} is not marked as the clustering index'
 
 
+@_small_fixture_only
 @pytest.mark.parametrize(
     'checked_at_start',
     [pytest.param(True, id='rebuilt at the start'), pytest.param(False, id='rebuilt by the index phase')],
@@ -731,6 +740,7 @@ WHERE type_id IN (11, 12, 13, 14, 15, 16)
 _NOT_REPUTATION_SCORED = "(r->>'type_id')::INT NOT IN (11, 12, 13, 14, 15, 16)"
 
 
+@_small_fixture_only
 def test_a_rescore_left_to_live_sync_gives_the_notifications_of_a_finalization_that_waited(
     finalization: _Finalization,
 ) -> None:
