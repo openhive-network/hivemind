@@ -11,12 +11,13 @@ from hive.indexer.ops_prefetch import OpsPrefetch
 from hive.indexer.sync import SyncHiveDb
 
 _PREFETCH = 'SELECT hivemind_app.prefetch_ops_staging('
+_WORK_MEM = '256MB'
 
 
 def _db(loaded_last: int | None, statements: list[str], release: threading.Event | None = None) -> MagicMock:
     """A connection whose prefetch_ops_staging returns `loaded_last`, after `release` is set when given."""
     db = MagicMock()
-    db.query_no_return.side_effect = statements.append
+    db.query_no_return.side_effect = lambda sql, **kwargs: statements.append(sql)
 
     def query_one(sql: str) -> Any:
         statements.append(sql)
@@ -30,17 +31,43 @@ def _db(loaded_last: int | None, statements: list[str], release: threading.Event
 
 def test_a_batch_uses_the_prefetch_that_covers_it() -> None:
     statements: list[str] = []
-    prefetch = OpsPrefetch(_db(2000, statements))
+    prefetch = OpsPrefetch(_db(2000, statements), _WORK_MEM)
 
     prefetch.start(1001, 2000)
 
     assert prefetch.take(1001, 2000) is not None
+    assert statements[0] == 'START TRANSACTION'
+    assert statements[2:] == [f'{_PREFETCH}1001, 2000)', 'COMMIT']
+    prefetch.close()
+
+
+def test_the_prefetch_raises_work_mem_inside_its_own_transaction() -> None:
+    db = _db(2000, [])
+    prefetch = OpsPrefetch(db, _WORK_MEM)
+    prefetch.start(1001, 2000)
+    prefetch.take(1001, 2000)
+
+    raised = [c for c in db.query_no_return.call_args_list if 'work_mem' in c.args[0]]
+    assert len(raised) == 1
+    # set_config's is_local argument: the floor ends with the prefetch's transaction
+    assert "'work_mem'" in raised[0].args[0] and 'TRUE' in raised[0].args[0]
+    assert raised[0].kwargs == {'work_mem': _WORK_MEM}
+    assert db.query_no_return.call_args_list.index(raised[0]) == 1
+    prefetch.close()
+
+
+def test_a_work_mem_of_0_keeps_the_server_value() -> None:
+    statements: list[str] = []
+    prefetch = OpsPrefetch(_db(2000, statements), '0')
+    prefetch.start(1001, 2000)
+    prefetch.take(1001, 2000)
+
     assert statements == ['START TRANSACTION', f'{_PREFETCH}1001, 2000)', 'COMMIT']
     prefetch.close()
 
 
 def test_a_shorter_range_from_the_same_block_is_served_from_the_prefetch() -> None:
-    prefetch = OpsPrefetch(_db(11000, []))
+    prefetch = OpsPrefetch(_db(11000, []), _WORK_MEM)
     prefetch.start(1001, 11000)
 
     assert prefetch.take(1001, 2000) is not None
@@ -58,7 +85,7 @@ def test_a_shorter_range_from_the_same_block_is_served_from_the_prefetch() -> No
 def test_a_batch_the_prefetch_does_not_cover_is_loaded_from_haf(
     loaded_last: int | None, batch: tuple[int, int]
 ) -> None:
-    prefetch = OpsPrefetch(_db(loaded_last, []))
+    prefetch = OpsPrefetch(_db(loaded_last, []), _WORK_MEM)
     prefetch.start(1001, 2000)
 
     assert prefetch.take(*batch) is None
@@ -67,7 +94,7 @@ def test_a_batch_the_prefetch_does_not_cover_is_loaded_from_haf(
 
 def test_take_waits_for_the_load_in_flight() -> None:
     release = threading.Event()
-    prefetch = OpsPrefetch(_db(2000, [], release))
+    prefetch = OpsPrefetch(_db(2000, [], release), _WORK_MEM)
     prefetch.start(1001, 2000)
     taken: list[float | None] = []
     taker = threading.Thread(target=lambda: taken.append(prefetch.take(1001, 2000)))
@@ -83,14 +110,14 @@ def test_take_waits_for_the_load_in_flight() -> None:
 
 
 def test_without_a_prefetch_a_batch_is_loaded_from_haf() -> None:
-    prefetch = OpsPrefetch(_db(2000, []))
+    prefetch = OpsPrefetch(_db(2000, []), _WORK_MEM)
 
     assert prefetch.take(1001, 2000) is None
     prefetch.close()
 
 
 def test_a_second_prefetch_before_the_first_is_taken_is_refused() -> None:
-    prefetch = OpsPrefetch(_db(2000, []))
+    prefetch = OpsPrefetch(_db(2000, []), _WORK_MEM)
     prefetch.start(1001, 2000)
 
     with pytest.raises(RuntimeError):
@@ -102,19 +129,19 @@ def test_a_failed_prefetch_is_rolled_back_and_raised_to_the_batch() -> None:
     statements: list[str] = []
     db = _db(2000, statements)
     db.query_one.side_effect = psycopg2.OperationalError('server closed the connection')
-    prefetch = OpsPrefetch(db)
+    prefetch = OpsPrefetch(db, _WORK_MEM)
     prefetch.start(1001, 2000)
 
     with pytest.raises(psycopg2.OperationalError):
         prefetch.take(1001, 2000)
-    assert statements == ['START TRANSACTION', 'ROLLBACK']
+    assert [s for s in statements if 'work_mem' not in s] == ['START TRANSACTION', 'ROLLBACK']
     prefetch.close()
 
 
 def test_close_discards_the_load_in_flight_and_closes_the_connection() -> None:
     db = _db(2000, [])
     db.query_one.side_effect = psycopg2.OperationalError('server closed the connection')
-    prefetch = OpsPrefetch(db)
+    prefetch = OpsPrefetch(db, _WORK_MEM)
     prefetch.start(1001, 2000)
 
     prefetch.close()

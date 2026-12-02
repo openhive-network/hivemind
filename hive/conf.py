@@ -156,6 +156,15 @@ class Conf:
             '(0 = keep both server values)',
             default='1GB',
         )
+        add(
+            '--massive-sync-prefetch-work-mem',
+            type=_memory_size,
+            env_var='MASSIVE_SYNC_PREFETCH_WORK_MEM',
+            help='during massive sync, the transaction that loads a batch\'s operations into the prefetch table '
+            '(prefetch_ops_staging) raises work_mem to at least this, so its sorts and hashes do not spill to temporary '
+            'files; live sync and other transactions keep the server value (0 = keep the server value)',
+            default='256MB',
+        )
 
         # --sync-to-s3 seems to be unnecessary
         add(
