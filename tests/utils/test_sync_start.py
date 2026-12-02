@@ -33,6 +33,7 @@ def _sync_start_statements() -> list[str]:
     sync = SyncHiveDb.__new__(SyncHiveDb)
     sync._db = db
     sync._conf = MagicMock()
+    sync._massive_sync_error = None
 
     with (
         patch('hive.indexer.sync.Blocks.set_head_date'),
