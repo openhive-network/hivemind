@@ -68,12 +68,15 @@ def test_terminate_stale_connections_polls_with_fresh_snapshots():
     for i, stmt in enumerate(sql):
         if 'pg_stat_activity' in stmt:
             assert sql[i - 1] == clear, f"pg_stat_activity read at {i} not preceded by a snapshot clear"
+            # Another database's hivemind on the same server (a concurrent test run) is not ours to terminate.
+            assert 'datname = current_database()' in stmt
     polls = [c for c in db.query_col.call_args_list]
     assert (
         polls
         == [
             call(
-                "SELECT application_name FROM pg_stat_activity WHERE application_name LIKE 'hivemind_%' AND pid != 4242"
+                "SELECT application_name FROM pg_stat_activity "
+                "WHERE datname = current_database() AND application_name LIKE 'hivemind_%' AND pid != 4242"
             )
         ]
         * 2

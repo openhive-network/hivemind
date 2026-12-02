@@ -39,6 +39,10 @@ from hive.utils.timer import Timer
 log = logging.getLogger(__name__)
 
 
+class MassiveSyncFailed(Exception):
+    """A massive sync stopped because a thread processing its batches raised; the cause is that exception."""
+
+
 class SyncHiveDb:
     time_start: float | None = None
 
@@ -61,6 +65,7 @@ class SyncHiveDb:
         self._massive_consume_blocks_futures: Future[int] | None = None
         self._massive_consume_blocks_thread_pool = ThreadPoolExecutor(max_workers=1)
         self._ops_prefetch: OpsPrefetch | None = None
+        self._massive_sync_error: Exception | None = None
         self.rate: dict[str, Any] = {}
 
     def __enter__(self):
@@ -216,6 +221,7 @@ class SyncHiveDb:
         while True:
             try:
                 self._main_loop(report_enter_to_stage, active_connections_before)
+                self._raise_massive_sync_error()
                 return
             except (psycopg2.OperationalError, psycopg2.InterfaceError) as e:
                 # Massive sync flushes batches from separate threads and
@@ -235,12 +241,14 @@ class SyncHiveDb:
             try:
                 self._wait_for_massive_consume()
                 Blocks.raise_stage_b_error()
-            except Exception:
+            except Exception as exc:
                 # Exception from massive sync thread (deadlock, FK violation, etc).
                 # Clear the future so _break_requested's _wait_for_massive_consume()
                 # won't re-raise, allowing _on_stop_synchronization() to run with
-                # sigint_during_massive=True (skipping FK/index restore).
+                # sigint_during_massive=True (skipping FK/index restore); run()
+                # raises it afterwards so the process exits non-zero.
                 log.warning("Exception from massive sync thread — deferring to shutdown handler")
+                self._record_massive_sync_error(exc)
                 self._massive_consume_blocks_futures = None
 
             last_imported_block = Blocks.last_imported()
@@ -629,8 +637,7 @@ class SyncHiveDb:
         self._db.query_no_return(f"DELETE FROM {SCHEMA_NAME}._batch_queue")
         self._db.query_no_return("COMMIT")
 
-    @staticmethod
-    def _drain_massive_pipeline() -> bool:
+    def _drain_massive_pipeline(self) -> bool:
         """Wait for pipelined massive sync's running Stage B; False when it failed.
 
         On failure its batch stays in _batch_queue for the replay, and as the Stage B
@@ -638,10 +645,24 @@ class SyncHiveDb:
         """
         try:
             Blocks.wait_for_stage_b()
-        except Exception:
+        except Exception as exc:
             log.warning("Exception from Stage B of massive sync — deferring to shutdown handler")
+            self._record_massive_sync_error(exc)
             return False
         return True
+
+    def _record_massive_sync_error(self, exc: Exception) -> None:
+        """Keep the first exception a massive sync thread raised, as the reason the sync stops."""
+        if self._massive_sync_error is None:
+            self._massive_sync_error = exc
+
+    def _raise_massive_sync_error(self) -> None:
+        """Raise MassiveSyncFailed when the sync stopped because a massive sync thread raised."""
+        error = self._massive_sync_error
+        if error is not None:
+            raise MassiveSyncFailed(
+                f"massive sync stopped because its worker thread raised {type(error).__name__}: {error}"
+            ) from error
 
     def _break_requested(self, last_imported_block, active_connections_before) -> bool:
         if not can_continue_thread():
@@ -809,9 +830,17 @@ class SyncHiveDb:
             # During massive sync, skip expensive index/FK rebuild — the _batch_queue
             # table ensures crash recovery will replay the interrupted batch on restart,
             # and massive sync will continue without indexes anyway.
-            log.info(
-                "SIGINT during massive sync — relying on batch queue for crash recovery, skipping index/FK rebuild"
-            )
+            if self._massive_sync_error is not None:
+                log.error(
+                    "Massive sync thread raised %s: %s — relying on batch queue for crash recovery, "
+                    "skipping index/FK rebuild",
+                    type(self._massive_sync_error).__name__,
+                    self._massive_sync_error,
+                )
+            else:
+                log.info(
+                    "SIGINT during massive sync — relying on batch queue for crash recovery, skipping index/FK rebuild"
+                )
         else:
             # Leave the database with its indexes and foreign keys, as the API and
             # live sync need them (and with any table an older hivemind left
@@ -952,7 +981,10 @@ class SyncHiveDb:
         into the SELECT gives no evaluation-order guarantee.
         """
         self._db.query_no_return("SELECT pg_stat_clear_snapshot()")
-        sql = "SELECT application_name FROM pg_stat_activity WHERE application_name LIKE 'hivemind_%'"
+        sql = (
+            "SELECT application_name FROM pg_stat_activity "
+            "WHERE datname = current_database() AND application_name LIKE 'hivemind_%'"
+        )
         if exclude_pid is not None:
             sql += f" AND pid != {exclude_pid}"
         return self._db.query_col(sql)
@@ -974,7 +1006,7 @@ class SyncHiveDb:
         terminated = self._db.query_all(
             f"SELECT pg_terminate_backend(pid), application_name "
             f"FROM pg_stat_activity "
-            f"WHERE application_name LIKE 'hivemind_%%' "
+            f"WHERE datname = current_database() AND application_name LIKE 'hivemind_%%' "
             f"AND pid != {our_pid};"
         )
         if terminated:
