@@ -559,6 +559,13 @@ $function$ LANGUAGE plpgsql VOLATILE;
 -- non-forking views, bounded by hive_state's consistent block, which is the bound
 -- app_next_iteration itself puts on a range. A block at or below it is complete in
 -- hafd.blocks and hafd.operations and never changes.
+--
+-- The rows go into the truncated table without its indexes, which are built once after
+-- them under the names take_prefetched_ops_staging renames, instead of being updated row
+-- by row. A bulk path measured worse: CREATE TABLE AS or COPY ... FREEZE write through
+-- a 16 MB ring, so a batch larger than it writes back its first pages
+-- unfinished, and the index builds and ANALYZE that must follow read them back into
+-- shared_buffers (COPY also sends the batch through the client and back).
 CREATE OR REPLACE FUNCTION hivemind_app.prefetch_ops_staging(
     _first_block INT,
     _last_block INT
@@ -570,6 +577,9 @@ BEGIN
     IF _loaded_last < _first_block THEN
         RETURN NULL;
     END IF;
+
+    DROP INDEX hivemind_app._ops_staging_next_op_type_id_idx;
+    DROP INDEX hivemind_app._ops_staging_next_block_num_id_idx;
 
     -- The query of load_ops_staging, on the tables behind blocks_view and operations_view.
     INSERT INTO hivemind_app._ops_staging_next (id, block_num, block_date, op_type_id, val)
@@ -597,6 +607,9 @@ BEGIN
         ))
     -- the order load_ops_staging_from_prefetch inserts in, for take_prefetched_ops_staging
     ORDER BY ho.id;
+
+    CREATE INDEX _ops_staging_next_op_type_id_idx ON hivemind_app._ops_staging_next (op_type_id);
+    CREATE INDEX _ops_staging_next_block_num_id_idx ON hivemind_app._ops_staging_next (block_num, id);
 
     -- What load_ops_staging analyzes, done here, off the batch's own load
     ANALYZE hivemind_app._ops_staging_next (op_type_id, block_num);
