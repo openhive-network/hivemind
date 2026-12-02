@@ -28,7 +28,7 @@ from hive.indexer.notification_cache import (
     VoteNotificationCache,
 )
 from hive.indexer.notify import Notify
-from hive.indexer.ops_prefetch import OpsPrefetch
+from hive.indexer.ops_prefetch import OpsPrefetch, raise_work_mem_locally
 from hive.indexer.payouts import Payouts
 from hive.indexer.post_data_cache import PostDataCache
 from hive.indexer.posts import Posts
@@ -96,6 +96,7 @@ class Blocks:
     # follows, account updates, post data flush, notifications, vacuum) runs on its own thread
     # and connections. Each stage stays serial.
     _pipelined = False
+    _prefetch_work_mem = '0'
     # Whether Stage B reads tables of its own, filled by each batch's handoff
     # (set_stage_b_handoff); None until set.
     _handoff_tables: bool | None = None
@@ -120,6 +121,7 @@ class Blocks:
         cls._vote_workers = conf.get('massive_vote_workers')
         cls._payout_workers = conf.get('massive_payout_workers')
         cls._pipelined = bool(conf.get('massive_sync_pipelined'))
+        cls._prefetch_work_mem = conf.get('massive_sync_prefetch_work_mem')
         cls._kill_point = _parse_kill_point(conf.get('test_pipeline_kill'))
         if cls._kill_point is not None and cls._kill_point[0] == 'stage_a_committed' and not cls._pipelined:
             raise ValueError(
@@ -474,6 +476,7 @@ class Blocks:
         t0 = perf_counter()
         db.query_no_return("START TRANSACTION")
         try:
+            raise_work_mem_locally(db, cls._prefetch_work_mem)
             loaded = db.query_one(f"SELECT {SCHEMA_NAME}.prefetch_ops_staging({first_block:d}, {last_block:d})")
             if loaded != last_block:
                 raise RuntimeError(

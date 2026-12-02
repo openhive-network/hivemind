@@ -10,6 +10,20 @@ from hive.db.adapter import Db
 
 log = logging.getLogger(__name__)
 
+# Transaction-local, so the floor ends with the prefetch's transaction and live mode,
+# which never prefetches, keeps the server's work_mem.
+_RAISE_WORK_MEM = """
+SELECT set_config('work_mem',
+                  GREATEST(pg_size_bytes(current_setting('work_mem')), pg_size_bytes(:work_mem)) / 1024 || 'kB',
+                  TRUE)
+"""
+
+
+def raise_work_mem_locally(db: Db, work_mem: str) -> None:
+    """Raise work_mem to at least `work_mem` until the end of `db`'s open transaction; '0' keeps the server value."""
+    if work_mem != '0':
+        db.query_no_return(_RAISE_WORK_MEM, work_mem=work_mem)
+
 
 class OpsPrefetch:
     """Runs prefetch_ops_staging for one block range at a time, on its own connection and thread.
@@ -17,10 +31,13 @@ class OpsPrefetch:
     What it loads is in an UNLOGGED table and its range only in this object, and no
     marker is written: a process that dies mid-prefetch leaves nothing a restart
     reads, and the restart loads every batch, the replayed one included, from HAF.
+
+    Each load runs with work_mem raised to at least `work_mem` in its own transaction.
     """
 
-    def __init__(self, db: Db) -> None:
+    def __init__(self, db: Db, work_mem: str) -> None:
         self._db = db
+        self._work_mem = work_mem
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='ops_prefetch')
         self._pending: Future[tuple[int, int | None, float]] | None = None
 
@@ -66,6 +83,7 @@ class OpsPrefetch:
         t0 = perf_counter()
         self._db.query_no_return("START TRANSACTION")
         try:
+            raise_work_mem_locally(self._db, self._work_mem)
             loaded_last = self._db.query_one(f"SELECT {SCHEMA_NAME}.prefetch_ops_staging({first_block}, {last_block})")
             self._db.query_no_return("COMMIT")
         except Exception:

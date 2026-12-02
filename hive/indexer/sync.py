@@ -788,7 +788,9 @@ class SyncHiveDb:
             Blocks.setup_own_db_access(shared_db_adapter=self._db)
 
         if self._ops_prefetch is None:
-            self._ops_prefetch = OpsPrefetch(self._db.clone("OpsPrefetch"))
+            self._ops_prefetch = OpsPrefetch(
+                self._db.clone("OpsPrefetch"), self._conf.get("massive_sync_prefetch_work_mem")
+            )
         Blocks.set_stage_b_handoff(self._db, Blocks.is_pipelined())
 
         # _batch_queue is already populated (committed atomically with the
