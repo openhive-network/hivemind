@@ -173,10 +173,22 @@ verification:
             files: ["--rerun", "{files}"]
       # The equality test on the 5M fixture: beside `checks`, from the slot's start, on a
       # clone of the shared hivemind of its own (.aidev/hivemind_finalization.py), which it
-      # writes nothing another suite reads. About four full finalizations at that scale,
+      # writes nothing another suite reads. About three full finalizations at that scale,
       # so it runs only for a change to the finalization (FINALIZATION_INPUTS in
       # .aidev/run-checks.sh); for any other it runs nothing and passes as the case
       # finalization-not-applicable.
+      #
+      # The 2100 s timeout is sized from measured runs, to leave 20 % of it spare on a steem
+      # host. On steem-13 (#564) the module ran 2114 s and passed, and timed out at 2100 s
+      # once: setup and serial run 433 s, the two parallel runs 437 s and 435 s, the
+      # stop-and-rerun pair 2 x 197 s, the rescore hand-over 331 s, the planted defects 84 s.
+      # The stop-and-rerun and rescore tests check logic, not scale, so they run on the small
+      # fixture only (finalization-small, every change), which leaves about 1390 s, 66 % of
+      # the timeout; the seed wait (hivemind_finalization.py SEED_WAIT, 240 s) still fits
+      # inside 80 %. The timeout stays at 2100 s, the run_full_tests activity's own ceiling:
+      # with the pull's 7200 s deadline that leaves room for a retry, which a longer wall
+      # would eat. A run the timeout cuts still reports each test that ended, and the one it
+      # was in as an error, in finalization-progress.xml (.aidev/junit_progress.py).
       - name: finalization
         adapter: command
         args: [".aidev/run-checks.sh", "full-finalization", "finalization"]
@@ -190,7 +202,7 @@ verification:
             file_pattern: "^tests/finalization/(test_[^/]*|[^/]*_test)\\.py$"
             ids: ["--rerun", "{ids}"]
             files: ["--rerun", "{files}"]
-            # No repeat-new-tests: one run of the equality test takes about 27 min, far
+            # No repeat-new-tests: one run of the equality test takes about 23 min, far
             # past a repeat's limit, and `checks` repeats its cases on the small fixture.
             repeat: 1
       # After `checks`, which creates test-results/ (`--report` writes no directory).
