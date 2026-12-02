@@ -2,6 +2,8 @@
 -- prefetch of a massive batch's operations (hivemind_app.prefetch_ops_staging, run by the
 -- hivemind role before HAF hands the range out)
 --   - reads no block past HAF's consistent block, even when asked for more;
+--   - builds the indexes of _ops_staging_next after loading its rows, as _ops_staging's,
+--     and leaves the rows in id order with the statistics of an INSERT and ANALYZE;
 --   - loads into _ops_staging, through load_ops_staging_from_prefetch, the rows
 --     load_ops_staging loads from the context's views once HAF has handed the range out,
 --     for a range shorter than the one prefetched too;
@@ -60,16 +62,42 @@ DO $$
 DECLARE
     __loaded_last INT;
     __range INT[];
+    __indexes OID[];
 BEGIN
     ASSERT ( SELECT count(*) FROM loaded ) = 30,
         format( 'load_ops_staging(11, 20) staged %s operations, expected 30', ( SELECT count(*) FROM loaded ) );
     ASSERT ( SELECT block_date FROM loaded WHERE block_num = 11 AND op_type_id = 0 ) = '2016-06-22 19:10:25'::timestamp + 10 * INTERVAL '3 seconds',
         'load_ops_staging did not date a block''s vote with the previous block''s time';
 
+    __indexes := ARRAY( SELECT i.indexrelid FROM pg_index i WHERE i.indrelid = 'hivemind_app._ops_staging_next'::regclass );
     __loaded_last := hivemind_app.prefetch_ops_staging( 11, 40 );
     ASSERT __loaded_last = 25, format( 'prefetch_ops_staging(11, 40) loaded up to block %s, expected the consistent block 25', __loaded_last );
     ASSERT ( SELECT max( block_num ) FROM hivemind_app._ops_staging_next ) = 25,
         format( 'the prefetch staged block %s, past the consistent block 25', ( SELECT max( block_num ) FROM hivemind_app._ops_staging_next ) );
+
+    -- the prefetch builds _ops_staging_next's indexes after its rows, as _ops_staging's,
+    -- and leaves the order and statistics of the rows inserted in id order and analyzed
+    ASSERT NOT EXISTS ( SELECT 1 FROM pg_index i WHERE i.indrelid = 'hivemind_app._ops_staging_next'::regclass
+                        AND i.indexrelid IN ( SELECT unnest( __indexes ) ) ),
+        'the prefetch loaded _ops_staging_next with its indexes in place';
+    ASSERT ( SELECT array_agg( replace( pg_get_indexdef( i.indexrelid ), '_ops_staging_next', '_ops_staging' ) ORDER BY 1 )
+             FROM pg_index i WHERE i.indrelid = 'hivemind_app._ops_staging_next'::regclass )
+         = ( SELECT array_agg( pg_get_indexdef( i.indexrelid ) ORDER BY 1 )
+             FROM pg_index i WHERE i.indrelid = 'hivemind_app._ops_staging'::regclass ),
+        format( 'the prefetch left _ops_staging_next with the indexes %s',
+                ( SELECT array_agg( pg_get_indexdef( i.indexrelid ) ) FROM pg_index i WHERE i.indrelid = 'hivemind_app._ops_staging_next'::regclass ) );
+    ASSERT ( SELECT array_agg( id ORDER BY ctid ) = array_agg( id ORDER BY id ) FROM hivemind_app._ops_staging_next ),
+        'the prefetch did not stage the operations in id order';
+    CREATE TEMP TABLE inserted ( LIKE hivemind_app._ops_staging );
+    INSERT INTO inserted SELECT * FROM hivemind_app._ops_staging_next ORDER BY id;
+    ANALYZE inserted ( op_type_id, block_num );
+    ASSERT ( SELECT reltuples FROM pg_class WHERE oid = 'hivemind_app._ops_staging_next'::regclass )
+         = ( SELECT reltuples FROM pg_class WHERE oid = 'inserted'::regclass )
+       AND ( SELECT array_agg( ( s.attname, s.null_frac, s.n_distinct, s.most_common_vals::TEXT, s.most_common_freqs, s.histogram_bounds::TEXT, s.correlation )::TEXT ORDER BY s.attname )
+             FROM pg_stats s WHERE s.schemaname = 'hivemind_app' AND s.tablename = '_ops_staging_next' )
+         = ( SELECT array_agg( ( s.attname, s.null_frac, s.n_distinct, s.most_common_vals::TEXT, s.most_common_freqs, s.histogram_bounds::TEXT, s.correlation )::TEXT ORDER BY s.attname )
+             FROM pg_stats s WHERE s.schemaname = pg_my_temp_schema()::regnamespace::TEXT AND s.tablename = 'inserted' ),
+        'the prefetch left _ops_staging_next with other statistics than its rows inserted in id order and analyzed';
 
     PERFORM hivemind_app.load_ops_staging_from_prefetch( 11, 20 );
     ASSERT NOT EXISTS ( SELECT * FROM hivemind_app._ops_staging EXCEPT ALL SELECT * FROM loaded )
