@@ -981,7 +981,10 @@ class SyncHiveDb:
         into the SELECT gives no evaluation-order guarantee.
         """
         self._db.query_no_return("SELECT pg_stat_clear_snapshot()")
-        sql = "SELECT application_name FROM pg_stat_activity WHERE application_name LIKE 'hivemind_%'"
+        sql = (
+            "SELECT application_name FROM pg_stat_activity "
+            "WHERE datname = current_database() AND application_name LIKE 'hivemind_%'"
+        )
         if exclude_pid is not None:
             sql += f" AND pid != {exclude_pid}"
         return self._db.query_col(sql)
@@ -1003,7 +1006,7 @@ class SyncHiveDb:
         terminated = self._db.query_all(
             f"SELECT pg_terminate_backend(pid), application_name "
             f"FROM pg_stat_activity "
-            f"WHERE application_name LIKE 'hivemind_%%' "
+            f"WHERE datname = current_database() AND application_name LIKE 'hivemind_%%' "
             f"AND pid != {our_pid};"
         )
         if terminated:
