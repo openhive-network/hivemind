@@ -121,7 +121,9 @@ CREATE OR REPLACE FUNCTION hivemind_app.process_hive_post_operation(
     in _block_num hivemind_app.hive_posts.block_num%TYPE,
     in _metadata_tags VARCHAR[],
     -- the id of a post the op inserts; NULL: the next one of hive_posts_id_seq
-    in _id hivemind_app.hive_posts.id%TYPE DEFAULT NULL)
+    in _id hivemind_app.hive_posts.id%TYPE DEFAULT NULL,
+    -- FALSE: a root post's hive_tag_data and hive_post_tags are left to the caller
+    in _apply_tags BOOLEAN DEFAULT TRUE)
     RETURNS TABLE (is_new_post boolean, id hivemind_app.hive_posts.id%TYPE, author_id hivemind_app.hive_posts.author_id%TYPE, permlink_id hivemind_app.hive_posts.permlink_id%TYPE,
                    post_category hivemind_app.hive_category_data.category%TYPE, parent_id hivemind_app.hive_posts.parent_id%TYPE, parent_author_id hivemind_app.hive_posts.author_id%TYPE, community_id hivemind_app.hive_posts.community_id%TYPE,
                    is_valid hivemind_app.hive_posts.is_valid%TYPE, is_post_muted hivemind_app.hive_posts.is_muted%TYPE, depth hivemind_app.hive_posts.depth%TYPE, muted_reasons hivemind_app.hive_posts.muted_reasons%TYPE)
@@ -333,13 +335,14 @@ BEGIN
                 ) -- WITH inserted_post
             , tagsid_and_posts AS MATERIALIZED (
                 SELECT prepare_tags FROM hivemind_app.prepare_tags( ARRAY_APPEND(_metadata_tags, _parent_permlink ) )
+                WHERE _apply_tags
             ) -- WITH tagsid_and_posts
                , deleted_post_tags AS MATERIALIZED (
                 DELETE FROM hivemind_app.hive_post_tags hp
                     USING hivemind_app.hive_post_tags as hpt
                     JOIN inserted_post as ip ON hpt.post_id = ip.id AND NOT ip.is_new_post
                     LEFT JOIN tagsid_and_posts as tap ON tap.prepare_tags = hpt.tag_id
-                    WHERE hpt.post_id = hp.post_id AND tap.prepare_tags IS NULL
+                    WHERE hpt.post_id = hp.post_id AND tap.prepare_tags IS NULL AND _apply_tags
                     RETURNING hpt.post_id
             ) -- WITH deleted_post_tags
                , inserts_to_posts_and_tags AS MATERIALIZED (
@@ -608,8 +611,10 @@ distinct_tags AS (
     SELECT DISTINCT tag FROM inputs WHERE tag != ''
 ),
 inserted_tags AS (
+    -- in tag order: the ids a call draws (one per tag, ON CONFLICT included) then depend
+    -- only on its set of tags, not on the order of _tags or on the plan of DISTINCT
     INSERT INTO hivemind_app.hive_tag_data AS htd(tag)
-    SELECT tag FROM distinct_tags
+    SELECT tag FROM distinct_tags ORDER BY tag COLLATE "C"
     ON CONFLICT("tag") DO UPDATE SET tag = EXCLUDED.tag
     RETURNING htd.id, htd.tag
 ),
