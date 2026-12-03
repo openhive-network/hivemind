@@ -25,6 +25,19 @@ def raise_work_mem_locally(db: Db, work_mem: str) -> None:
         db.query_no_return(_RAISE_WORK_MEM, work_mem=work_mem)
 
 
+def join_operation_stage(db: Db, next_block: int) -> bool:
+    """Make the context a consumer of HAF's shared operation stage from `next_block` on; False when HAF has no stage.
+
+    Run it before the first prefetch: OpsPrefetch's connection then only reads the context's row.
+    """
+    joined = bool(db.query_one(f"SELECT {SCHEMA_NAME}.join_operation_stage({next_block:d})"))
+    if joined:
+        log.info("Operations prefetch reads HAF's shared operation stage where it covers a batch")
+    else:
+        log.info("HAF has no shared operation stage; operations prefetch reads hafd.operations")
+    return joined
+
+
 class OpsPrefetch:
     """Runs prefetch_ops_staging for one block range at a time, on its own connection and thread.
 

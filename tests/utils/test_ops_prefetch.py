@@ -7,7 +7,9 @@ from unittest.mock import MagicMock
 import psycopg2
 import pytest
 
-from hive.indexer.ops_prefetch import OpsPrefetch
+from hive.indexer.blocks import Blocks
+from hive.indexer.db_adapter_holder import DbLiveContextHolder
+from hive.indexer.ops_prefetch import OpsPrefetch, join_operation_stage
 from hive.indexer.sync import SyncHiveDb
 
 _PREFETCH = 'SELECT hivemind_app.prefetch_ops_staging('
@@ -171,3 +173,47 @@ def test_the_prefetched_range_is_the_one_haf_hands_out_next(
     sync: SyncHiveDb, stage: str, expected: tuple[int, int] | None
 ) -> None:
     assert sync._expected_next_range(20_000, stage) == expected
+
+
+@pytest.mark.parametrize('has_stage', [True, False])
+def test_join_operation_stage_reports_whether_haf_has_the_stage(has_stage: bool) -> None:
+    db = MagicMock()
+    db.query_one.return_value = has_stage
+
+    assert join_operation_stage(db, 4_500_001) is has_stage
+    db.query_one.assert_called_once_with('SELECT hivemind_app.join_operation_stage(4500001)')
+
+
+def test_massive_sync_joins_the_operation_stage_on_its_own_connection_before_the_first_prefetch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+    prefetch_db = MagicMock()
+
+    def query_one(sql: str) -> bool:
+        events.append(f'main: {sql}')
+        return True
+
+    def clone(name: str) -> MagicMock:
+        events.append(f'clone {name}')
+        return prefetch_db
+
+    main_db = MagicMock()
+    main_db.query_one.side_effect = query_one
+    main_db.clone.side_effect = clone
+    monkeypatch.setattr(DbLiveContextHolder, 'is_live_context', classmethod(lambda cls: False))
+    monkeypatch.setattr(Blocks, 'set_stage_b_handoff', classmethod(lambda cls, db, tables: None))
+    sync = _sync()
+    sync._db = main_db
+    sync._conf = MagicMock()
+    sync._conf.get.return_value = _WORK_MEM
+    sync._ops_prefetch = None
+    sync._massive_consume_blocks_thread_pool = MagicMock()
+
+    sync._process_massive_blocks(4_500_001, 4_510_000, 'MASSIVE_WITHOUT_INDEXES')
+    sync._process_massive_blocks(4_510_001, 4_520_000, 'MASSIVE_WITHOUT_INDEXES')
+
+    assert events == ['main: SELECT hivemind_app.join_operation_stage(4500001)', 'clone OpsPrefetch']
+    prefetch_db.query_one.assert_not_called()
+    assert sync._ops_prefetch is not None
+    sync._ops_prefetch.close()

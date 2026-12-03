@@ -551,6 +551,53 @@ BEGIN
 END
 $function$ LANGUAGE plpgsql VOLATILE;
 
+-- HAF's shared operation stage (hive.app_attach_staged_operations, haf#561): a relation
+-- holding the operations of _first_block.._last_block that are of the types _op_types,
+-- usable until the calling transaction ends, or NULL when HAF has no stage, the stage
+-- leaves out one of the types, or a chunk of the range is not staged (HAF vouches that an
+-- attached chunk holds what it loaded, e.g. not emptied by a crash). Its first call for
+-- the context makes it a consumer of the stage, by an UPDATE of its hafd.contexts row:
+-- join_operation_stage makes that call first, on the sync's own connection.
+CREATE OR REPLACE FUNCTION hivemind_app.staged_operations(
+    _first_block INT,
+    _last_block INT,
+    _op_types SMALLINT[]
+) RETURNS REGCLASS AS $function$
+BEGIN
+    -- apart, as an expression naming a function HAF does not have fails to parse
+    IF to_regprocedure('hive.app_attach_staged_operations(hafd.context_name, integer, integer)') IS NULL
+       OR to_regprocedure('hive.operation_stage_op_types()') IS NULL THEN
+        RETURN NULL;
+    END IF;
+    IF NOT hive.operation_stage_op_types() @> _op_types THEN
+        RETURN NULL;
+    END IF;
+    RETURN hive.app_attach_staged_operations('hivemind_app', _first_block, _last_block);
+END
+$function$ LANGUAGE plpgsql VOLATILE;
+
+-- Makes hivemind_app a consumer of HAF's shared operation stage from _next_block on, so that
+-- HAF stages the blocks the massive sync's prefetch reads next. Returns whether HAF has the
+-- stage. To be called before the first prefetch, in a transaction of its own, so that the
+-- prefetch, which runs beside the sync's transactions that update the context's row as
+-- HAF hands a range out, only reads that row.
+CREATE OR REPLACE FUNCTION hivemind_app.join_operation_stage(
+    _next_block INT
+) RETURNS BOOLEAN AS $function$
+DECLARE
+    _stage REGCLASS;
+BEGIN
+    IF to_regprocedure('hive.app_attach_staged_operations(hafd.context_name, integer, integer)') IS NULL THEN
+        RETURN FALSE;
+    END IF;
+    _stage := hive.app_attach_staged_operations('hivemind_app', _next_block, _next_block);
+    IF _stage IS NOT NULL THEN
+        EXECUTE format('DROP VIEW %s', _stage);
+    END IF;
+    RETURN TRUE;
+END
+$function$ LANGUAGE plpgsql VOLATILE;
+
 -- Loads into _ops_staging_next the rows load_ops_staging would load for the blocks of
 -- _first_block.._last_block that HAF has made irreversible and consistent, and returns
 -- the last block loaded (NULL when none is). Massive sync runs it for the range it
@@ -566,12 +613,19 @@ $function$ LANGUAGE plpgsql VOLATILE;
 -- a 16 MB ring, so a batch larger than it writes back its first pages
 -- unfinished, and the index builds and ANALYZE that must follow read them back into
 -- shared_buffers (COPY also sends the batch through the client and back).
+--
+-- The rows come from HAF's shared operation stage (staged_operations) when it holds the
+-- whole range, else from hafd.operations, never from both; the block dates come from
+-- hafd.blocks either way.
 CREATE OR REPLACE FUNCTION hivemind_app.prefetch_ops_staging(
     _first_block INT,
     _last_block INT
 ) RETURNS INT AS $function$
 DECLARE
     _loaded_last INT := LEAST(_last_block, hive.app_get_irreversible_block());
+    -- the operation types load_ops_staging stages
+    _op_types CONSTANT SMALLINT[] := '{0,1,9,10,14,17,18,19,23,30,41,43,51,53,61,72,73}';
+    _stage REGCLASS;
 BEGIN
     TRUNCATE hivemind_app._ops_staging_next;
     IF _loaded_last < _first_block THEN
@@ -581,32 +635,62 @@ BEGIN
     DROP INDEX hivemind_app._ops_staging_next_op_type_id_idx;
     DROP INDEX hivemind_app._ops_staging_next_block_num_id_idx;
 
-    -- The query of load_ops_staging, on the tables behind blocks_view and operations_view.
-    INSERT INTO hivemind_app._ops_staging_next (id, block_num, block_date, op_type_id, val)
-    WITH block_dates AS (
-        SELECT hb.num, hb.created_at,
-               COALESCE(lag(hb.created_at) OVER (ORDER BY hb.num), hb.created_at) AS prev_date
-        FROM hafd.blocks hb
-        WHERE hb.num BETWEEN (_first_block - 1) AND _loaded_last
-    )
-    SELECT ho.id, hafd.operation_id_to_block_num(ho.id),
-           CASE WHEN ho.op_type_id >= 50
-               THEN bd.created_at
-               ELSE bd.prev_date
-           END AS block_date,
-           ho.op_type_id, ho.body_value
-    FROM hafd.operations ho
-    JOIN hafd.operation_types ot ON ot.id = ho.op_type_id
-    JOIN block_dates bd ON bd.num = hafd.operation_id_to_block_num(ho.id)
-    WHERE hafd.operation_id_to_block_num(ho.id) BETWEEN _first_block AND _loaded_last
-      AND ho.op_type_id IN (0,1,9,10,14,17,18,19,23,30,41,43,51,53,61,72,73)
-      AND (ho.op_type_id != 18
-        OR ho.custom_json_type_id IN (
-            SELECT cjt.id FROM hafd.custom_json_types cjt
-            WHERE cjt.custom_json_id IN ('follow', 'reblog', 'community', 'notify')
-        ))
-    -- the order load_ops_staging_from_prefetch inserts in, for take_prefetched_ops_staging
-    ORDER BY ho.id;
+    _stage := hivemind_app.staged_operations(_first_block, _loaded_last, _op_types);
+    IF _stage IS NOT NULL THEN
+        -- The query below, on the stage's copy of hafd.operations
+        EXECUTE format($query$
+            INSERT INTO hivemind_app._ops_staging_next (id, block_num, block_date, op_type_id, val)
+            WITH block_dates AS (
+                SELECT hb.num, hb.created_at,
+                       COALESCE(lag(hb.created_at) OVER (ORDER BY hb.num), hb.created_at) AS prev_date
+                FROM hafd.blocks hb
+                WHERE hb.num BETWEEN ($1 - 1) AND $2
+            )
+            SELECT so.id, so.block_num,
+                   CASE WHEN so.op_type_id >= 50
+                       THEN bd.created_at
+                       ELSE bd.prev_date
+                   END AS block_date,
+                   so.op_type_id, so.body_value
+            FROM %s so
+            JOIN block_dates bd ON bd.num = so.block_num
+            WHERE so.block_num BETWEEN $1 AND $2
+              AND so.op_type_id = ANY($3)
+              AND (so.op_type_id != 18
+                OR so.custom_json_type_id IN (
+                    SELECT cjt.id FROM hafd.custom_json_types cjt
+                    WHERE cjt.custom_json_id IN ('follow', 'reblog', 'community', 'notify')
+                ))
+            ORDER BY so.id
+        $query$, _stage) USING _first_block, _loaded_last, _op_types;
+    ELSE
+        -- The query of load_ops_staging, on the tables behind blocks_view and operations_view.
+        INSERT INTO hivemind_app._ops_staging_next (id, block_num, block_date, op_type_id, val)
+        WITH block_dates AS (
+            SELECT hb.num, hb.created_at,
+                   COALESCE(lag(hb.created_at) OVER (ORDER BY hb.num), hb.created_at) AS prev_date
+            FROM hafd.blocks hb
+            WHERE hb.num BETWEEN (_first_block - 1) AND _loaded_last
+        )
+        SELECT ho.id, hafd.operation_id_to_block_num(ho.id),
+               CASE WHEN ho.op_type_id >= 50
+                   THEN bd.created_at
+                   ELSE bd.prev_date
+               END AS block_date,
+               ho.op_type_id, ho.body_value
+        FROM hafd.operations ho
+        JOIN hafd.operation_types ot ON ot.id = ho.op_type_id
+        JOIN block_dates bd ON bd.num = hafd.operation_id_to_block_num(ho.id)
+        WHERE hafd.operation_id_to_block_num(ho.id) BETWEEN _first_block AND _loaded_last
+          AND ho.op_type_id IN (0,1,9,10,14,17,18,19,23,30,41,43,51,53,61,72,73)
+          AND (ho.op_type_id != 18
+            OR ho.custom_json_type_id IN (
+                SELECT cjt.id FROM hafd.custom_json_types cjt
+                WHERE cjt.custom_json_id IN ('follow', 'reblog', 'community', 'notify')
+            ))
+        -- the order load_ops_staging_from_prefetch inserts in, for take_prefetched_ops_staging
+        ORDER BY ho.id;
+    END IF;
 
     CREATE INDEX _ops_staging_next_op_type_id_idx ON hivemind_app._ops_staging_next (op_type_id);
     CREATE INDEX _ops_staging_next_block_num_id_idx ON hivemind_app._ops_staging_next (block_num, id);
