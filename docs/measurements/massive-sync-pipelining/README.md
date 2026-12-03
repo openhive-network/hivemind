@@ -763,7 +763,10 @@ That is about 14 % of the posts time left once the bad `_post_batch` plan (#478,
   `hand_off_to_stage_b` copies `_post_tags` to `_post_tags_b`. Without the handoff tables, `_post_tags_b` is a
   view of `_post_tags`, like the other `_b` relations.
 - `process_post_tags_from_staging(_first_block)` applies them in Stage B in the order the phase used: step 1,
-  step 2, the deletes of `_deleted_posts_b`, then step 3. It commits together with
+  step 2, step 4, the deletes of `_deleted_posts_b`, then step 3. Step 4 (#577) is the category tag of each
+  root post comment op that Step 7b's replay of a delete-create cycle applies. `process_hive_post_operation`
+  used to draw it in the posts phase; the replay now calls it with `_apply_tags => FALSE` and stages one row
+  per op, which Stage B applies with one `process_tags_batch` call each, in the replay's order. It commits together with
   `_batch_queue.post_tags_applied`, and a replay skips a batch whose marker is set. Without that,
   `process_tags_batch` would draw a `hive_tag_data` id again for every tag it is given, existing or not. When
   the schema is upgraded with a batch in flight, the new marker is copied from `posts_applied`: that batch's
@@ -776,20 +779,24 @@ That is about 14 % of the posts time left once the bad `_post_batch` plan (#478,
 
 Ids: post ids do not change, as their reservation stays in the posts phase. `hive_tag_data` ids are drawn by the
 same `process_tags_batch` calls, on the same arrays in the same order, by one writer at a time in batch order. So
-they are drawn as before.
+they are drawn as before. Since #577, `process_tags_batch` inserts a call's distinct tags in tag order (`COLLATE
+"C"`): before, the order came from the plan of its `DISTINCT` and of the Steps 5d/5e/7d `SELECT`s, so which tag
+of a call got which id could differ between two runs of the same batches.
 
 Deadlocks: the lane takes no lock on `hive_posts` or `hive_accounts`, so it adds no lock pair to #534's.
 
 ### Checked
 
 `tests/sql/pipelined_stage_order.sql` now tags the posts of its two batches. It edits a post's tags within the
-first batch and across the two, and deletes and re-creates a tagged post in the second batch. The tags, and the
-`hive_tag_data` ids drawn, must be the same in three runs:
+first batch and across the two, and deletes and re-creates a tagged post in the second batch, in a category no
+earlier batch drew (#577). The tags, the number of `hive_tag_data` ids drawn and the id each tag got must be
+the same in three runs:
 - each Stage B right after its Stage A;
 - the first batch's Stage B after the second batch's Stage A, through the handoff tables;
 - each batch's tags replayed after they committed.
 
-The tags must also match a run of one block at a time, and the expected set.
+The tags must also match a run of one block at a time, and the expected set. Every posts phase of every run
+must leave `hive_tag_data`'s sequence and the test posts' `hive_post_tags` as it found them.
 
 ### Not measured here
 

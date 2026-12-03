@@ -234,7 +234,9 @@ CREATE UNLOGGED TABLE IF NOT EXISTS hivemind_app._deleted_posts (
 -- The post tags process_posts_from_staging chose, which process_post_tags_from_staging
 -- applies in Stage B: per step (1: the first comment op of each root post, 2: the last
 -- one, for a root post with several, 3: root posts the replay re-created), the process_tags_batch
--- input in its order (ord). Stage B applies them, so that the next batch's posts phase,
+-- input in its order (ord); step 4: the category of each root post comment op the replay
+-- (Step 7b) applied, one process_tags_batch call per row in ord order, applied after
+-- step 2. Stage B applies them, so that the next batch's posts phase,
 -- which pipelined massive sync runs beside that stage, writes neither hive_post_tags nor
 -- hive_tag_data.
 CREATE UNLOGGED TABLE IF NOT EXISTS hivemind_app._post_tags (
@@ -1939,6 +1941,7 @@ DECLARE
     _comment_rows INT;
     _analyze_staging BOOLEAN;
     _id_base INT;
+    _replay_tag_ord INT := 0;
 BEGIN
     -- Persistent unlogged staging tables (avoids PL/pgSQL stale OID with temp tables)
     DELETE FROM hivemind_app._comment_staging;
@@ -2413,8 +2416,19 @@ BEGIN
                     COALESCE(_rec.parent_author, ''), COALESCE(_rec.parent_permlink, ''),
                     _rec.block_date, _community_support_start_block, _rec.block_num,
                     '{}'::VARCHAR[],  -- tags handled separately in Step 7d
-                    _id_base + _rec.seq_id
+                    _id_base + _rec.seq_id,
+                    FALSE
                 ) op;
+                -- The category tag process_hive_post_operation would draw for a root post,
+                -- staged for Stage B in this order: drawn here, its hive_tag_data id would
+                -- depend on when the previous batch's Stage B draws its own.
+                IF COALESCE(_rec.parent_author, '') = '' THEN
+                    _replay_tag_ord := _replay_tag_ord + 1;
+                    INSERT INTO hivemind_app._post_tags (step, ord, post_id, raw_tag, is_new_post)
+                    SELECT 4, _replay_tag_ord, pr.post_id, COALESCE(_rec.parent_permlink, ''), pr.is_new_post
+                    FROM hivemind_app._post_results pr
+                    WHERE pr.seq_id = _rec.seq_id;
+                END IF;
             END IF;
         END LOOP;
 
@@ -2727,13 +2741,16 @@ BEGIN
 END
 $function$ LANGUAGE plpgsql VOLATILE;
 
--- Steps 5d, 5e, 7d and the post tag deletes of the posts phase, run in Stage B: applies the
--- tags the phase staged (_post_tags_b) in its order, the deleted versions' removal
--- (_deleted_posts_b) between the root posts' tags and the re-created ones', as the phase
--- ran them. Applied once per in-flight batch (_batch_queue.post_tags_applied): applied
+-- Steps 5d, 5e, 7b's category tags, 7d and the post tag deletes of the posts phase, run in
+-- Stage B: applies the tags the phase staged (_post_tags_b) in its order, the deleted
+-- versions' removal (_deleted_posts_b) between the replay's category tags and the
+-- re-created posts' tags. The hive_tag_data ids are drawn in the order the phase drew them
+-- when it applied the tags itself; each step 4 row was one process_hive_post_operation call. Applied once per in-flight batch (_batch_queue.post_tags_applied): applied
 -- again, process_tags_batch would draw hive_tag_data ids again.
 CREATE OR REPLACE FUNCTION hivemind_app.process_post_tags_from_staging(_first_block INT)
 RETURNS VOID AS $function$
+DECLARE
+    _replay_tag hivemind_app.post_tag_input;
 BEGIN
     IF EXISTS (SELECT 1 FROM hivemind_app._batch_queue bq
                WHERE bq.first_block = _first_block AND bq.post_tags_applied) THEN
@@ -2746,6 +2763,12 @@ BEGIN
     PERFORM hivemind_app.process_tags_batch(ARRAY(
         SELECT ROW(pt.post_id, pt.raw_tag, pt.is_new_post)::hivemind_app.post_tag_input
         FROM hivemind_app._post_tags_b pt WHERE pt.step = 2 ORDER BY pt.ord));
+    FOR _replay_tag IN
+        SELECT pt.post_id, pt.raw_tag, pt.is_new_post
+        FROM hivemind_app._post_tags_b pt WHERE pt.step = 4 ORDER BY pt.ord
+    LOOP
+        PERFORM hivemind_app.process_tags_batch(ARRAY[_replay_tag]);
+    END LOOP;
 
     DELETE FROM hivemind_app.hive_post_tags
     WHERE post_id IN (SELECT dp.post_id FROM hivemind_app._deleted_posts_b dp);

@@ -6,7 +6,8 @@
 -- massive sync run it), after the next batch's Stage A (the pipelined order, Stage B
 -- reading the tables hand_off_to_stage_b fills), or one block at a time, and that a
 -- replay of each batch's post tags after they committed (restore_batch_post_results,
--- then process_post_tags_from_staging again) changes nothing, hive_tag_data ids included:
+-- then process_post_tags_from_staging again) changes nothing, the (tag, hive_tag_data id)
+-- mapping included, and that the posts phase writes neither hive_tag_data nor hive_post_tags:
 --   - the first batch reblogs a post the second batch deletes and re-creates, and one it
 --     deletes: both reblogs are inserted, notified and then removed by the second
 --     batch's delete cascade, which runs in its Stage B;
@@ -14,7 +15,9 @@
 --   - the second batch reblogs the re-created post;
 --   - the first batch tags its posts and edits one's tags; the second batch's delete
 --     cascade removes the tags of the versions it deletes, the re-created post and a new
---     one get their own, and an edit replaces the tags of a post of the first batch.
+--     one get their own, and an edit replaces the tags of a post of the first batch;
+--   - the second batch re-creates ps-p in a new category, which the replay of its
+--     delete-create cycle (Step 7b) tags while the first batch draws new tags of its own.
 -- Seeds its own accounts and staged operations at block numbers past any chain, inside
 -- the notification window; runs on any installed hivemind schema:
 --
@@ -27,9 +30,10 @@ INSERT INTO hivemind_app.hive_accounts (id, name, created_at)
 SELECT (SELECT max(id) FROM hivemind_app.hive_accounts) + a.n, a.name, '2016-06-01'
 FROM unnest(ARRAY['ps-a', 'ps-r1', 'ps-r2']) WITH ORDINALITY AS a(name, n);
 
--- (block, position, C: root post by ps-a in ps-cat, json_metadata tags | D: its delete |
--- R: reblog by account, permlink); blocks are offsets from 2,000,000,000
-CREATE TEMP TABLE ps_ops (block INT, pos INT, op CHAR, account TEXT, permlink TEXT, tags TEXT[]);
+-- (block, position, C: root post by ps-a in the category (default ps-cat), json_metadata
+-- tags | D: its delete | R: reblog by account, permlink); blocks are offsets from 2,000,000,000
+CREATE TEMP TABLE ps_ops (block INT, pos INT, op CHAR, account TEXT, permlink TEXT, tags TEXT[],
+                          category TEXT DEFAULT 'ps-cat');
 INSERT INTO ps_ops VALUES
   (300, 0, 'C', NULL, 'ps-p', '{ps-t1,ps-t2}'), (300, 1, 'C', NULL, 'ps-q', '{ps-t3}'),
   (300, 2, 'C', NULL, 'ps-u', '{ps-t4,ps-t5}'),
@@ -37,10 +41,35 @@ INSERT INTO ps_ops VALUES
   (302, 0, 'R', 'ps-r1', 'ps-p', NULL), (302, 1, 'R', 'ps-r1', 'ps-s', NULL),
   (303, 0, 'R', 'ps-r2', 'ps-q', NULL),
   (304, 0, 'D', NULL, 'ps-p', NULL), (304, 1, 'D', NULL, 'ps-q', NULL),
-  (305, 0, 'C', NULL, 'ps-p', '{ps-t7}'), (305, 1, 'C', NULL, 'ps-s', '{ps-t8}'),
+  (305, 1, 'C', NULL, 'ps-s', '{ps-t8}'),
   (306, 0, 'R', 'ps-r2', 'ps-p', NULL), (306, 1, 'C', NULL, 'ps-u', '{ps-t9}');
+INSERT INTO ps_ops VALUES (305, 0, 'C', NULL, 'ps-p', '{ps-t7}', 'ps-cat2');
+
+-- hive_tag_data ids drawn, and the ids the tags got, are compared only between runs of the same
+-- batches: process_tags_batch draws one per tag it is given, and a block-by-block run gives it
+-- other rows
+CREATE FUNCTION pg_temp.ps_tag_id() RETURNS BIGINT AS $$
+    SELECT COALESCE(pg_sequence_last_value(pg_get_serial_sequence('hivemind_app.hive_tag_data', 'id')::regclass), 0);
+$$ LANGUAGE sql;
+
+-- The ps- tags with their hive_tag_data ids, as offsets past _tag_id
+CREATE FUNCTION pg_temp.ps_tag_ids(_tag_id BIGINT) RETURNS JSONB AS $$
+    SELECT jsonb_object_agg(htd.tag, htd.id - _tag_id) FROM hivemind_app.hive_tag_data htd WHERE htd.tag LIKE 'ps-%';
+$$ LANGUAGE sql;
+
+-- hive_post_tags of ps-a's posts, to check that the posts phase leaves them to Stage B
+CREATE FUNCTION pg_temp.ps_post_tag_rows() RETURNS JSONB AS $$
+    SELECT COALESCE(jsonb_agg(jsonb_build_array(hpt.post_id, hpt.tag_id) ORDER BY hpt.post_id, hpt.tag_id), '[]')
+    FROM hivemind_app.hive_post_tags hpt
+    JOIN hivemind_app.hive_posts hp ON hp.id = hpt.post_id
+    JOIN hivemind_app.hive_accounts ha ON ha.id = hp.author_id
+    WHERE ha.name = 'ps-a';
+$$ LANGUAGE sql;
 
 CREATE FUNCTION pg_temp.ps_stage_a(_first INT, _last INT) RETURNS VOID AS $$
+DECLARE
+    _tag_id BIGINT;
+    _post_tags JSONB;
 BEGIN
     DELETE FROM hivemind_app._ops_staging;
     INSERT INTO hivemind_app._ops_staging (id, block_num, block_date, op_type_id, val)
@@ -49,7 +78,7 @@ BEGIN
       CASE o.op WHEN 'C' THEN 1 WHEN 'D' THEN 17 ELSE 18 END,
       CASE o.op
         WHEN 'C' THEN jsonb_build_object('author', 'ps-a', 'permlink', o.permlink, 'parent_author', '',
-          'parent_permlink', 'ps-cat', 'title', '', 'body', 'body of ' || o.permlink,
+          'parent_permlink', o.category, 'title', '', 'body', 'body of ' || o.permlink,
           'json_metadata', jsonb_build_object('tags', to_jsonb(o.tags))::TEXT)
         WHEN 'D' THEN jsonb_build_object('author', 'ps-a', 'permlink', o.permlink)
         ELSE jsonb_build_object('id', 'reblog', 'required_auths', '[]'::jsonb,
@@ -59,7 +88,13 @@ BEGIN
       END
     FROM ps_ops o
     WHERE 2000000000 + o.block BETWEEN _first AND _last;
+    _tag_id := pg_temp.ps_tag_id();
+    _post_tags := pg_temp.ps_post_tag_rows();
     PERFORM count(*) FROM hivemind_app.process_posts_from_staging(2147483647);
+    IF pg_temp.ps_tag_id() <> _tag_id OR pg_temp.ps_post_tag_rows() IS DISTINCT FROM _post_tags THEN
+        RAISE EXCEPTION 'the posts phase of blocks % - % wrote hive_tag_data (% ids drawn) or hive_post_tags',
+            _first - 2000000000, _last - 2000000000, pg_temp.ps_tag_id() - _tag_id;
+    END IF;
 END
 $$ LANGUAGE plpgsql;
 
@@ -112,12 +147,6 @@ CREATE FUNCTION pg_temp.ps_reblog_id() RETURNS BIGINT AS $$
     SELECT COALESCE(pg_sequence_last_value(pg_get_serial_sequence('hivemind_app.hive_reblogs', 'id')::regclass), 0);
 $$ LANGUAGE sql;
 
--- hive_tag_data ids drawn are compared only between runs of the same batches: process_tags_batch
--- draws one per tag it is given, and a block-by-block run gives it other rows
-CREATE FUNCTION pg_temp.ps_tag_id() RETURNS BIGINT AS $$
-    SELECT COALESCE(pg_sequence_last_value(pg_get_serial_sequence('hivemind_app.hive_tag_data', 'id')::regclass), 0);
-$$ LANGUAGE sql;
-
 -- Batches of _size blocks, each batch's Stage B right after its Stage A; with _replay, each
 -- batch in _batch_queue and its post tags replayed after its Stage B
 CREATE FUNCTION pg_temp.ps_sequential(_size INT, _replay BOOLEAN DEFAULT FALSE) RETURNS JSONB AS $$
@@ -143,7 +172,8 @@ BEGIN
             DELETE FROM hivemind_app._batch_queue WHERE first_block = _first;
         END IF;
     END LOOP;
-    RETURN pg_temp.ps_state(_reblog_id) || jsonb_build_object('tag_ids_drawn', pg_temp.ps_tag_id() - _tag_id);
+    RETURN pg_temp.ps_state(_reblog_id) || jsonb_build_object('tag_ids_drawn', pg_temp.ps_tag_id() - _tag_id,
+                                                               'tag_ids', pg_temp.ps_tag_ids(_tag_id));
 END
 $$ LANGUAGE plpgsql;
 
@@ -160,7 +190,8 @@ BEGIN
     PERFORM pg_temp.ps_stage_b(2000000300, 2000000303);
     PERFORM hivemind_app.hand_off_to_stage_b();
     PERFORM pg_temp.ps_stage_b(2000000304, 2000000306);
-    RETURN pg_temp.ps_state(_reblog_id) || jsonb_build_object('tag_ids_drawn', pg_temp.ps_tag_id() - _tag_id);
+    RETURN pg_temp.ps_state(_reblog_id) || jsonb_build_object('tag_ids_drawn', pg_temp.ps_tag_id() - _tag_id,
+                                                               'tag_ids', pg_temp.ps_tag_ids(_tag_id));
 END
 $$ LANGUAGE plpgsql;
 
@@ -184,9 +215,15 @@ BEGIN
     IF (_sequential->>'tag_ids_drawn')::INT = 0 THEN
         RAISE EXCEPTION 'setup: the batches drew no hive_tag_data id';
     END IF;
-    _sequential := _sequential - 'tag_ids_drawn';
-    _pipelined := _pipelined - 'tag_ids_drawn';
-    _blocks := _blocks - 'tag_ids_drawn';
+    -- Both batches draw new tags, the second one's replay (Step 7b) a new category: the
+    -- runs' (tag, id) mappings above are compared with tags drawn on both sides
+    IF NOT (_sequential->'tag_ids' ?& ARRAY['ps-t1', 'ps-cat', 'ps-t9', 'ps-cat2'])
+       OR (_sequential->'tag_ids'->>'ps-cat2')::INT <= (_sequential->'tag_ids'->>'ps-t1')::INT THEN
+        RAISE EXCEPTION 'setup: expected new tags drawn by both batches, ps-cat2 after ps-t1, got %', _sequential->'tag_ids';
+    END IF;
+    _sequential := _sequential - 'tag_ids_drawn' - 'tag_ids';
+    _pipelined := _pipelined - 'tag_ids_drawn' - 'tag_ids';
+    _blocks := _blocks - 'tag_ids_drawn' - 'tag_ids';
     IF _sequential IS DISTINCT FROM _blocks THEN
         RAISE EXCEPTION E'sequential batches differ from blocks processed one at a time:\nbatches: %\nblocks:  %', _sequential, _blocks;
     END IF;
@@ -205,7 +242,7 @@ BEGIN
     END IF;
     IF (SELECT array_agg((t->>1) || '#' || (t->>2) || ':' || (t->>3) ORDER BY t->>1, t->>3)
         FROM jsonb_array_elements(_blocks->'tags') t)
-       IS DISTINCT FROM ARRAY['ps-p#0:ps-cat', 'ps-p#0:ps-t7', 'ps-s#0:ps-cat', 'ps-s#0:ps-t8',
+       IS DISTINCT FROM ARRAY['ps-p#0:ps-cat2', 'ps-p#0:ps-t7', 'ps-s#0:ps-cat', 'ps-s#0:ps-t8',
                               'ps-u#0:ps-cat', 'ps-u#0:ps-t9'] THEN
         RAISE EXCEPTION 'expected the tags of ps-p re-created, ps-s and ps-u as edited at 306, none of the deleted versions, got %',
             _blocks->'tags';
