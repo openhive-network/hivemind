@@ -1012,10 +1012,9 @@ BEGIN
   ,active = _date
   WHERE id = __post_id;
 
-  -- its reblogs and feed cache rows go in Stage B (process_reblogs_from_staging), from the
-  -- post versions process_posts_from_staging records as deleted
-  DELETE FROM hivemind_app.hive_post_tags
-  WHERE post_id = __post_id;
+  -- its reblogs, feed cache rows and post tags go in Stage B (process_reblogs_from_staging,
+  -- process_post_tags_from_staging), from the post versions process_posts_from_staging
+  -- records as deleted
 
 END
 $function$

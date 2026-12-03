@@ -247,7 +247,7 @@ The indexer operates in three modes for efficiency:
 
 Indexes are created when transitioning from massive to live sync (or when hitting `--test-max-block`).
 
-In both massive stages a batch's votes, payouts, follows, post data flush and notifications (Stage B) run beside the next batch's load, accounts, posts and community phases (Stage A) by default; `--massive-sync-pipelined=false` (or `MASSIVE_SYNC_PIPELINED=false`) runs each batch sequentially. See `docs/measurements/massive-sync-pipelining/README.md`.
+In both massive stages a batch's votes, payouts, reblogs, follows, post tags, post data flush and notifications (Stage B) run beside the next batch's load, accounts, posts and community phases (Stage A) by default; `--massive-sync-pipelined=false` (or `MASSIVE_SYNC_PIPELINED=false`) runs each batch sequentially. See `docs/measurements/massive-sync-pipelining/README.md`.
 
 The prefetch of the next batch's operations (`prefetch_ops_staging`) reads HAF's shared operation stage (`hive.app_attach_staged_operations`, haf#561) when it covers the whole batch and holds every type hivemind stages, else `hafd.operations` as before. Massive sync joins the stage (`join_operation_stage`) on its own connection before the first prefetch; on a HAF without the stage it changes nothing.
 

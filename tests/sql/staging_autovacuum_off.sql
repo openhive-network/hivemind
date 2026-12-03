@@ -34,7 +34,7 @@ DECLARE
   _reloptions TEXT[];
   _indexes TEXT[];
 BEGIN
-  FOREACH _table IN ARRAY ARRAY['_ops_staging', '_ops_staging_b', '_post_results_b', '_deleted_posts_b'] LOOP
+  FOREACH _table IN ARRAY ARRAY['_ops_staging', '_ops_staging_b', '_post_results_b', '_deleted_posts_b', '_post_tags_b'] LOOP
     SELECT c.reloptions INTO _reloptions
     FROM pg_class c WHERE c.oid = format('hivemind_app.%I', _table)::regclass AND c.relkind = 'r';
     ASSERT 'autovacuum_enabled=false' = ANY (_reloptions),

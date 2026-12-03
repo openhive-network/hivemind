@@ -656,13 +656,14 @@ moved to several sessions.
 
 | step (stage) | writes | read by, within the batch | so it must run |
 |---|---|---|---|
-| posts, with `save_batch_post_results` (A) | `hive_posts`, `hive_permlink_data`, `hive_category_data`, `hive_post_tags`, the `hive_posts` id slots, `_post_results`, `_deleted_posts`, `_batch_post_results`, `posts_applied` | vote preparation (resolves the voted posts in `hive_posts`/`hive_permlink_data`), reblogs (resolve the post; `_deleted_posts_b` cascade), payouts (resolve the post), post counts (`_post_results_b`), the body merge and flush (the result rows), post notifications | committed before Stage B: the handoff gives Stage B `_post_results_b`/`_deleted_posts_b` |
+| posts, with `save_batch_post_results` (A) | `hive_posts`, `hive_permlink_data`, `hive_category_data`, the `hive_posts` id slots, `_post_results`, `_deleted_posts`, `_post_tags`, `_batch_post_results`, `_batch_post_tags`, `posts_applied` | vote preparation (resolves the voted posts in `hive_posts`/`hive_permlink_data`), reblogs (resolve the post; `_deleted_posts_b` cascade), payouts (resolve the post), post tags (`_post_tags_b`, `_deleted_posts_b`), post counts (`_post_results_b`), the body merge and flush (the result rows), post notifications | committed before Stage B: the handoff gives Stage B `_post_results_b`/`_deleted_posts_b`/`_post_tags_b` |
 | community post ops (A) | `hive_posts` muting/pinning, `hive_moderation_log`, `stage_a_applied` | nothing in Stage B | after posts (they target the batch's posts) |
 | vote preparation (B, votes lane) | `_vote_batch`, `_vote_folded`, `_vote_upsert`; draws `hive_votes` ids | vote upsert | after posts; ids drawn in one serial step, in batch order |
 | vote upsert (B, votes lane) | `hive_votes` | the rshares update (`MASSIVE_WITH_INDEXES`) | after the preparation |
 | rshares update (B, votes lane, `MASSIVE_WITH_INDEXES` only) | the voted posts' `hive_posts` rshares columns | payouts (same rows; `is_paidout` is read before the batch's payouts set it) | after the upsert, before the payouts |
 | payouts (B, votes lane) | `hive_posts` payout columns, `_deferred_payouts` | nothing else in the batch | after the rshares update; payouts deferred beside the next posts phase are applied before the next Stage B (#534) |
 | reblogs (B) | `hive_reblogs`, `hive_feed_cache`, `_reblog_ops`, `_reblog_final`; draws `hive_reblogs` ids | reblog notifications | after posts; beside the votes and follows lanes, which write none of its tables |
+| post tags (B, since #574) | `hive_post_tags`, `hive_tag_data`, `post_tags_applied`; draws `hive_tag_data` ids | nothing else in the batch | after posts; beside the other lanes, which write none of its tables; in batch order (Stage Bs are serial) |
 | follows (B) | `follows`, `muted`, `blacklisted`, `follow_muted`, `follow_blacklisted`, `hive_accounts` follower counters, `_follow_notification_events`, `_batch_mute_changes` | follow notifications | beside the votes and reblogs lanes |
 | account updates, lastread, post counts (B, 4b) | `hive_accounts` | nothing else in the batch | after the follows: all three and the follows update `hive_accounts` rows, in different orders |
 | post data flush (B, Phase 5) | `hive_post_data`, `hive_mentions`, `post_data_applied` | nothing else in the batch | after the body merge |
@@ -716,4 +717,85 @@ with earlier runs.
   serial. Which share of the 1.65–1.88 s it takes against step 2's post lookups was not measured, so the gain
   per batch is not known yet. The steem-20 lockstep run (`m3run.sh` from `hm12`, L=100k, target 20 M) is the
   operator's check after the promote; workflows cannot reach steem-20.
+
+## Post tags in a Stage B lane (#574)
+
+#573 left the posts phase on one session. The issue offered two ways to shorten it. One splits the phase across
+connections: roots, then comment waves by depth, each committed with a replay marker of its own. The other moves
+out the parts that neither the next batch's posts phase nor any Stage B reader depends on. This change does the
+second, for the post tags: Steps 5d, 5e and 7d, and the tag deletes of Step 7.
+
+### Why tags, and not the comment waves
+
+From #472's profile (`docs/measurements/posts-phase-profile/`, run F4, the state #478 left; 500 batches at
+19.0–19.5 M, exclusive statement times, shares of the function's time):
+
+| part of the posts phase | s | share |
+|---|---|---|
+| comment waves (`_post_batch` fill, wave insert, `hive_posts` insert, wave `count(*)`) | 124.9 | 40.5 % |
+| tags, Steps 5d + 5e | 50.8 | 16.5 % |
+| `hive_permlink_data` insert | 38.2 | 12.4 % |
+| root posts | 24.2 | 7.8 % |
+| `_comment_staging` fill | 21.4 | 6.9 % |
+
+The waves are the largest part. But each wave depends on the one before it (its parents), and every wave draws
+post ids that a replay must draw again, identically. Splitting them means a commit and a replay marker per wave.
+A crash between two of those commits leaves a half-applied batch, which the next batch's Step 0 locks and Stage
+B's payouts must then handle. Production's `pg_stat_statements` over 0–33 M put `process_tags_batch` at 1,522 s.
+That is about 14 % of the posts time left once the bad `_post_batch` plan (#478, 8,800–9,000 s) is taken out, and
+453 s of it are reads. The tags are the largest part that nothing else in the batch reads:
+
+- no Stage B lane and no later step of the posts phase reads `hive_post_tags` or `hive_tag_data`;
+- the next batch's posts phase wrote `hive_post_tags` only to delete the tags of the post versions it deletes.
+  Those versions are exactly its `_deleted_posts`;
+- each batch's tags depend only on the batch's own posts phase and on the tags of earlier batches, and Stage Bs
+  run one after another, in batch order.
+
+### What changed
+
+- `process_posts_from_staging` no longer writes `hive_post_tags` or `hive_tag_data`. Steps 5d, 5e and 7d compute
+  the same `process_tags_batch` inputs as before, in the same order. They store them in `_post_tags`, with the
+  step (1, 2, 3) and each row's position in the input (`ord`). The tag deletes of Step 7a and of
+  `delete_hive_post` are gone. The deleted versions are in `_deleted_posts`, as they already were for Stage B's
+  reblog cascade and post counts.
+- `save_batch_post_results` copies `_post_tags` to the logged `_batch_post_tags` in the phase's commit, and
+  `restore_batch_post_results` refills it. So a replay applies what the committed phase chose.
+  `hand_off_to_stage_b` copies `_post_tags` to `_post_tags_b`. Without the handoff tables, `_post_tags_b` is a
+  view of `_post_tags`, like the other `_b` relations.
+- `process_post_tags_from_staging(_first_block)` applies them in Stage B in the order the phase used: step 1,
+  step 2, the deletes of `_deleted_posts_b`, then step 3. It commits together with
+  `_batch_queue.post_tags_applied`, and a replay skips a batch whose marker is set. Without that,
+  `process_tags_batch` would draw a `hive_tag_data` id again for every tag it is given, existing or not. When
+  the schema is upgraded with a batch in flight, the new marker is copied from `posts_applied`: that batch's
+  posts phase applied its tags itself.
+- Stage B's Phase 4 has a fourth lane, `tags`, on a connection of its own (`Posts.db`). It runs beside the
+  votes→payouts, reblogs and follows lanes and writes no table another lane writes. `[STAGE-TIMING]` adds `tags`
+  and `lock_wait_tags` to the B line. Live sync applies the tags right after the posts phase, in the block's
+  transaction.
+- `--test-pipeline-kill=tags_committed:BLOCK` exits once the batch's tags lane has committed.
+
+Ids: post ids do not change, as their reservation stays in the posts phase. `hive_tag_data` ids are drawn by the
+same `process_tags_batch` calls, on the same arrays in the same order, by one writer at a time in batch order. So
+they are drawn as before.
+
+Deadlocks: the lane takes no lock on `hive_posts` or `hive_accounts`, so it adds no lock pair to #534's.
+
+### Checked
+
+`tests/sql/pipelined_stage_order.sql` now tags the posts of its two batches. It edits a post's tags within the
+first batch and across the two, and deletes and re-creates a tagged post in the second batch. The tags, and the
+`hive_tag_data` ids drawn, must be the same in three runs:
+- each Stage B right after its Stage A;
+- the first batch's Stage B after the second batch's Stage A, through the handoff tables;
+- each batch's tags replayed after they committed.
+
+The tags must also match a run of one block at a time, and the expected set.
+
+### Not measured here
+
+The posts phase time saved per batch and the number of active sessions are for the steem-20 lockstep run
+(`m3run.sh` from `hm12`, L=100k, target 20 M). That is the operator's check after the promote. The fixture's
+posts phase (0.4 s per batch) is too short to show the change. The estimate is the 14–16.5 % share above, minus
+the Steps 5d/5e/7d `SELECT`s and their `json_metadata` parsing, which still run in Stage A; their share was not
+measured separately. The comment waves still run on one session; this change does not split them.
 

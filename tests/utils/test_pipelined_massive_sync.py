@@ -22,6 +22,7 @@ from hive.indexer.follow import Follow
 from hive.indexer.notification_cache import FollowNotificationCache, PostNotificationCache, ReblogNotificationCache
 from hive.indexer.payouts import Payouts
 from hive.indexer.post_data_cache import PostDataCache
+from hive.indexer.posts import Posts
 from hive.indexer.reblog import Reblog
 from hive.indexer.sync import SyncHiveDb
 from hive.indexer.votes import Votes
@@ -310,6 +311,7 @@ def stage_b(monkeypatch: pytest.MonkeyPatch) -> Any:
         monkeypatch.setattr(Payouts, '_worker_dbs', payout_dbs[1:])
         monkeypatch.setattr(Reblog, 'db', _Conn('reblogs', log, on_sql))
         monkeypatch.setattr(Follow, 'db', _Conn('follows', log, on_sql))
+        monkeypatch.setattr(Posts, 'db', _Conn('tags', log, on_sql))
 
     return install
 
@@ -342,6 +344,9 @@ def test_a_deadlocked_phase_4_task_runs_again_alone(stage_b: Any) -> None:
     assert _ran(log, 'reblogs') == ['SELECT hivemind_app.process_reblogs_from_staging(4510000)'], (
         'a committed reblogs task would draw hive_reblogs ids again'
     )
+    assert _ran(log, 'tags') == ['SELECT hivemind_app.process_post_tags_from_staging(4500001)'], (
+        'a committed post tags task would draw hive_tag_data ids again'
+    )
     assert _ran(log, 'votes0') == [
         'SELECT hivemind_app.prepare_votes_from_staging(2)',
         'SELECT hivemind_app.resolve_votes_partition(0, 2)',
@@ -351,14 +356,14 @@ def test_a_deadlocked_phase_4_task_runs_again_alone(stage_b: Any) -> None:
     assert len(_ran(log, 'payouts0')) == 1
 
 
-def test_the_payouts_run_in_partitions_after_the_votes_and_beside_reblogs_and_follows(stage_b: Any) -> None:
+def test_the_payouts_run_in_partitions_after_the_votes_and_beside_reblogs_follows_and_tags(stage_b: Any) -> None:
     log: list[tuple[str, str]] = []
     votes_started = threading.Event()
 
     def on_sql(name: str, sql: str) -> None:
         if 'prepare_votes_from_staging' in sql:
             votes_started.set()
-        if name in ('reblogs', 'follows') and not votes_started.wait(5):
+        if name in ('reblogs', 'follows', 'tags') and not votes_started.wait(5):
             raise RuntimeError(f'{name} ran only after the votes lane had ended')
 
     stage_b(log, on_sql)
@@ -373,6 +378,7 @@ def test_the_payouts_run_in_partitions_after_the_votes_and_beside_reblogs_and_fo
     last_vote = max(i for i, sql in enumerate(sqls) if 'upsert_votes_partition' in sql)
     first_payout = min(i for i, sql in enumerate(sqls) if 'process_payouts_from_staging' in sql)
     assert last_vote < first_payout, 'the payouts run once the votes have been written'
+    assert _ran(log, 'tags') == ['SELECT hivemind_app.process_post_tags_from_staging(4500001)']
     assert set(lane_times) == {
         'votes_prepare',
         'votes_resolve',
@@ -381,6 +387,7 @@ def test_the_payouts_run_in_partitions_after_the_votes_and_beside_reblogs_and_fo
         'votes_payouts',
         'reblogs',
         'follows',
+        'tags',
         'account_updates',
     }
 
@@ -494,6 +501,27 @@ def test_the_payouts_committed_kill_point_exits_after_the_payouts(
     exits.assert_called_once_with(1)
     assert sorted(sql for _, sql in log if 'process_payouts_from_staging' in sql) == [
         f'SELECT hivemind_app.process_payouts_from_staging(4000000, {i}, 3)' for i in range(3)
+    ]
+    assert not any('process_account_updates_from_staging' in sql for _, sql in log)
+
+
+def test_the_tags_committed_kill_point_exits_after_the_post_tags_commit(
+    stage_b: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log: list[tuple[str, str]] = []
+    stage_b(log)
+    monkeypatch.setattr(Blocks, '_kill_point', ('tags_committed', 4500001))
+    exits = MagicMock(side_effect=SystemExit)
+    monkeypatch.setattr('hive.indexer.blocks.os._exit', exits)
+
+    with pytest.raises(SystemExit):
+        Blocks._run_stage_b(_stage_b_db(), 4500001, 4510000, [], True, {}, 4000000)
+
+    exits.assert_called_once_with(1)
+    assert [sql for conn, sql in log if conn == 'tags'] == [
+        'START TRANSACTION',
+        'SELECT hivemind_app.process_post_tags_from_staging(4500001)',
+        'COMMIT',
     ]
     assert not any('process_account_updates_from_staging' in sql for _, sql in log)
 
