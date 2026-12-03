@@ -20,7 +20,7 @@ from hive.indexer.blocks import Blocks
 from hive.indexer.community import Community
 from hive.indexer.db_adapter_holder import DbLiveContextHolder
 from hive.indexer.hive_db.haf_functions import set_massive_sync_batch_blocks, stage_batch_blocks
-from hive.indexer.ops_prefetch import OpsPrefetch
+from hive.indexer.ops_prefetch import OpsPrefetch, join_operation_stage
 from hive.signals import (
     can_continue_thread,
     restore_default_signal_handlers,
@@ -788,6 +788,7 @@ class SyncHiveDb:
             Blocks.setup_own_db_access(shared_db_adapter=self._db)
 
         if self._ops_prefetch is None:
+            join_operation_stage(self._db, lbound)
             self._ops_prefetch = OpsPrefetch(
                 self._db.clone("OpsPrefetch"), self._conf.get("massive_sync_prefetch_work_mem")
             )

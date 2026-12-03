@@ -9,7 +9,14 @@
 --     for a range shorter than the one prefetched too;
 --   - leaves the same rows in _ops_staging, in the same order, through
 --     take_prefetched_ops_staging (the handoff tables' rename), with both tables keeping
---     their indexes, and refuses it without the handoff tables.
+--     their indexes, and refuses it without the handoff tables;
+--   - with HAF's shared operation stage (haf#561, here a stub of
+--     hive.app_attach_staged_operations and hive.operation_stage_op_types with their
+--     contract), stages the same rows from the stage without reading hafd.operations when
+--     the stage covers the range, and reads hafd.operations, as without the stage, when it
+--     covers only part of the range or leaves out an operation type hivemind stages. The
+--     part before it runs on the test stack's HAF, without the stage (or, on a HAF with
+--     haf#561, with no chunk staged).
 -- Needs an empty HAF (no blocks), as .aidev/test-stack.compose.yml starts it.
 --   psql -X -v ON_ERROR_STOP=1 -f .aidev/ops_prefetch_check.sql
 \set QUIET on
@@ -147,5 +154,121 @@ BEGIN
 END
 $$;
 
+CREATE TEMP TABLE prefetched_from_haf AS SELECT * FROM hivemind_app._ops_staging_next WHERE FALSE;
+DO $$
+BEGIN
+    PERFORM hivemind_app.prefetch_ops_staging( 11, 40 );
+    INSERT INTO prefetched_from_haf SELECT * FROM hivemind_app._ops_staging_next;
+    -- (FALSE without haf#561; on a HAF with it, the context joins its stage)
+    PERFORM hivemind_app.join_operation_stage( 11 );
+END
+$$;
+
+RESET ROLE;
+
+-- The stage, as haf#561 stages it: the operations of the staged types, with their block's
+-- number and time, of blocks 11..20 only
+CREATE TABLE hafd.ops_check_stage AS
+SELECT o.id, b.num AS block_num, o.trx_in_block, o.op_pos, o.op_type_id, o.custom_json_type_id, o.body_value, b.created_at
+FROM hafd.blocks b
+JOIN hafd.operations o ON hafd.operation_id_to_block_num( o.id ) = b.num
+WHERE b.num BETWEEN 11 AND 20
+ORDER BY o.id;
+-- the types haf#561 stages: all but rare virtual ones
+CREATE TABLE hafd.ops_check_stage_types AS SELECT generate_series( 0, 100 )::SMALLINT AS id;
+CREATE TABLE hafd.ops_check_attach_calls ( context TEXT, first_block INT, last_block INT );
+GRANT SELECT ON hafd.ops_check_stage, hafd.ops_check_stage_types TO hivemind;
+GRANT SELECT, INSERT, DELETE ON hafd.ops_check_attach_calls TO hivemind;
+GRANT DELETE ON hafd.ops_check_stage_types TO hivemind;
+
+CREATE OR REPLACE FUNCTION hive.operation_stage_op_types()
+    RETURNS SMALLINT[]
+    LANGUAGE sql
+    STABLE
+AS $BODY$
+    SELECT COALESCE( array_agg( t.id ORDER BY t.id ), '{}' ) FROM hafd.ops_check_stage_types t
+$BODY$;
+
+-- haf#561's contract: a temporary view over the staged operations of the range, or NULL
+-- when a chunk of it is not staged
+CREATE OR REPLACE FUNCTION hive.app_attach_staged_operations( _context hafd.context_name, _first_block INTEGER, _last_block INTEGER )
+    RETURNS REGCLASS
+    LANGUAGE plpgsql
+    VOLATILE
+AS $BODY$
+DECLARE
+    __view TEXT := 'staged_operations_' || _context;
+BEGIN
+    INSERT INTO hafd.ops_check_attach_calls VALUES ( _context, _first_block, _last_block );
+    IF _first_block < 11 OR _last_block > 20 THEN
+        RETURN NULL;
+    END IF;
+    EXECUTE format( 'CREATE OR REPLACE TEMPORARY VIEW %I AS SELECT * FROM hafd.ops_check_stage WHERE block_num BETWEEN %s AND %s',
+                    __view, _first_block, _last_block );
+    RETURN format( 'pg_temp.%I', __view )::REGCLASS;
+END;
+$BODY$;
+GRANT EXECUTE ON FUNCTION hive.operation_stage_op_types(), hive.app_attach_staged_operations( hafd.context_name, INTEGER, INTEGER ) TO hivemind;
+
+SET LOCAL ROLE hivemind;
+
+CREATE FUNCTION pg_temp.operations_scans() RETURNS BIGINT LANGUAGE sql VOLATILE AS $BODY$
+    SELECT COALESCE( sum( seq_scan + COALESCE( idx_scan, 0 ) ), 0 )::BIGINT
+    FROM pg_stat_xact_user_tables WHERE relid = 'hafd.operations'::regclass
+$BODY$;
+
+DO $$
+DECLARE
+    __scans BIGINT;
+    __loaded_last INT;
+BEGIN
+    ASSERT hivemind_app.join_operation_stage( 11 ), 'join_operation_stage did not find the stage';
+    ASSERT ( SELECT array_agg( format( '%s %s..%s', context, first_block, last_block ) ) FROM hafd.ops_check_attach_calls )
+         = ARRAY[ 'hivemind_app 11..11' ],
+        'join_operation_stage did not attach the context''s next block';
+    ASSERT to_regclass( 'pg_temp.staged_operations_hivemind_app' ) IS NULL, 'join_operation_stage left the stage''s view behind';
+
+    -- the stage covers the range
+    DELETE FROM hafd.ops_check_attach_calls;
+    __scans := pg_temp.operations_scans();
+    __loaded_last := hivemind_app.prefetch_ops_staging( 11, 20 );
+    ASSERT __loaded_last = 20, format( 'prefetch_ops_staging(11, 20) from the stage loaded up to block %s', __loaded_last );
+    ASSERT pg_temp.operations_scans() = __scans, 'the prefetch read hafd.operations though the stage covers 11..20';
+    ASSERT ( SELECT array_agg( format( '%s %s..%s', context, first_block, last_block ) ) FROM hafd.ops_check_attach_calls )
+         = ARRAY[ 'hivemind_app 11..20' ],
+        'the prefetch did not attach the stage for 11..20';
+    ASSERT ( SELECT array_agg( id ORDER BY ctid ) FROM hivemind_app._ops_staging_next )
+         = ( SELECT array_agg( id ORDER BY id ) FROM loaded )
+       AND NOT EXISTS ( SELECT * FROM hivemind_app._ops_staging_next EXCEPT ALL SELECT * FROM loaded )
+       AND NOT EXISTS ( SELECT * FROM loaded EXCEPT ALL SELECT * FROM hivemind_app._ops_staging_next ),
+        'the operations prefetched from the stage differ from what load_ops_staging(11, 20) stages';
+    ASSERT ( SELECT count(*) FROM pg_index i WHERE i.indrelid = 'hivemind_app._ops_staging_next'::regclass
+             AND i.indexrelid IN ( to_regclass( 'hivemind_app._ops_staging_next_op_type_id_idx' ),
+                                   to_regclass( 'hivemind_app._ops_staging_next_block_num_id_idx' ) ) ) = 2,
+        'the prefetch from the stage left _ops_staging_next without its indexes';
+    PERFORM hivemind_app.take_prefetched_ops_staging( 11, 20 );
+    ASSERT NOT EXISTS ( SELECT * FROM hivemind_app._ops_staging EXCEPT ALL SELECT * FROM loaded )
+       AND NOT EXISTS ( SELECT * FROM loaded EXCEPT ALL SELECT * FROM hivemind_app._ops_staging ),
+        'take_prefetched_ops_staging took other operations than load_ops_staging(11, 20) stages from the stage''s prefetch';
+
+    -- the stage covers part of the range only: all of it is read from hafd.operations
+    __loaded_last := hivemind_app.prefetch_ops_staging( 11, 40 );
+    ASSERT __loaded_last = 25, format( 'prefetch_ops_staging(11, 40) loaded up to block %s, expected the consistent block 25', __loaded_last );
+    ASSERT pg_temp.operations_scans() > __scans, 'the prefetch did not read hafd.operations for a range the stage covers in part';
+    ASSERT NOT EXISTS ( SELECT * FROM hivemind_app._ops_staging_next EXCEPT ALL SELECT * FROM prefetched_from_haf )
+       AND NOT EXISTS ( SELECT * FROM prefetched_from_haf EXCEPT ALL SELECT * FROM hivemind_app._ops_staging_next ),
+        'the prefetch of a range the stage covers in part differs from the one without the stage';
+
+    -- the stage leaves out a type hivemind stages
+    DELETE FROM hafd.ops_check_stage_types WHERE id = 51;
+    __scans := pg_temp.operations_scans();
+    PERFORM hivemind_app.prefetch_ops_staging( 11, 20 );
+    ASSERT pg_temp.operations_scans() > __scans, 'the prefetch read a stage that leaves out author_reward_operation';
+    ASSERT NOT EXISTS ( SELECT * FROM hivemind_app._ops_staging_next EXCEPT ALL SELECT * FROM loaded )
+       AND NOT EXISTS ( SELECT * FROM loaded EXCEPT ALL SELECT * FROM hivemind_app._ops_staging_next ),
+        'the prefetch past a stage that leaves out a type differs from what load_ops_staging(11, 20) stages';
+END
+$$;
+
 ROLLBACK;
-\echo ops prefetch: the next batch is staged as load_ops_staging stages it, up to the consistent block of HAF, copied or renamed
+\echo ops prefetch: the next batch is staged as load_ops_staging stages it, up to the consistent block of HAF, copied or renamed, from HAF's operation stage where it covers the batch
