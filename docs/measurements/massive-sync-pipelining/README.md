@@ -806,3 +806,85 @@ posts phase (0.4 s per batch) is too short to show the change. The estimate is t
 the Steps 5d/5e/7d `SELECT`s and their `json_metadata` parsing, which still run in Stage A; their share was not
 measured separately. The comment waves still run on one session; this change does not split them.
 
+
+## The posts phase in partitions (#576)
+
+After #573 and #574 the posts phase, `process_posts_from_staging`, was the critical path of every batch under
+lockstep pacing: 4.6 s per call over 13–20 M on steem-20 (2026-12-03), on one session. #472's profile puts the
+`hive_posts` insert of the comment waves at 56.9 % of it and the root posts at 7.4 %. With more than one post
+worker (`--massive-post-workers`, default 4) those inserts now run on several sessions.
+
+### Resolve every wave first, then insert in parallel
+
+#573 and #574 assumed a split would commit roots and then each comment wave, each with a replay marker. It does
+not need to. A post's id is already fixed before it is inserted (`reserve_post_ids`: `_id_base` + its op's
+`seq_id`). So a reply to a post of the same batch can take its parent's id, depth, root, category, community and
+muting from the parent's resolved row rather than from `hive_posts`. Every wave is resolved on one session before
+any post is inserted, and all of them are inserted at once. The phase runs as three steps, each committed before
+the next starts:
+
+1. `prepare_posts_partitions(start, parts, first_block)`, on Stage A's connection, does Steps 1–3
+   (`stage_comment_ops`): the post id reservation, then the `hive_permlink_data` and `hive_category_data` inserts,
+   by the same statements in the same order as the one-transaction phase, so their ids are the same. It then
+   resolves the rows Steps 4 and 5 would write into `_post_rows`, wave by wave as `process_root_posts_batch` and
+   `process_comments_batch` resolve them. Each wave looks up a reply's parent among the live posts from before the
+   batch and among the new posts of earlier waves. A first op on a post that is live before the batch gets the batch
+   functions' `ON CONFLICT` result, the existing row. Each row's partition is a hash of its author and permlink ids.
+   The step records `post_id_base` and `post_parts` on the batch's `_batch_queue` row.
+2. `apply_posts_partition(first_block, part)`, one per partition, runs on the post workers' connections
+   (`PostPartitions`) at once. Each inserts its new posts in op order and its `hive_replies`, and updates its edited
+   posts (`updated_at`, `active`, `block_num`, the batch functions' `ON CONFLICT DO UPDATE`). It locks those edited
+   rows in id order first, as Step 0 does. It records its commit in `_batch_post_partitions`, in the same
+   transaction. The partitions write disjoint `hive_posts` rows and take no lock on shared dictionaries.
+3. `finish_posts_partitions(start, first_block)`, on Stage A's connection, refuses to run unless every partition has
+   committed. It takes Step 0's locks, fills `_post_results` from `_post_rows`, and runs Steps 5b–8
+   (`finish_posts_from_staging`): edits, comment_options, deletes and the replay of delete-create cycles, muting
+   corrections and the muted-post notifications. It commits with `save_batch_post_results` and `posts_applied`, as
+   before.
+
+With one worker, `process_posts_from_staging` runs Step 0, `stage_comment_ops`, its own Steps 4–5 and
+`finish_posts_from_staging` in one transaction. Its statements are the earlier ones, moved into those helpers
+unchanged.
+
+### Restart, deadlock retry and foreign keys
+
+- **A replay after step 1 committed** (crash, or a deadlock retry of the phase) runs step 1 again with the saved
+  `post_id_base` and `post_parts`. It reserves no ids and inserts no permlink or category: an `INSERT ... ON
+  CONFLICT DO NOTHING` draws a sequence value for every row it is given, so a second insert would shift the next
+  batch's ids. Its lookups skip the ids reserved for the batch, so posts that committed partitions already inserted
+  are not taken for posts from before the batch, and the resolution comes out the same. The unlogged staging
+  tables are rebuilt from the reloaded operations, so a PostgreSQL crash that truncated them changes nothing.
+- **Step 2** skips any partition `_batch_post_partitions` records. A deadlock retry of the parallel step
+  (`_run_parallel_sql`, now counted for Stage A) runs every partition again, and those that committed return at
+  once. A replay that finds more prepared partitions than connections runs them in rounds.
+- **Step 3** is one transaction with `posts_applied`, as the whole phase was.
+- **Foreign keys.** A reply may be in a different partition from its parent, and that partition may commit later.
+  Massive sync drops `hive_posts`' foreign keys before its first batch (`ensure_fk_are_disabled`, both massive
+  stages). When `hive_posts`' references to itself are enforced, step 1 prepares one partition, which inserts the
+  batch's posts in op order and so parents first.
+- `--test-pipeline-kill=posts_prepared:F` exits after step 1 has committed, and `posts_partitioned:F` after step 2
+  has. Both are refused with `--massive-post-workers=1`.
+
+### Checked
+
+`tests/sql/posts_partitions_equal.sql` (api-smoke) runs one batch three ways after an earlier batch: through
+`process_posts_from_staging`, through the three steps with three partitions, and as a replay. The batch edits posts
+of the earlier batch and replies to them. It builds a thread three replies deep under a new post, replies to a
+missing post, re-creates a deleted post under which an older reply is edited, posts muted and unmuted into a council
+community, and deletes and re-creates a post and its reply. The replay commits partition 1, checks that step 3
+refuses to run, runs step 1 again with another worker count, and then applies all partitions. Each run must leave
+the same `hive_posts` rows (every column, ids included), `hive_replies`, permlink and category ids, sequences, id
+slots, staged tags, deleted versions, notifications and result rows. Each run must also apply each partition once.
+Two deliberate breaks were each caught: dropping the edited posts' update, and dropping the reserved-id exclusion
+from the replay's lookups.
+
+### Not measured here
+
+The whole-sync equality (0–5 M, before and after), the kill-and-resume runs at the two new points on the 5 M
+fixture, and the time per batch were not run in this change. The steem-20 lockstep run (`m3run.sh` from `hm12`,
+with `M3_PATCH=/var/tmp/pacing563.sql`, target 20 M) is the operator's check after the promote; workflows cannot
+reach steem-20. What stays serial: Steps 1–3 (the `_comment_staging` fill, 6.9 %, and the permlink insert,
+12.4 %, of #574's table), the wave resolution (the former `_post_batch` fill), and Steps 5b–8. The inserts the
+partitions take over were 56.9 % + 7.4 % of the phase in #472's profile, including RETURNING and the result joins,
+which no longer run. How far the parallel inserts scale against `hive_posts`' index pages is for the lockstep run
+to show.

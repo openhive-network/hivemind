@@ -551,20 +551,36 @@ def test_stage_a_takes_the_prefetched_rows_by_rename_only_with_the_handoff_table
 
 
 def test_the_stage_a_committed_kill_point_needs_pipelining(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ('_conf', '_vote_workers', '_payout_workers', '_post_workers', '_pipelined', '_kill_point'):
+        monkeypatch.setattr(Blocks, name, getattr(Blocks, name))
     conf = MagicMock()
     conf.get.side_effect = {
         'massive_vote_workers': 1,
+        'massive_post_workers': 4,
         'massive_sync_pipelined': False,
         'test_pipeline_kill': 'stage_a_committed:1',
     }.get
     with pytest.raises(ValueError, match='needs pipelined massive sync'):
         Blocks.setup(conf)
-    monkeypatch.setattr(Blocks, '_kill_point', None)
+
+
+@pytest.mark.parametrize('point', ['posts_prepared', 'posts_partitioned'])
+def test_the_posts_kill_points_need_the_posts_phase_in_partitions(monkeypatch: pytest.MonkeyPatch, point: str) -> None:
+    for name in ('_conf', '_vote_workers', '_payout_workers', '_post_workers', '_pipelined', '_kill_point'):
+        monkeypatch.setattr(Blocks, name, getattr(Blocks, name))
+    conf = MagicMock()
+    conf.get.side_effect = {
+        'massive_post_workers': 1,
+        'massive_sync_pipelined': True,
+        'test_pipeline_kill': f'{point}:1',
+    }.get
+    with pytest.raises(ValueError, match='needs the posts phase in partitions'):
+        Blocks.setup(conf)
 
 
 def _parsed_conf(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest, *argv: str) -> Conf:
     monkeypatch.setattr(sys, 'argv', ['hive', 'sync', *argv])
-    for name in ('_conf', '_vote_workers', '_pipelined', '_kill_point'):
+    for name in ('_conf', '_vote_workers', '_payout_workers', '_post_workers', '_pipelined', '_kill_point'):
         monkeypatch.setattr(Blocks, name, getattr(Blocks, name))
     monkeypatch.setattr(hive.conf, 'REPTRACKER_SCHEMA_NAME', hive.conf.REPTRACKER_SCHEMA_NAME)
     root = logging.getLogger()
@@ -617,6 +633,18 @@ def test_the_stage_a_committed_kill_point_runs_on_the_default(
 
     assert Blocks.is_pipelined() is True
     assert Blocks._kill_point == ('stage_a_committed', 1)
+
+
+@pytest.mark.parametrize(('argv', 'workers'), [((), 4), (('--massive-post-workers=1',), 1)], ids=['default', 'one'])
+def test_the_posts_phase_runs_on_four_post_workers_unless_set(
+    monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest, argv: tuple[str, ...], workers: int
+) -> None:
+    monkeypatch.delenv('MASSIVE_POST_WORKERS', raising=False)
+    monkeypatch.delenv('TEST_PIPELINE_KILL', raising=False)
+
+    Blocks.setup(_parsed_conf(monkeypatch, request, *argv))
+
+    assert Blocks._post_workers == workers
 
 
 def test_a_replay_runs_stage_b_only_for_a_batch_whose_stage_a_committed_then_the_next_whole() -> None:

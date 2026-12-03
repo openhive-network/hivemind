@@ -258,6 +258,7 @@ SQL_TESTS = [
     "tests/sql/pipelined_stage_order.sql",
     "tests/sql/post_batches_staged_join.sql",
     "tests/sql/massive_sync_reply_parents.sql",
+    "tests/sql/posts_partitions_equal.sql",
     "tests/sql/post_count_maintained.sql",
     "tests/sql/recalculate_votes_children_rerun.sql",
     "tests/sql/recalculate_votes_children_split.sql",

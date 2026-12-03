@@ -31,7 +31,7 @@ from hive.indexer.notify import Notify
 from hive.indexer.ops_prefetch import OpsPrefetch, raise_work_mem_locally
 from hive.indexer.payouts import Payouts
 from hive.indexer.post_data_cache import PostDataCache
-from hive.indexer.posts import Posts
+from hive.indexer.posts import PostPartitions, Posts
 from hive.indexer.reblog import Reblog
 from hive.indexer.votes import Votes
 from hive.signals import set_exception_thrown
@@ -58,7 +58,16 @@ def _format_times(times: dict[str, float]) -> str:
     return ' '.join(f'{k}={v:.3f}' for k, v in times.items())
 
 
-_KILL_POINTS = ('stage_a_committed', 'payouts_committed', 'tags_committed', 'flush_committed')
+_KILL_POINTS = (
+    'stage_a_committed',
+    'posts_prepared',
+    'posts_partitioned',
+    'payouts_committed',
+    'tags_committed',
+    'flush_committed',
+)
+# The kill points between the commits of the posts phase in partitions (more than one post worker).
+_POSTS_KILL_POINTS = ('posts_prepared', 'posts_partitioned')
 
 
 def _parse_kill_point(value: str | None) -> tuple[str, int] | None:
@@ -80,6 +89,7 @@ class Blocks:
     _last_safe_cashout_block = 0
     _vote_workers = 1
     _payout_workers = 1
+    _post_workers = 1
     # The staging functions clear their tables with DELETE; every this many calls the
     # dead rows are dropped by one TRUNCATE of all of them (see reset_staging_tables).
     # Measured flat between 5 and 20 batches of 1000 blocks. The block bound keeps
@@ -120,6 +130,7 @@ class Blocks:
         cls._conf = conf
         cls._vote_workers = conf.get('massive_vote_workers')
         cls._payout_workers = conf.get('massive_payout_workers')
+        cls._post_workers = conf.get('massive_post_workers')
         cls._pipelined = bool(conf.get('massive_sync_pipelined'))
         cls._prefetch_work_mem = conf.get('massive_sync_prefetch_work_mem')
         cls._kill_point = _parse_kill_point(conf.get('test_pipeline_kill'))
@@ -127,6 +138,11 @@ class Blocks:
             raise ValueError(
                 '--test-pipeline-kill=stage_a_committed:BLOCK needs pipelined massive sync, '
                 'which --massive-sync-pipelined=false turns off'
+            )
+        if cls._kill_point is not None and cls._kill_point[0] in _POSTS_KILL_POINTS and cls._post_workers == 1:
+            raise ValueError(
+                f'--test-pipeline-kill={cls._kill_point[0]}:BLOCK needs the posts phase in partitions, '
+                'which --massive-post-workers=1 turns off'
             )
 
     @classmethod
@@ -159,6 +175,8 @@ class Blocks:
         Posts.setup_own_db_access(shared_db_adapter, "Posts")
         Payouts.setup_own_db_access(shared_db_adapter, "Payouts")
         Payouts.setup_worker_db_access(shared_db_adapter, cls._payout_workers)
+        PostPartitions.setup_own_db_access(shared_db_adapter, "PostPartitions")
+        PostPartitions.setup_worker_db_access(shared_db_adapter, cls._post_workers)
         Reblog.setup_own_db_access(shared_db_adapter, "Reblog")
         Notify.setup_own_db_access(shared_db_adapter, "Notify")
         Accounts.setup_own_db_access(shared_db_adapter, "Accounts")
@@ -182,6 +200,7 @@ class Blocks:
         Votes.close_own_db_access()
         Follow.close_own_db_access()
         Posts.close_own_db_access()
+        PostPartitions.close_own_db_access()
         Payouts.close_own_db_access()
         Reblog.close_own_db_access()
         Notify.close_own_db_access()
@@ -317,6 +336,8 @@ class Blocks:
         started = time()
         deadlocks = cls._deadlocks['A']
         stage_a_connections = [connection_name(db)]
+        if cls._post_workers > 1:
+            stage_a_connections += [connection_name(d) for d in PostPartitions.partition_dbs()]
         lock_wait = cls._lock_wait(stage_a_connections)
         post_results, post_data_applied, prefetched = cls._run_stage_a(
             db, first_block, last_block, ops_prefetch, next_range, phase_times
@@ -565,8 +586,9 @@ class Blocks:
         )
         phase_times['accounts_community'] = perf_counter() - t0
 
-        # Phase 3: Post/comment processing (must commit before votes/reblogs). The phase is
-        # one transaction, its post id reservation included, so a deadlock retry is safe.
+        # Phase 3: Post/comment processing (must commit before votes/reblogs). A deadlock retry
+        # is safe: the phase is one transaction, its post id reservation included, or in
+        # partitions each step's commit is recorded on the batch's _batch_queue row.
         t0 = perf_counter()
         post_results, post_data_applied = cls._retry_deadlocks(
             'A', "Posts phase", lambda: cls._process_batch_posts(db, first_block)
@@ -867,25 +889,40 @@ class Blocks:
 
     @classmethod
     def _process_batch_posts(cls, db: Db, first_block: int) -> tuple[list[Row], bool]:
-        """Run the posts phase of the massive batch starting at first_block in its own transaction.
+        """Run the posts phase of the massive batch starting at first_block.
 
         Returns the phase's result rows and whether the batch's post data flush has
         already committed. A replay of a batch whose posts phase committed reuses that
         phase's results instead of applying its comment ops a second time; the markers
         commit with the phase (save_batch_post_results) and with the flush
         (PostDataCache.flush), on the batch's _batch_queue row.
+
+        With one post worker the phase is one transaction. With more it runs in partitions
+        (_process_batch_posts_in_partitions), and a replay of a batch whose phase has not
+        committed redoes only what did not; so does a replay of a batch prepared in
+        partitions, whatever the number of post workers now.
         """
+        parts = None
         db.query_no_return("START TRANSACTION")
         try:
             applied = db.query_all(
-                f"SELECT posts_applied, post_data_applied FROM {SCHEMA_NAME}._batch_queue "
-                f"WHERE first_block = {first_block:d}"
+                f"SELECT posts_applied, post_data_applied, post_id_base IS NOT NULL AS posts_prepared "
+                f"FROM {SCHEMA_NAME}._batch_queue WHERE first_block = {first_block:d}"
             )
             posts_applied = bool(applied) and bool(applied[0]._mapping['posts_applied'])
             post_data_applied = bool(applied) and bool(applied[0]._mapping['post_data_applied'])
+            # its ids are reserved and some partitions may have committed: only the partitions finish it
+            posts_prepared = bool(applied) and bool(applied[0]._mapping['posts_prepared'])
             if posts_applied:
                 log.info("Replay: reusing the results of the batch's committed posts phase")
                 post_results = db.query_all(f"SELECT * FROM {SCHEMA_NAME}.restore_batch_post_results({first_block:d})")
+            elif cls._post_workers > 1 or posts_prepared:
+                parts = int(
+                    db.query_one(
+                        f"SELECT {SCHEMA_NAME}.prepare_posts_partitions"
+                        f"({Community.start_block}, {cls._post_workers:d}, {first_block:d})"
+                    )
+                )
             else:
                 post_results = db.query_all(
                     f"SELECT * FROM {SCHEMA_NAME}.process_posts_from_staging({Community.start_block})"
@@ -896,7 +933,44 @@ class Blocks:
             with contextlib.suppress(Exception):
                 db.query_no_return("ROLLBACK")
             raise
+        if parts is not None:
+            post_results = cls._process_batch_posts_in_partitions(db, first_block, parts)
         return post_results, post_data_applied
+
+    @classmethod
+    def _process_batch_posts_in_partitions(cls, db: Db, first_block: int, parts: int) -> list[Row]:
+        """Apply the `parts` partitions of the batch's prepared posts phase, then finish it on `db`; return its rows.
+
+        prepare_posts_partitions has committed the batch's comment ops, ids and resolved
+        rows. The partitions run at once, one per post worker connection (in rounds when
+        a replay finds more partitions than connections), each in its own transaction, and
+        apply_posts_partition skips one already committed, so a deadlock retry or a replay
+        runs them all again. The last step commits with save_batch_post_results.
+        """
+        cls._kill_if_at('posts_prepared', first_block)
+        dbs = PostPartitions.partition_dbs()
+        for start in range(0, parts, len(dbs)):
+            cls._run_parallel_sql(
+                [
+                    (dbs[part - start], f"SELECT {SCHEMA_NAME}.apply_posts_partition({first_block:d}, {part})")
+                    for part in range(start, min(parts, start + len(dbs)))
+                ],
+                stage='A',
+            )
+        cls._kill_if_at('posts_partitioned', first_block)
+
+        db.query_no_return("START TRANSACTION")
+        try:
+            post_results = db.query_all(
+                f"SELECT * FROM {SCHEMA_NAME}.finish_posts_partitions({Community.start_block}, {first_block:d})"
+            )
+            db.query_no_return(f"SELECT {SCHEMA_NAME}.save_batch_post_results({first_block:d})")
+            db.query_no_return("COMMIT")
+        except Exception:
+            with contextlib.suppress(Exception):
+                db.query_no_return("ROLLBACK")
+            raise
+        return post_results
 
     @classmethod
     def process_live_block_sql(cls, first_block: int, last_block: int) -> None:
@@ -1176,13 +1250,14 @@ class Blocks:
         return {'all': everything, **lanes}
 
     @staticmethod
-    def _run_parallel_sql(tasks: list[tuple[Db | None, str]], max_retries: int = 3) -> list[Any]:
+    def _run_parallel_sql(tasks: list[tuple[Db | None, str]], max_retries: int = 3, stage: str = 'B') -> list[Any]:
         """Run multiple SQL functions in parallel on separate DB connections.
 
         Each task is a (db_connection, sql_string) tuple. Each function runs
         in its own transaction on its own connection. Retries the whole set on
-        deadlock (PostgreSQL error 40P01), a single task included. Returns each
-        task's first result column (None when it returned no row), in task order.
+        deadlock (PostgreSQL error 40P01), a single task included, counted for
+        `stage`. Returns each task's first result column (None when it returned
+        no row), in task order.
         """
 
         def run_one(db_conn: Db | None, sql: str) -> Any:
@@ -1205,7 +1280,7 @@ class Blocks:
                     futures = [pool.submit(run_one, db_conn, sql) for db_conn, sql in tasks]
                     return [f.result() for f in futures]
             except psycopg2.extensions.TransactionRollbackError:
-                Blocks._count_deadlock('B')
+                Blocks._count_deadlock(stage)
                 if attempt == max_retries:
                     log.error("Parallel SQL deadlock persisted after %d attempts", max_retries)
                     raise

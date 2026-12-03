@@ -7,10 +7,14 @@ import logging
 
 from diff_match_patch import diff_match_patch
 
-from hive.indexer.db_adapter_holder import DbAdapterHolder
+from hive.indexer.db_adapter_holder import DbAdapterHolder, PartitionedDbAdapterHolder
 from hive.indexer.post_data_cache import PostDataCache
 
 log = logging.getLogger(__name__)
+
+
+class PostPartitions(PartitionedDbAdapterHolder):
+    """Holds the DB connections of the massive-sync posts phase's partitions: `db`, plus one per further post worker."""
 
 
 class Posts(DbAdapterHolder):
