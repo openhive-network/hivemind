@@ -13,6 +13,8 @@ from hive.indexer.blocks import _parse_kill_point
         ('flush_committed:4500001', ('flush_committed', 4500001)),
         ('payouts_committed:4500001', ('payouts_committed', 4500001)),
         ('tags_committed:4500001', ('tags_committed', 4500001)),
+        ('posts_prepared:4500001', ('posts_prepared', 4500001)),
+        ('posts_partitioned:4500001', ('posts_partitioned', 4500001)),
     ],
 )
 def test_the_kill_point_is_a_point_and_a_batch(value: str | None, expected: tuple[str, int] | None) -> None:

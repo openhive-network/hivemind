@@ -3,9 +3,12 @@
 from typing import Any
 from unittest.mock import MagicMock
 
+import psycopg2.errors
 import pytest
 
 from hive.indexer.blocks import Blocks
+from hive.indexer.community import Community
+from hive.indexer.posts import PostPartitions
 
 _FIRST_BLOCK = 4500001
 _PROCESS = 'process_posts_from_staging('
@@ -24,7 +27,7 @@ def _run(markers: dict[str, bool] | None) -> tuple[list[str], tuple[list[Any], b
         statements.append(sql)
         if '_batch_queue' in sql:
             assert sql.endswith(f'WHERE first_block = {_FIRST_BLOCK}'), 'the markers are read from the batch\'s own row'
-            return [] if markers is None else [MagicMock(_mapping=markers)]
+            return [] if markers is None else [MagicMock(_mapping={'posts_prepared': False, **markers})]
         return rows
 
     db.query_all.side_effect = query_all
@@ -54,3 +57,160 @@ def test_a_replay_after_the_posts_phase_committed_reuses_its_results(post_data_a
     assert statements[2:] == [_RESTORE, 'COMMIT']
     assert not any(_PROCESS in s or _SAVE in s for s in statements)
     assert reported is post_data_applied
+
+
+_START_BLOCK = 37500000
+_PREPARE = f'SELECT hivemind_app.prepare_posts_partitions({_START_BLOCK}, {{workers}}, {_FIRST_BLOCK})'
+_FINISH = f'SELECT * FROM hivemind_app.finish_posts_partitions({_START_BLOCK}, {_FIRST_BLOCK})'
+
+
+def _apply(part: int) -> str:
+    return f'SELECT hivemind_app.apply_posts_partition({_FIRST_BLOCK}, {part})'
+
+
+class _Conn:
+    """A post worker connection recording its statements into a shared log; raises a deadlock once for each of `fail`."""
+
+    def __init__(self, name: str, log: list[tuple[str, str]], fail: set[str]) -> None:
+        self.name = name
+        self._log = log
+        self._fail = fail
+
+    def query_no_return(self, sql: str, **kwargs: Any) -> None:
+        self._log.append((self.name, sql))
+
+    def query_all_raw(self, sql: str) -> list[tuple[int]]:
+        self._log.append((self.name, sql))
+        if sql in self._fail:
+            self._fail.discard(sql)
+            raise psycopg2.errors.DeadlockDetected('deadlock detected')
+        return [(1,)]
+
+
+@pytest.fixture
+def partitions(monkeypatch: pytest.MonkeyPatch) -> Any:
+    """Installs `workers` recording post worker connections; returns the function installing them and the log."""
+    log: list[tuple[str, str]] = []
+    monkeypatch.setattr(Blocks, '_kill_point', None)
+    monkeypatch.setattr(Blocks, '_deadlocks', {'A': 0, 'B': 0})
+    monkeypatch.setattr(Community, 'start_block', _START_BLOCK)
+    monkeypatch.setattr('hive.indexer.blocks.sleep', lambda _: None)
+
+    def install(workers: int, fail: set[str] | None = None) -> list[tuple[str, str]]:
+        dbs = [_Conn(f'part{i}', log, set() if fail is None else fail) for i in range(workers)]
+        monkeypatch.setattr(Blocks, '_post_workers', workers)
+        monkeypatch.setattr(PostPartitions, 'db', dbs[0])
+        monkeypatch.setattr(PostPartitions, '_worker_dbs', dbs[1:])
+        return log
+
+    return install
+
+
+def _stage_a_db(log: list[tuple[str, str]], parts: int, prepared: bool = False) -> tuple[MagicMock, list[Any]]:
+    """Stage A's connection, whose prepare_posts_partitions returns `parts`, and the rows its last step returns.
+
+    `prepared`: the batch's _batch_queue row says an earlier run prepared it in partitions.
+    """
+    db = MagicMock()
+    rows = [MagicMock(name='row')]
+    db.query_no_return.side_effect = lambda sql: log.append(('stage_a', sql))
+
+    def query_one(sql: str) -> int:
+        log.append(('stage_a', sql))
+        return parts
+
+    def query_all(sql: str) -> list[Any]:
+        log.append(('stage_a', sql))
+        if '_batch_queue' in sql:
+            return [
+                MagicMock(_mapping={'posts_applied': False, 'post_data_applied': False, 'posts_prepared': prepared})
+            ]
+        return rows
+
+    db.query_one.side_effect = query_one
+    db.query_all.side_effect = query_all
+    return db, rows
+
+
+def _ran(log: list[tuple[str, str]], conn: str) -> list[str]:
+    return [sql for name, sql in log if name == conn]
+
+
+def test_with_several_post_workers_the_partitions_run_between_the_prepare_and_the_last_commit(
+    partitions: Any,
+) -> None:
+    log = partitions(3)
+    db, rows = _stage_a_db(log, 3)
+
+    assert Blocks._process_batch_posts(db, _FIRST_BLOCK) == (rows, False)
+
+    stage_a = _ran(log, 'stage_a')
+    assert stage_a[0] == 'START TRANSACTION'
+    assert stage_a[2:4] == [_PREPARE.format(workers=3), 'COMMIT'], 'the prepared batch commits before any partition'
+    assert stage_a[4:] == ['START TRANSACTION', _FINISH, _SAVE, 'COMMIT']
+    assert not any(_PROCESS in sql for sql in stage_a), 'process_posts_from_staging is the one-worker path'
+    for part in range(3):
+        assert _ran(log, f'part{part}') == ['START TRANSACTION', _apply(part), 'COMMIT']
+        assert log.index((f'part{part}', 'COMMIT')) < log.index(('stage_a', _FINISH)), 'the last step reads them all'
+
+
+def test_a_replay_with_fewer_workers_than_prepared_partitions_applies_them_all_in_rounds(partitions: Any) -> None:
+    log = partitions(2)
+    db, _ = _stage_a_db(log, 5)  # prepared with 5 workers before the restart
+
+    Blocks._process_batch_posts(db, _FIRST_BLOCK)
+
+    assert [sql for sql in _ran(log, 'part0') if 'apply' in sql] == [_apply(0), _apply(2), _apply(4)]
+    assert [sql for sql in _ran(log, 'part1') if 'apply' in sql] == [_apply(1), _apply(3)]
+    assert log.index(('part0', _apply(2))) > log.index(('part1', _apply(1))), 'a round starts once the last one ended'
+    assert log.index(('part0', _apply(4))) > log.index(('part1', _apply(3)))
+
+
+def test_a_deadlocked_partition_runs_every_partition_again_counted_for_stage_a(partitions: Any) -> None:
+    log = partitions(2, fail={_apply(1)})
+    db, rows = _stage_a_db(log, 2)
+
+    assert Blocks._process_batch_posts(db, _FIRST_BLOCK) == (rows, False)
+
+    # apply_posts_partition returns at once for a partition whose commit it recorded
+    assert [sql for sql in _ran(log, 'part0') if 'apply' in sql] == [_apply(0), _apply(0)]
+    assert [sql for sql in _ran(log, 'part1') if 'apply' in sql] == [_apply(1), _apply(1)]
+    assert Blocks._deadlocks == {'A': 1, 'B': 0}
+
+
+@pytest.mark.parametrize(('point', 'applied'), [('posts_prepared', []), ('posts_partitioned', [_apply(0), _apply(1)])])
+def test_the_posts_kill_points_exit_between_the_commits_of_the_partitions(
+    monkeypatch: pytest.MonkeyPatch, partitions: Any, point: str, applied: list[str]
+) -> None:
+    class _Exited(Exception):
+        pass
+
+    def exit_(code: int) -> None:
+        raise _Exited(code)
+
+    log = partitions(2)
+    monkeypatch.setattr(Blocks, '_kill_point', (point, _FIRST_BLOCK))
+    monkeypatch.setattr('hive.indexer.blocks.os._exit', exit_)
+    db, _ = _stage_a_db(log, 2)
+
+    with pytest.raises(_Exited):
+        Blocks._process_batch_posts(db, _FIRST_BLOCK)
+
+    assert sorted(sql for _, sql in log if 'apply' in sql) == applied
+    assert _FINISH not in _ran(log, 'stage_a')
+    assert _ran(log, 'stage_a')[-1] == 'COMMIT', 'the prepare committed'
+
+
+def test_a_batch_prepared_in_partitions_is_finished_in_them_after_a_restart_with_one_post_worker(
+    partitions: Any,
+) -> None:
+    log = partitions(1)
+    db, rows = _stage_a_db(log, 3, prepared=True)  # prepared with 3 workers before the restart
+
+    assert Blocks._process_batch_posts(db, _FIRST_BLOCK) == (rows, False)
+
+    stage_a = _ran(log, 'stage_a')
+    assert stage_a[2] == _PREPARE.format(workers=1), 'prepare_posts_partitions keeps the partitions it saved'
+    assert not any(_PROCESS in sql for sql in stage_a), 'process_posts_from_staging would reserve other post ids'
+    assert [sql for sql in _ran(log, 'part0') if 'apply' in sql] == [_apply(0), _apply(1), _apply(2)]
+    assert stage_a[-3:] == [_FINISH, _SAVE, 'COMMIT']

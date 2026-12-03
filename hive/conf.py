@@ -107,6 +107,15 @@ class Conf:
             default=4,
         )
         add(
+            '--massive-post-workers',
+            type=_positive_int,
+            env_var='MASSIVE_POST_WORKERS',
+            help='connections that write a batch\'s posts into hive_posts concurrently during massive sync, '
+            'each on its own share of the posts, after one connection has reserved their ids and resolved '
+            'their parents (1 = the whole posts phase on one connection in one transaction, as in live sync)',
+            default=4,
+        )
+        add(
             '--massive-payout-workers',
             type=_positive_int,
             env_var='MASSIVE_PAYOUT_WORKERS',
@@ -190,7 +199,10 @@ class Conf:
             env_var='TEST_PIPELINE_KILL',
             help='(debug) POINT:BLOCK exits the sync at once at POINT of the massive batch starting at BLOCK, '
             'for crash replay tests: stage_a_committed (the next batch\'s Stage A has committed and this '
-            'batch\'s Stage B has not started; refused with --massive-sync-pipelined=false), payouts_committed '
+            'batch\'s Stage B has not started; refused with --massive-sync-pipelined=false), posts_prepared '
+            '(this batch\'s posts phase in partitions has reserved its post ids and resolved its posts, and '
+            'applied none), posts_partitioned (its partitions have committed, its last step not; both refused '
+            'with --massive-post-workers=1), payouts_committed '
             '(this batch\'s payout partitions have committed, its reblogs and follows maybe not), tags_committed '
             '(this batch\'s post tags have committed, its other Phase 4 lanes maybe not) or flush_committed '
             '(this batch\'s post data flush has committed)',
