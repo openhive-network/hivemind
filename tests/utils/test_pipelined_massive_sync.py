@@ -343,7 +343,9 @@ def test_a_deadlocked_phase_4_task_runs_again_alone(stage_b: Any) -> None:
         'a committed reblogs task would draw hive_reblogs ids again'
     )
     assert _ran(log, 'votes0') == [
-        'SELECT hivemind_app.prepare_votes_from_staging()',
+        'SELECT hivemind_app.prepare_votes_from_staging(2)',
+        'SELECT hivemind_app.resolve_votes_partition(0, 2)',
+        'SELECT hivemind_app.draw_vote_ids()',
         'SELECT hivemind_app.upsert_votes_partition(0, 2)',
     ]
     assert len(_ran(log, 'payouts0')) == 1
@@ -373,6 +375,7 @@ def test_the_payouts_run_in_partitions_after_the_votes_and_beside_reblogs_and_fo
     assert last_vote < first_payout, 'the payouts run once the votes have been written'
     assert set(lane_times) == {
         'votes_prepare',
+        'votes_resolve',
         'votes_upsert',
         'payouts',
         'votes_payouts',

@@ -1045,13 +1045,16 @@ class Blocks:
     def _process_votes_massive(cls, times: dict[str, float] | None = None) -> int:
         """Run the votes phase of a massive batch; return the number of hive_votes rows written.
 
-        With more than one worker, the batch's rows are prepared (ids drawn in
-        serial order) and committed on `Votes.db`, then upserted by the workers
-        in parallel, each on its own connection and its own share of the
-        hive_votes unique key. A deadlock retry re-runs every partition: one that
-        already committed upserts the same rows again, which the num_changes /
-        block_num replay guard turns into a no-op. The prepare's and the upserts'
-        times go into `times` (votes_prepare, votes_upsert).
+        With more than one worker, the batch's rows are prepared, each step committed
+        before the next: the vote ops folded on `Votes.db`, the voted posts resolved by
+        the workers in parallel, each on its own connection and its own share of the
+        posts, and the ids drawn in serial order on `Votes.db`. The workers then upsert
+        the rows in parallel, each on its own share of the hive_votes unique key. A
+        deadlock retry re-runs every partition of its step: a resolve partition that
+        already committed replaces its rows, and an upsert partition upserts the same
+        rows again, which the num_changes / block_num replay guard turns into a no-op.
+        The times go into `times`: votes_prepare (all three preparation steps),
+        votes_resolve (the parallel one, within votes_prepare) and votes_upsert.
         """
         times = {} if times is None else times
         dbs = Votes.upsert_dbs()
@@ -1066,11 +1069,21 @@ class Blocks:
                 ),
             )
 
-        _timed(
-            times,
-            'votes_prepare',
-            lambda: cls._in_transaction(dbs[0], f"SELECT {SCHEMA_NAME}.prepare_votes_from_staging()"),
-        )
+        def prepare() -> None:
+            cls._in_transaction(dbs[0], f"SELECT {SCHEMA_NAME}.prepare_votes_from_staging({len(dbs)})")
+            _timed(
+                times,
+                'votes_resolve',
+                lambda: cls._run_parallel_sql(
+                    [
+                        (db, f"SELECT {SCHEMA_NAME}.resolve_votes_partition({part}, {len(dbs)})")
+                        for part, db in enumerate(dbs)
+                    ]
+                ),
+            )
+            cls._in_transaction(dbs[0], f"SELECT {SCHEMA_NAME}.draw_vote_ids()")
+
+        _timed(times, 'votes_prepare', prepare)
         return _timed(
             times,
             'votes_upsert',
