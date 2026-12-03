@@ -1,5 +1,6 @@
 """The prefetch of the next massive batch's operations: which range it loads, and when a batch may use it."""
 
+import logging
 import threading
 from typing import Any
 from unittest.mock import MagicMock
@@ -14,26 +15,55 @@ from hive.indexer.sync import SyncHiveDb
 
 _PREFETCH = 'SELECT hivemind_app.prefetch_ops_staging('
 _WORK_MEM = '256MB'
+_SERVER_WORK_MEM = '64MB'
 
 
-def _db(loaded_last: int | None, statements: list[str], release: threading.Event | None = None) -> MagicMock:
-    """A connection whose prefetch_ops_staging returns `loaded_last`, after `release` is set when given."""
+def _db(
+    loaded_last: int | None,
+    statements: list[str],
+    release: threading.Event | None = None,
+    error: Exception | None = None,
+) -> MagicMock:
+    """A connection whose prefetch_ops_staging returns `loaded_last` (after `release` is set when given) or raises `error`.
+
+    Its work_mem is the server's until a transaction-local set_config raises it.
+    """
     db = MagicMock()
-    db.query_no_return.side_effect = lambda sql, **kwargs: statements.append(sql)
+    work_mem = [_SERVER_WORK_MEM]
+
+    def query_no_return(sql: str, **kwargs: Any) -> None:
+        statements.append(sql)
+        if 'set_config' in sql:
+            work_mem[0] = kwargs['work_mem']
+        elif sql in ('COMMIT', 'ROLLBACK'):
+            work_mem[0] = _SERVER_WORK_MEM
 
     def query_one(sql: str) -> Any:
         statements.append(sql)
+        if sql == "SELECT current_setting('work_mem')":
+            return work_mem[0]
+        if error is not None:
+            raise error
         if release is not None:
             assert release.wait(5)
         return loaded_last
 
+    db.query_no_return.side_effect = query_no_return
     db.query_one.side_effect = query_one
     return db
 
 
+def _prefetch(db: MagicMock, statements: list[str], work_mem: str = _WORK_MEM) -> OpsPrefetch:
+    """An OpsPrefetch on `db`, with the statements of its construction left out of `statements`."""
+    prefetch = OpsPrefetch(db, work_mem)
+    statements.clear()
+    db.reset_mock(return_value=False, side_effect=False)
+    return prefetch
+
+
 def test_a_batch_uses_the_prefetch_that_covers_it() -> None:
     statements: list[str] = []
-    prefetch = OpsPrefetch(_db(2000, statements), _WORK_MEM)
+    prefetch = _prefetch(_db(2000, statements), statements)
 
     prefetch.start(1001, 2000)
 
@@ -44,8 +74,9 @@ def test_a_batch_uses_the_prefetch_that_covers_it() -> None:
 
 
 def test_the_prefetch_raises_work_mem_inside_its_own_transaction() -> None:
-    db = _db(2000, [])
-    prefetch = OpsPrefetch(db, _WORK_MEM)
+    statements: list[str] = []
+    db = _db(2000, statements)
+    prefetch = _prefetch(db, statements)
     prefetch.start(1001, 2000)
     prefetch.take(1001, 2000)
 
@@ -60,11 +91,31 @@ def test_the_prefetch_raises_work_mem_inside_its_own_transaction() -> None:
 
 def test_a_work_mem_of_0_keeps_the_server_value() -> None:
     statements: list[str] = []
-    prefetch = OpsPrefetch(_db(2000, statements), '0')
+    prefetch = _prefetch(_db(2000, statements), statements, '0')
     prefetch.start(1001, 2000)
     prefetch.take(1001, 2000)
 
     assert statements == ['START TRANSACTION', f'{_PREFETCH}1001, 2000)', 'COMMIT']
+    prefetch.close()
+
+
+@pytest.mark.parametrize(('work_mem', 'effective'), [(_WORK_MEM, _WORK_MEM), ('0', _SERVER_WORK_MEM)])
+def test_the_work_mem_the_loads_run_with_is_logged_once_when_the_prefetch_starts(
+    work_mem: str, effective: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    statements: list[str] = []
+    with caplog.at_level(logging.INFO, logger='hive.indexer.ops_prefetch'):
+        prefetch = OpsPrefetch(_db(2000, statements), work_mem)
+        prefetch.start(1001, 2000)
+        prefetch.take(1001, 2000)
+        prefetch.start(2001, 3000)
+        prefetch.take(2001, 3000)
+
+    logged = [r.getMessage() for r in caplog.records if 'work_mem' in r.getMessage()]
+    assert logged == [f'Operations prefetch runs with work_mem {effective} (server {_SERVER_WORK_MEM})']
+    # read in a transaction of its own, which leaves nothing behind
+    assert statements[0] == 'START TRANSACTION'
+    assert statements.index('ROLLBACK') < statements.index(f'{_PREFETCH}1001, 2000)')
     prefetch.close()
 
 
@@ -129,21 +180,24 @@ def test_a_second_prefetch_before_the_first_is_taken_is_refused() -> None:
 
 def test_a_failed_prefetch_is_rolled_back_and_raised_to_the_batch() -> None:
     statements: list[str] = []
-    db = _db(2000, statements)
-    db.query_one.side_effect = psycopg2.OperationalError('server closed the connection')
-    prefetch = OpsPrefetch(db, _WORK_MEM)
+    db = _db(2000, statements, error=psycopg2.OperationalError('server closed the connection'))
+    prefetch = _prefetch(db, statements)
     prefetch.start(1001, 2000)
 
     with pytest.raises(psycopg2.OperationalError):
         prefetch.take(1001, 2000)
-    assert [s for s in statements if 'work_mem' not in s] == ['START TRANSACTION', 'ROLLBACK']
+    assert [s for s in statements if 'work_mem' not in s] == [
+        'START TRANSACTION',
+        f'{_PREFETCH}1001, 2000)',
+        'ROLLBACK',
+    ]
     prefetch.close()
 
 
 def test_close_discards_the_load_in_flight_and_closes_the_connection() -> None:
-    db = _db(2000, [])
-    db.query_one.side_effect = psycopg2.OperationalError('server closed the connection')
-    prefetch = OpsPrefetch(db, _WORK_MEM)
+    statements: list[str] = []
+    db = _db(2000, statements, error=psycopg2.OperationalError('server closed the connection'))
+    prefetch = _prefetch(db, statements)
     prefetch.start(1001, 2000)
 
     prefetch.close()
@@ -214,6 +268,6 @@ def test_massive_sync_joins_the_operation_stage_on_its_own_connection_before_the
     sync._process_massive_blocks(4_510_001, 4_520_000, 'MASSIVE_WITHOUT_INDEXES')
 
     assert events == ['main: SELECT hivemind_app.join_operation_stage(4500001)', 'clone OpsPrefetch']
-    prefetch_db.query_one.assert_not_called()
+    assert not any('join_operation_stage' in str(c) for c in prefetch_db.method_calls)
     assert sync._ops_prefetch is not None
     sync._ops_prefetch.close()
