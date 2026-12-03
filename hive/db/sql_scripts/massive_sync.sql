@@ -25,6 +25,8 @@ CREATE TABLE IF NOT EXISTS hivemind_app._batch_queue (
 --                      post ops), so a replay runs its Stage B only: with pipelined massive
 --                      sync the next batch's Stage A may have committed on top of it
 --   post_counts_applied: hive_accounts.post_count of the batch's posts (process_post_counts_from_staging)
+--   post_tags_applied: the batch's hive_post_tags (process_post_tags_from_staging), which draws
+--                      hive_tag_data ids
 -- A row per in-flight batch: two while pipelined massive sync runs a batch's Stage B beside
 -- the next one's Stage A. The markers are read and set by the batch's first_block.
 ALTER TABLE hivemind_app._batch_queue
@@ -39,6 +41,12 @@ BEGIN
         ALTER TABLE hivemind_app._batch_queue ADD COLUMN post_counts_applied BOOLEAN NOT NULL DEFAULT FALSE;
         -- the posts phase kept post_count before
         UPDATE hivemind_app._batch_queue SET post_counts_applied = posts_applied;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_attribute
+                   WHERE attrelid = 'hivemind_app._batch_queue'::regclass AND attname = 'post_tags_applied') THEN
+        ALTER TABLE hivemind_app._batch_queue ADD COLUMN post_tags_applied BOOLEAN NOT NULL DEFAULT FALSE;
+        -- the posts phase kept hive_post_tags before
+        UPDATE hivemind_app._batch_queue SET post_tags_applied = posts_applied;
     END IF;
 END
 $$;
@@ -105,6 +113,18 @@ CREATE TABLE IF NOT EXISTS hivemind_app._batch_deleted_posts (
     first_block INT NOT NULL,
     post_id     INT NOT NULL,
     author_id   INT NOT NULL
+);
+
+-- The post tags the in-flight batch's posts phase staged (_post_tags), committed with it
+-- like _batch_post_results.
+-- MUST remain LOGGED, like _batch_queue.
+CREATE TABLE IF NOT EXISTS hivemind_app._batch_post_tags (
+    first_block INT NOT NULL,
+    step        SMALLINT NOT NULL,
+    ord         INT NOT NULL,
+    post_id     INT,
+    raw_tag     VARCHAR,
+    is_new_post BOOLEAN
 );
 
 -- The payouts pipelined massive sync's Stage B left for later, one row per post, as
@@ -209,6 +229,20 @@ CREATE UNLOGGED TABLE IF NOT EXISTS hivemind_app._post_results (
 CREATE UNLOGGED TABLE IF NOT EXISTS hivemind_app._deleted_posts (
     post_id     INT NOT NULL,
     author_id   INT NOT NULL
+);
+
+-- The post tags process_posts_from_staging chose, which process_post_tags_from_staging
+-- applies in Stage B: per step (1: the first comment op of each root post, 2: the last
+-- one, for a root post with several, 3: root posts the replay re-created), the process_tags_batch
+-- input in its order (ord). Stage B applies them, so that the next batch's posts phase,
+-- which pipelined massive sync runs beside that stage, writes neither hive_post_tags nor
+-- hive_tag_data.
+CREATE UNLOGGED TABLE IF NOT EXISTS hivemind_app._post_tags (
+    step        SMALLINT NOT NULL,
+    ord         INT NOT NULL,
+    post_id     INT,
+    raw_tag     VARCHAR,
+    is_new_post BOOLEAN
 );
 
 -- Indexes on persistent staging tables for wave loop performance
@@ -372,6 +406,7 @@ BEGIN
              hivemind_app._replay_pairs,
              hivemind_app._post_results,
              hivemind_app._deleted_posts,
+             hivemind_app._post_tags,
              hivemind_app._post_batch,
              hivemind_app._vote_batch,
              hivemind_app._vote_folded,
@@ -392,6 +427,7 @@ BEGIN
              hivemind_app._replay_pairs,
              hivemind_app._post_results,
              hivemind_app._deleted_posts,
+             hivemind_app._post_tags,
              hivemind_app._post_batch;
 END
 $function$ LANGUAGE plpgsql VOLATILE;
@@ -402,6 +438,7 @@ BEGIN
     TRUNCATE hivemind_app._ops_staging_b,
              hivemind_app._post_results_b,
              hivemind_app._deleted_posts_b,
+             hivemind_app._post_tags_b,
              hivemind_app._follow_notification_events,
              hivemind_app._vote_batch,
              hivemind_app._vote_folded,
@@ -412,10 +449,10 @@ END
 $function$ LANGUAGE plpgsql VOLATILE;
 
 -- What Stage B reads of a batch that Stage A wrote: its operations (_ops_staging_b), its
--- posts phase's results (_post_results_b) and the post versions that phase deleted
--- (_deleted_posts_b). With _tables false they are views of Stage A's tables, for a sync
--- that runs the stages of a batch one after the other (live sync, massive sync by
--- default): Stage B reads the tables Stage A has just filled, planned as those tables.
+-- posts phase's results (_post_results_b), the post versions that phase deleted
+-- (_deleted_posts_b) and the post tags it chose (_post_tags_b). With _tables false they
+-- are views of Stage A's tables, for a sync that runs the stages of a batch one after the
+-- other (live sync, massive sync by default): Stage B reads the tables Stage A has just filled, planned as those tables.
 -- With _tables true they are tables of their own, which hand_off_to_stage_b fills, so
 -- that pipelined massive sync runs Stage B of a batch while Stage A of the next one
 -- refills Stage A's tables. Out of autovacuum, like _ops_staging: reset_stage_b_staging_tables
@@ -424,14 +461,19 @@ CREATE OR REPLACE FUNCTION hivemind_app.set_stage_b_handoff(_tables BOOLEAN)
 RETURNS VOID AS $function$
 DECLARE
     _name TEXT;
-    _kind "char" := (SELECT c.relkind FROM pg_class c WHERE c.oid = to_regclass('hivemind_app._ops_staging_b'));
+    _names CONSTANT TEXT[] := ARRAY['_ops_staging_b', '_post_results_b', '_deleted_posts_b', '_post_tags_b'];
     _wanted "char" := CASE WHEN _tables THEN 'r' ELSE 'v' END;
 BEGIN
-    IF _kind = _wanted THEN
+    -- every one of them, so that a schema from before one was added gets it
+    IF NOT EXISTS (
+        SELECT 1 FROM unnest(_names) n
+        WHERE (SELECT c.relkind FROM pg_class c WHERE c.oid = to_regclass(format('hivemind_app.%I', n)))
+              IS DISTINCT FROM _wanted
+    ) THEN
         RETURN;
     END IF;
 
-    FOREACH _name IN ARRAY ARRAY['_ops_staging_b', '_post_results_b', '_deleted_posts_b'] LOOP
+    FOREACH _name IN ARRAY _names LOOP
         CASE (SELECT c.relkind FROM pg_class c WHERE c.oid = to_regclass(format('hivemind_app.%I', _name)))
             WHEN 'v' THEN EXECUTE format('DROP VIEW hivemind_app.%I', _name);
             WHEN 'r' THEN EXECUTE format('DROP TABLE hivemind_app.%I', _name);
@@ -449,17 +491,22 @@ BEGIN
             WITH (autovacuum_enabled = false);
         CREATE UNLOGGED TABLE hivemind_app._deleted_posts_b (LIKE hivemind_app._deleted_posts)
             WITH (autovacuum_enabled = false);
+        CREATE UNLOGGED TABLE hivemind_app._post_tags_b (LIKE hivemind_app._post_tags)
+            WITH (autovacuum_enabled = false);
     ELSE
         CREATE VIEW hivemind_app._ops_staging_b AS SELECT * FROM hivemind_app._ops_staging;
         CREATE VIEW hivemind_app._post_results_b AS SELECT * FROM hivemind_app._post_results;
         CREATE VIEW hivemind_app._deleted_posts_b AS SELECT * FROM hivemind_app._deleted_posts;
+        CREATE VIEW hivemind_app._post_tags_b AS SELECT * FROM hivemind_app._post_tags;
     END IF;
 END
 $function$ LANGUAGE plpgsql VOLATILE;
 
--- A fresh install starts with the views; a reinstall keeps what the last sync left.
-SELECT hivemind_app.set_stage_b_handoff(FALSE)
-WHERE to_regclass('hivemind_app._ops_staging_b') IS NULL;
+-- A fresh install starts with the views; a reinstall keeps the kind the last sync left,
+-- adding what an older schema lacks.
+SELECT hivemind_app.set_stage_b_handoff(
+    COALESCE((SELECT c.relkind = 'r' FROM pg_class c WHERE c.oid = to_regclass('hivemind_app._ops_staging_b')), FALSE)
+);
 
 -- Hands the batch Stage A has just staged to Stage B (set_stage_b_handoff(TRUE)), while
 -- neither stage runs a statement. _ops_staging trades names with _ops_staging_b: a copy
@@ -490,6 +537,10 @@ BEGIN
     DELETE FROM hivemind_app._deleted_posts_b;
     INSERT INTO hivemind_app._deleted_posts_b (post_id, author_id)
     SELECT dp.post_id, dp.author_id FROM hivemind_app._deleted_posts dp;
+
+    DELETE FROM hivemind_app._post_tags_b;
+    INSERT INTO hivemind_app._post_tags_b (step, ord, post_id, raw_tag, is_new_post)
+    SELECT pt.step, pt.ord, pt.post_id, pt.raw_tag, pt.is_new_post FROM hivemind_app._post_tags pt;
 END
 $function$ LANGUAGE plpgsql VOLATILE;
 
@@ -1863,6 +1914,16 @@ CREATE TYPE hivemind_app.post_staging_result AS (
     op_body       JSONB      -- original op value (for PostDataCache body merging)
 );
 
+-- Adds a process_tags_batch input to _post_tags as step _step, in its order.
+CREATE OR REPLACE FUNCTION hivemind_app.stage_post_tags(
+    _step SMALLINT,
+    _tags hivemind_app.post_tag_input[]
+) RETURNS VOID AS $function$
+    INSERT INTO hivemind_app._post_tags (step, ord, post_id, raw_tag, is_new_post)
+    SELECT _step, t.ord, t.post_id, t.raw_tag, t.is_new_post
+    FROM unnest(_tags) WITH ORDINALITY AS t(post_id, raw_tag, is_new_post, ord);
+$function$ LANGUAGE sql VOLATILE;
+
 CREATE OR REPLACE FUNCTION hivemind_app.process_posts_from_staging(
     _community_support_start_block INT
 ) RETURNS SETOF hivemind_app.post_staging_result AS $function$
@@ -1884,6 +1945,7 @@ BEGIN
     DELETE FROM hivemind_app._replay_pairs;
     DELETE FROM hivemind_app._post_results;
     DELETE FROM hivemind_app._deleted_posts;
+    DELETE FROM hivemind_app._post_tags;
 
     -- Step 0: Lock, in id order and before any statement below updates one, every existing
     -- row this transaction updates: the live version of each post a comment (edit), delete
@@ -2135,14 +2197,14 @@ BEGIN
     ) last_edit
     WHERE hp.id = last_edit.post_id;
 
-    -- Step 5d: Process tags for root posts
+    -- Step 5d: Process tags for root posts (staged in _post_tags, applied in Stage B)
     -- Tags come from json_metadata.tags array + parent_permlink (category).
     -- Only root posts (parent_author is empty) get tags.
     -- json_metadata can be a JSON string (double-encoded) or an object; handle both.
     -- Malformed json_metadata is silently ignored (matching old Python try/except).
     -- Uses UNION ALL instead of nested ARRAY(SELECT...) inside LATERAL to avoid
     -- potential planner issues with deeply nested correlated subqueries.
-    PERFORM hivemind_app.process_tags_batch(
+    PERFORM hivemind_app.stage_post_tags(1::SMALLINT,
         ARRAY(
             SELECT ROW(
                 base.post_id,
@@ -2178,7 +2240,7 @@ BEGIN
     -- changes are lost. The old Python code processed each edit's tags via _split_into_passes,
     -- so subsequent passes overwrote the creation's tags via process_tags_batch(is_new_post=false).
     -- Here we process the LAST occurrence's tags for posts that have edits.
-    PERFORM hivemind_app.process_tags_batch(
+    PERFORM hivemind_app.stage_post_tags(2::SMALLINT,
         ARRAY(
             SELECT ROW(
                 base.post_id,
@@ -2261,10 +2323,11 @@ BEGIN
     --       delete_hive_post and INSERT of new rows
 
     -- Every deleted version goes to _deleted_posts: Stage B removes its reblogs and feed
-    -- cache rows (process_reblogs_from_staging) and takes it off its author's post_count
+    -- cache rows (process_reblogs_from_staging) and its post tags
+    -- (process_post_tags_from_staging), and takes it off its author's post_count
     -- (process_post_counts_from_staging), so that the next batch's posts phase, which
-    -- pipelined massive sync runs beside that stage, writes neither hive_reblogs nor
-    -- hive_accounts rows.
+    -- pipelined massive sync runs beside that stage, writes neither hive_reblogs,
+    -- hive_post_tags nor hive_accounts rows.
     --
     -- (a) Simple deletes: set-based bulk operation instead of per-row loop.
     -- Resolves all author/permlink pairs to post IDs in one join, then does
@@ -2302,11 +2365,6 @@ BEGIN
         FROM simple_delete_posts sd
         WHERE hp.id = sd.post_id
         RETURNING sd.post_id, sd.author_id
-    ),
-    del_tags AS (
-        DELETE FROM hivemind_app.hive_post_tags
-        WHERE post_id IN (SELECT post_id FROM updated_posts)
-        RETURNING post_id
     )
     INSERT INTO hivemind_app._deleted_posts (post_id, author_id)
     SELECT post_id, author_id FROM updated_posts;
@@ -2361,8 +2419,9 @@ BEGIN
         END LOOP;
 
         -- Step 7d: Re-process tags for recreated root posts.
-        -- Tags for the old post_id were deleted by delete_hive_post; add them for the new post_id.
-        PERFORM hivemind_app.process_tags_batch(
+        -- The old post_id's tags go with the deleted versions (_deleted_posts); add them for
+        -- the new post_id.
+        PERFORM hivemind_app.stage_post_tags(3::SMALLINT,
             ARRAY(
                 WITH ld AS (
                     SELECT DISTINCT ON (s.val->>'author', s.val->>'permlink')
@@ -2591,14 +2650,20 @@ BEGIN
     INSERT INTO hivemind_app._batch_deleted_posts (first_block, post_id, author_id)
     SELECT _first_block, dp.post_id, dp.author_id FROM hivemind_app._deleted_posts dp;
 
+    DELETE FROM hivemind_app._batch_post_tags bpt
+    WHERE bpt.first_block = _first_block
+       OR NOT EXISTS (SELECT 1 FROM hivemind_app._batch_queue bq WHERE bq.first_block = bpt.first_block);
+    INSERT INTO hivemind_app._batch_post_tags (first_block, step, ord, post_id, raw_tag, is_new_post)
+    SELECT _first_block, pt.step, pt.ord, pt.post_id, pt.raw_tag, pt.is_new_post FROM hivemind_app._post_tags pt;
+
     UPDATE hivemind_app._batch_queue SET posts_applied = TRUE WHERE first_block = _first_block;
 END
 $function$ LANGUAGE plpgsql VOLATILE;
 
 -- process_posts_from_staging's results for the batch starting at _first_block, whose posts
 -- phase committed, from _batch_post_results and the reloaded _ops_staging (seq_id numbers
--- the comment ops as process_posts_from_staging does); refills _post_results and
--- _deleted_posts for the phases after it.
+-- the comment ops as process_posts_from_staging does); refills _post_results, _deleted_posts
+-- and _post_tags for the phases after it.
 DROP FUNCTION IF EXISTS hivemind_app.restore_batch_post_results();
 CREATE OR REPLACE FUNCTION hivemind_app.restore_batch_post_results(_first_block INT)
 RETURNS SETOF hivemind_app.post_staging_result AS $function$
@@ -2621,6 +2686,12 @@ BEGIN
     SELECT bdp.post_id, bdp.author_id
     FROM hivemind_app._batch_deleted_posts bdp
     WHERE bdp.first_block = _first_block;
+
+    DELETE FROM hivemind_app._post_tags;
+    INSERT INTO hivemind_app._post_tags (step, ord, post_id, raw_tag, is_new_post)
+    SELECT bpt.step, bpt.ord, bpt.post_id, bpt.raw_tag, bpt.is_new_post
+    FROM hivemind_app._batch_post_tags bpt
+    WHERE bpt.first_block = _first_block;
 
     RETURN QUERY SELECT * FROM hivemind_app._post_results ORDER BY seq_id;
 END
@@ -2653,6 +2724,37 @@ BEGIN
     WHERE ha.id = d.author_id;
 
     UPDATE hivemind_app._batch_queue SET post_counts_applied = TRUE WHERE first_block = _first_block;
+END
+$function$ LANGUAGE plpgsql VOLATILE;
+
+-- Steps 5d, 5e, 7d and the post tag deletes of the posts phase, run in Stage B: applies the
+-- tags the phase staged (_post_tags_b) in its order, the deleted versions' removal
+-- (_deleted_posts_b) between the root posts' tags and the re-created ones', as the phase
+-- ran them. Applied once per in-flight batch (_batch_queue.post_tags_applied): applied
+-- again, process_tags_batch would draw hive_tag_data ids again.
+CREATE OR REPLACE FUNCTION hivemind_app.process_post_tags_from_staging(_first_block INT)
+RETURNS VOID AS $function$
+BEGIN
+    IF EXISTS (SELECT 1 FROM hivemind_app._batch_queue bq
+               WHERE bq.first_block = _first_block AND bq.post_tags_applied) THEN
+        RETURN;
+    END IF;
+
+    PERFORM hivemind_app.process_tags_batch(ARRAY(
+        SELECT ROW(pt.post_id, pt.raw_tag, pt.is_new_post)::hivemind_app.post_tag_input
+        FROM hivemind_app._post_tags_b pt WHERE pt.step = 1 ORDER BY pt.ord));
+    PERFORM hivemind_app.process_tags_batch(ARRAY(
+        SELECT ROW(pt.post_id, pt.raw_tag, pt.is_new_post)::hivemind_app.post_tag_input
+        FROM hivemind_app._post_tags_b pt WHERE pt.step = 2 ORDER BY pt.ord));
+
+    DELETE FROM hivemind_app.hive_post_tags
+    WHERE post_id IN (SELECT dp.post_id FROM hivemind_app._deleted_posts_b dp);
+
+    PERFORM hivemind_app.process_tags_batch(ARRAY(
+        SELECT ROW(pt.post_id, pt.raw_tag, pt.is_new_post)::hivemind_app.post_tag_input
+        FROM hivemind_app._post_tags_b pt WHERE pt.step = 3 ORDER BY pt.ord));
+
+    UPDATE hivemind_app._batch_queue SET post_tags_applied = TRUE WHERE first_block = _first_block;
 END
 $function$ LANGUAGE plpgsql VOLATILE;
 

@@ -191,7 +191,8 @@ class Conf:
             help='(debug) POINT:BLOCK exits the sync at once at POINT of the massive batch starting at BLOCK, '
             'for crash replay tests: stage_a_committed (the next batch\'s Stage A has committed and this '
             'batch\'s Stage B has not started; refused with --massive-sync-pipelined=false), payouts_committed '
-            '(this batch\'s payout partitions have committed, its reblogs and follows maybe not) or flush_committed '
+            '(this batch\'s payout partitions have committed, its reblogs and follows maybe not), tags_committed '
+            '(this batch\'s post tags have committed, its other Phase 4 lanes maybe not) or flush_committed '
             '(this batch\'s post data flush has committed)',
             default=None,
         )

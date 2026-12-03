@@ -58,7 +58,7 @@ def _format_times(times: dict[str, float]) -> str:
     return ' '.join(f'{k}={v:.3f}' for k, v in times.items())
 
 
-_KILL_POINTS = ('stage_a_committed', 'payouts_committed', 'flush_committed')
+_KILL_POINTS = ('stage_a_committed', 'payouts_committed', 'tags_committed', 'flush_committed')
 
 
 def _parse_kill_point(value: str | None) -> tuple[str, int] | None:
@@ -156,6 +156,7 @@ class Blocks:
         Votes.setup_own_db_access(shared_db_adapter, "Votes")
         Votes.setup_worker_db_access(shared_db_adapter, cls._vote_workers)
         Follow.setup_own_db_access(shared_db_adapter, "Follow")
+        Posts.setup_own_db_access(shared_db_adapter, "Posts")
         Payouts.setup_own_db_access(shared_db_adapter, "Payouts")
         Payouts.setup_worker_db_access(shared_db_adapter, cls._payout_workers)
         Reblog.setup_own_db_access(shared_db_adapter, "Reblog")
@@ -180,6 +181,7 @@ class Blocks:
         PostDataCache.close_own_db_access()
         Votes.close_own_db_access()
         Follow.close_own_db_access()
+        Posts.close_own_db_access()
         Payouts.close_own_db_access()
         Reblog.close_own_db_access()
         Notify.close_own_db_access()
@@ -264,7 +266,7 @@ class Blocks:
           2.    Account registration + community state changes (single transaction)
           3.    Post/comment processing (must commit before votes/reblogs)
           3a.   Community post-targeting ops + mute propagation (skipped before community start)
-          4+3b. Parallel lanes: votes then payouts, reblogs, follows; Python body merging beside them
+          4+3b. Parallel lanes: votes then payouts, reblogs, follows, post tags; Python body merging beside them
           4b.   Account metadata, lastread and post counts
           5.    PostDataCache flush
           6.    Parallel notification flush (skipped for blocks before 90-day window)
@@ -616,15 +618,16 @@ class Blocks:
         _deferred_payouts (_apply_deferred_payouts). Returns the times of Phase 4's lanes and
         sub-phases, which overlap one another and are all within phase_times['parallel'].
         """
-        # Phase 4+3b: three lanes, each on connections of its own, beside Python's body merge
+        # Phase 4+3b: four lanes, each on connections of its own, beside Python's body merge
         # (Phase 3b) on this thread:
         #   - votes, then (MASSIVE_WITH_INDEXES) the rshares update of the voted posts, then
         #     payouts (_run_votes_and_payouts);
         #   - reblogs;
-        #   - follows.
+        #   - follows;
+        #   - the post tags the posts phase staged (hive_post_tags, hive_tag_data).
         # Foreign keys are dropped through massive sync, so the votes lane takes no lock on
         # the hive_accounts rows the follows lock; it writes hive_votes and hive_posts, which
-        # neither other lane writes. PostDataCache._data is only accessed by this thread, and
+        # no other lane writes, and no lane writes another's tables. PostDataCache._data is only accessed by this thread, and
         # no lane touches hive_post_data. Each task runs in transactions of its own and only
         # a task rolled back as a deadlock (40P01) runs again: a reblogs task that committed
         # must not (its reblog inserts would draw hive_reblogs ids again).
@@ -649,6 +652,7 @@ class Blocks:
                 "Follows",
                 f"SELECT * FROM {SCHEMA_NAME}.process_follows_for_blocks({first_block}, {last_block})",
             ),
+            'tags': lambda: cls._run_post_tags(first_block),
         }
         with ThreadPoolExecutor(max_workers=len(lanes), thread_name_prefix='stage_b_lane') as pool:
             futures = [pool.submit(_timed, lane_times, name, run) for name, run in lanes.items()]
@@ -783,6 +787,12 @@ class Blocks:
 
         _timed(times, 'payouts', lambda: cls._process_payouts_massive(last_safe_cashout_block, defer_locked_payouts))
         cls._kill_if_at('payouts_committed', first_block)
+
+    @classmethod
+    def _run_post_tags(cls, first_block: int) -> None:
+        """Stage B's post tags lane: the hive_post_tags of the batch's posts phase, committed with their replay marker."""
+        cls._run_task(Posts.db, "Post tags", f"SELECT {SCHEMA_NAME}.process_post_tags_from_staging({first_block:d})")
+        cls._kill_if_at('tags_committed', first_block)
 
     @classmethod
     def _run_task(cls, db_conn: Db | None, what: str, sql: str) -> None:
@@ -925,6 +935,7 @@ class Blocks:
 
         # Phase 3: Post/comment processing
         post_results = db.query_all(f"SELECT * FROM {SCHEMA_NAME}.process_posts_from_staging({Community.start_block})")
+        db.query_no_return(f"SELECT {SCHEMA_NAME}.process_post_tags_from_staging({first_block:d})")
 
         # Phase 3b: PostDataCache body merging (Python)
         cls._process_post_results_for_cache(post_results)
@@ -1151,6 +1162,7 @@ class Blocks:
             'votes_payouts': [connection_name(d) for d in (*Votes.upsert_dbs(), *Payouts.partition_dbs())],
             'reblogs': [connection_name(d) for d in (Reblog.db,) if d is not None],
             'follows': [connection_name(d) for d in (Follow.db,) if d is not None],
+            'tags': [connection_name(d) for d in (Posts.db,) if d is not None],
         }
         others = (
             db,
