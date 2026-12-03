@@ -18,6 +18,8 @@ SELECT set_config('work_mem',
                   TRUE)
 """
 
+_WORK_MEM = "SELECT current_setting('work_mem')"
+
 
 def raise_work_mem_locally(db: Db, work_mem: str) -> None:
     """Raise work_mem to at least `work_mem` until the end of `db`'s open transaction; '0' keeps the server value."""
@@ -51,6 +53,7 @@ class OpsPrefetch:
     def __init__(self, db: Db, work_mem: str) -> None:
         self._db = db
         self._work_mem = work_mem
+        self._log_work_mem()
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='ops_prefetch')
         self._pending: Future[tuple[int, int | None, float]] | None = None
 
@@ -91,6 +94,20 @@ class OpsPrefetch:
                 log.warning("Discarding a failed operations prefetch: %s", exc)
         self._executor.shutdown(wait=True)
         self._db.close()
+
+    def _log_work_mem(self) -> None:
+        """Log the work_mem each load runs with, read in a transaction that raises it as _load does."""
+        self._db.query_no_return("START TRANSACTION")
+        try:
+            server = self._db.query_one(_WORK_MEM)
+            raise_work_mem_locally(self._db, self._work_mem)
+            effective = self._db.query_one(_WORK_MEM)
+            self._db.query_no_return("ROLLBACK")
+        except Exception:
+            with contextlib.suppress(Exception):
+                self._db.query_no_return("ROLLBACK")
+            raise
+        log.info("Operations prefetch runs with work_mem %s (server %s)", effective, server)
 
     def _load(self, first_block: int, last_block: int) -> tuple[int, int | None, float]:
         t0 = perf_counter()

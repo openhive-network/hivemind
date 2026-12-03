@@ -791,7 +791,11 @@ BEGIN
             ORDER BY so.id
         $query$, _stage) USING _first_block, _loaded_last, _op_types;
     ELSE
-        -- The query of load_ops_staging, on the tables behind blocks_view and operations_view.
+        -- The query of load_ops_staging, on the tables behind blocks_view and operations_view,
+        -- one block at a time. Sorting the whole batch by id held every row's body in one
+        -- sort, which spilled to temporary files at any work_mem a batch could outgrow; the
+        -- blocks come in num order, so only each block's own rows are sorted. The ORDER BY
+        -- inside the LATERAL keeps the planner from flattening it into a join of the batch.
         INSERT INTO hivemind_app._ops_staging_next (id, block_num, block_date, op_type_id, val)
         WITH block_dates AS (
             SELECT hb.num, hb.created_at,
@@ -799,24 +803,29 @@ BEGIN
             FROM hafd.blocks hb
             WHERE hb.num BETWEEN (_first_block - 1) AND _loaded_last
         )
-        SELECT ho.id, hafd.operation_id_to_block_num(ho.id),
-               CASE WHEN ho.op_type_id >= 50
+        SELECT o.id, bd.num,
+               CASE WHEN o.op_type_id >= 50
                    THEN bd.created_at
                    ELSE bd.prev_date
                END AS block_date,
-               ho.op_type_id, ho.body_value
-        FROM hafd.operations ho
-        JOIN hafd.operation_types ot ON ot.id = ho.op_type_id
-        JOIN block_dates bd ON bd.num = hafd.operation_id_to_block_num(ho.id)
-        WHERE hafd.operation_id_to_block_num(ho.id) BETWEEN _first_block AND _loaded_last
-          AND ho.op_type_id IN (0,1,9,10,14,17,18,19,23,30,41,43,51,53,61,72,73)
-          AND (ho.op_type_id != 18
-            OR ho.custom_json_type_id IN (
-                SELECT cjt.id FROM hafd.custom_json_types cjt
-                WHERE cjt.custom_json_id IN ('follow', 'reblog', 'community', 'notify')
-            ))
-        -- the order load_ops_staging_from_prefetch inserts in, for take_prefetched_ops_staging
-        ORDER BY ho.id;
+               o.op_type_id, o.body_value
+        FROM block_dates bd
+        CROSS JOIN LATERAL (
+            SELECT ho.id, ho.op_type_id, ho.body_value
+            FROM hafd.operations ho
+            JOIN hafd.operation_types ot ON ot.id = ho.op_type_id
+            WHERE hafd.operation_id_to_block_num(ho.id) = bd.num
+              AND ho.op_type_id IN (0,1,9,10,14,17,18,19,23,30,41,43,51,53,61,72,73)
+              AND (ho.op_type_id != 18
+                OR ho.custom_json_type_id IN (
+                    SELECT cjt.id FROM hafd.custom_json_types cjt
+                    WHERE cjt.custom_json_id IN ('follow', 'reblog', 'community', 'notify')
+                ))
+            ORDER BY ho.id
+        ) o
+        WHERE bd.num BETWEEN _first_block AND _loaded_last
+        -- id order, the order load_ops_staging_from_prefetch inserts in, for take_prefetched_ops_staging
+        ORDER BY bd.num, o.id;
     END IF;
 
     CREATE INDEX _ops_staging_next_op_type_id_idx ON hivemind_app._ops_staging_next (op_type_id);
