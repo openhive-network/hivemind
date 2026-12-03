@@ -268,7 +268,8 @@ CREATE UNLOGGED TABLE hivemind_app._vote_batch (
     is_effective BOOLEAN,
     ecv_count   INT,
     block_num   INT,
-    ord         BIGINT NOT NULL   -- the order hive_votes ids are drawn in
+    ord         BIGINT NOT NULL,  -- the order hive_votes ids are drawn in
+    part        INT NOT NULL      -- the resolve_votes_partition call that resolves the row
 );
 -- Out of autovacuum, like _post_batch: an analyze between calls records some earlier
 -- fill (or none), and prepare_votes_from_staging joins the refilled table to the
@@ -277,7 +278,30 @@ CREATE UNLOGGED TABLE hivemind_app._vote_batch (
 -- or reset_staging_tables' TRUNCATE) or from prepare_votes_from_staging's own ANALYZE.
 ALTER TABLE hivemind_app._vote_batch SET (autovacuum_enabled = false);
 
--- hive_votes rows of a vote batch, ids already drawn (prepare_votes_from_staging),
+-- The _vote_batch rows of each voter's vote on a post folded into one hive_votes row,
+-- its post resolved (resolve_votes_partition), id not drawn yet (draw_vote_ids). Read
+-- whole and never joined, so no estimate of it matters; out of autovacuum like the other
+-- vote staging tables, as the staging resets bound its dead rows.
+DROP TABLE IF EXISTS hivemind_app._vote_folded;
+CREATE UNLOGGED TABLE hivemind_app._vote_folded (
+    part        INT NOT NULL,
+    ord         BIGINT NOT NULL,
+    post_id     INT NOT NULL,
+    voter_id    INT NOT NULL,
+    author_id   INT NOT NULL,
+    permlink_id INT NOT NULL,
+    weight      NUMERIC,
+    rshares     BIGINT,
+    vote_percent INT,
+    last_update TIMESTAMP,
+    num_changes INT,
+    block_num   INT,
+    is_effective BOOLEAN,
+    first_is_effective BOOLEAN
+);
+ALTER TABLE hivemind_app._vote_folded SET (autovacuum_enabled = false);
+
+-- hive_votes rows of a vote batch, ids already drawn (draw_vote_ids),
 -- read by the upsert workers (upsert_votes_partition)
 DROP TABLE IF EXISTS hivemind_app._vote_upsert;
 CREATE UNLOGGED TABLE hivemind_app._vote_upsert (
@@ -350,6 +374,7 @@ BEGIN
              hivemind_app._deleted_posts,
              hivemind_app._post_batch,
              hivemind_app._vote_batch,
+             hivemind_app._vote_folded,
              hivemind_app._vote_upsert,
              hivemind_app._reblog_ops,
              hivemind_app._reblog_final;
@@ -379,6 +404,7 @@ BEGIN
              hivemind_app._deleted_posts_b,
              hivemind_app._follow_notification_events,
              hivemind_app._vote_batch,
+             hivemind_app._vote_folded,
              hivemind_app._vote_upsert,
              hivemind_app._reblog_ops,
              hivemind_app._reblog_final;
@@ -870,9 +896,16 @@ $function$ LANGUAGE plpgsql VOLATILE;
 -- 4. process_votes_from_staging()
 -- ============================================================================
 
--- Builds the batch's hive_votes rows in _vote_upsert, each with its hive_votes id
--- already drawn. upsert_votes_partition writes them; massive sync runs the
--- partitions on separate connections once this has committed.
+-- The batch's hive_votes rows are built in three steps, each committed before the next:
+--   1. prepare_votes_from_staging(_parts) folds the vote ops into _vote_batch, one row per
+--      voter, post and block, each assigned to one of _parts partitions;
+--   2. resolve_votes_partition(_part, _parts), for each partition (massive sync runs them
+--      on separate connections at once), resolves each row's post and folds the blocks of
+--      each voter's vote on a post into one _vote_folded row;
+--   3. draw_vote_ids() draws the rows' hive_votes ids in the order processing the batch in
+--      one step draws them, into _vote_upsert.
+-- upsert_votes_partition then writes them; massive sync runs those partitions on separate
+-- connections too.
 --
 -- The rows are the ones processing the batch one block at a time would leave: each
 -- block's votes of one voter on one post are folded as a one-block batch folds them,
@@ -880,7 +913,8 @@ $function$ LANGUAGE plpgsql VOLATILE;
 -- later block still takes the vote; a vote cast before a delete and re-create stays
 -- with the deleted version), and the blocks are then folded as successive upserts
 -- would apply them.
-CREATE OR REPLACE FUNCTION hivemind_app.prepare_votes_from_staging()
+DROP FUNCTION IF EXISTS hivemind_app.prepare_votes_from_staging();
+CREATE OR REPLACE FUNCTION hivemind_app.prepare_votes_from_staging(_parts INT DEFAULT 1)
 RETURNS VOID AS $function$
 DECLARE
     _vote_rows INT;
@@ -891,8 +925,12 @@ BEGIN
     -- the last effective vote's weight/rshares, and how many effective votes the block
     -- holds. A block without a type 0 op writes vote_percent 0 and last_update
     -- 1970-01-01, as a one-block batch did.
+    -- Step 1 also clears what the last batch's partitions left, whatever their count.
+    DELETE FROM hivemind_app._vote_folded;
     DELETE FROM hivemind_app._vote_batch;
     INSERT INTO hivemind_app._vote_batch
+        (voter, voter_id, author, author_id, permlink, vote_percent, last_update, weight,
+         rshares, is_effective, ecv_count, block_num, ord, part)
     WITH vote_ops AS (
         SELECT
             s.id,
@@ -945,11 +983,13 @@ BEGIN
         bv.ecv_count > 0 AS is_effective,
         bv.ecv_count::INT AS ecv_count,
         bv.block_num,
-        -- ord decides the order hive_votes ids are drawn in (step 2): one voter's
+        -- ord decides the order hive_votes ids are drawn in (step 3): one voter's
         -- votes on one post share their first row's ord. Block first, as one-block
         -- batches draw them: the ids of any two rows are then in the same order
         -- whatever the batch size, and so are the vote notification counters.
-        row_number() OVER (ORDER BY bv.block_num, bv.voter, bv.author, bv.permlink) AS ord
+        row_number() OVER (ORDER BY bv.block_num, bv.voter, bv.author, bv.permlink) AS ord,
+        -- All rows of one post, and so of each voter's vote on it, in one partition.
+        (hashtext(bv.author || '/' || bv.permlink) & 2147483647) % _parts AS part
     FROM block_votes bv
     JOIN account_ids ha_voter ON ha_voter.name = bv.voter
     JOIN account_ids ha_author ON ha_author.name = bv.author;
@@ -965,14 +1005,22 @@ BEGIN
     IF _vote_rows >= hivemind_app.staging_analyze_min_rows() THEN
         _analyzed_rows := NULLIF(current_setting('hivemind.vote_batch_analyzed_rows', true), '')::INT;
         IF _analyzed_rows IS NULL OR _vote_rows > 2 * _analyzed_rows OR 2 * _vote_rows < _analyzed_rows THEN
-            ANALYZE hivemind_app._vote_batch (voter_id, author_id, permlink, block_num);
+            ANALYZE hivemind_app._vote_batch (voter_id, author_id, permlink, block_num, part);
             PERFORM set_config('hivemind.vote_batch_analyzed_rows', _vote_rows::TEXT, false);
         END IF;
     END IF;
+END
+$function$ LANGUAGE plpgsql VOLATILE;
 
-    -- Step 2: Resolve each block's post, fold the blocks of each voter's vote on a
-    -- post, and draw its hive_votes id
-    DELETE FROM hivemind_app._vote_upsert;
+
+-- Step 2 for the _vote_batch rows of partition _part of _parts (prepare_votes_from_staging
+-- with the same _parts): resolves each block's post and folds the blocks of each voter's vote
+-- on a post into a _vote_folded row. The partitions write disjoint rows and read no row
+-- another writes, so they run at once; a partition run again replaces its rows.
+CREATE OR REPLACE FUNCTION hivemind_app.resolve_votes_partition(_part INT, _parts INT)
+RETURNS VOID AS $function$
+BEGIN
+    DELETE FROM hivemind_app._vote_folded WHERE part = _part;
     WITH pair_version AS MATERIALIZED (
         -- Every version of each voted post, resolved once however many votes hit it.
         -- A deleted version's block_num is the block that deleted it. MATERIALIZED, or
@@ -985,7 +1033,7 @@ BEGIN
             hp.block_num_created,
             CASE WHEN hp.counter_deleted = 0 THEN NULL ELSE hp.block_num END AS deleted_block
         FROM (
-            SELECT DISTINCT author_id, permlink FROM hivemind_app._vote_batch
+            SELECT DISTINCT author_id, permlink FROM hivemind_app._vote_batch WHERE part = _part
         ) t
         JOIN hivemind_app.hive_permlink_data hpd ON hpd.permlink = t.permlink
         JOIN hivemind_app.hive_posts hp
@@ -1002,6 +1050,7 @@ BEGIN
             AND pv.permlink = vb.permlink
             AND pv.block_num_created <= vb.block_num
             AND (pv.deleted_block IS NULL OR pv.deleted_block > vb.block_num)
+        WHERE vb.part = _part
     ),
     -- Successive one-block upserts leave the last block's post_id, vote_percent and
     -- last_update, the last effective block's weight and rshares, and count
@@ -1024,9 +1073,26 @@ BEGIN
         FROM resolved r
         GROUP BY r.voter_id, r.author_id, r.permlink_id
     )
-    -- One id per row, including the rows that will take the ON CONFLICT path:
-    -- the sequence ends where an INSERT drawing the column default would leave it.
-    -- Draw ids in ord: vote notification counters follow hive_votes.id.
+    INSERT INTO hivemind_app._vote_folded
+        (part, ord, post_id, voter_id, author_id, permlink_id, weight, rshares,
+         vote_percent, last_update, num_changes, block_num, is_effective, first_is_effective)
+    SELECT
+        _part, f.ord, f.post_id, f.voter_id, f.author_id, f.permlink_id,
+        f.weight, f.rshares, f.vote_percent, f.last_update,
+        f.num_changes, f.block_num, f.is_effective, f.first_is_effective
+    FROM folded f;
+END
+$function$ LANGUAGE plpgsql VOLATILE;
+
+
+-- Step 3, once every partition of step 2 has committed: the _vote_folded rows with their
+-- hive_votes ids into _vote_upsert. One id per row, including the rows that will take the
+-- ON CONFLICT path: the sequence ends where an INSERT drawing the column default would
+-- leave it. Draw ids in ord: vote notification counters follow hive_votes.id.
+CREATE OR REPLACE FUNCTION hivemind_app.draw_vote_ids()
+RETURNS VOID AS $function$
+BEGIN
+    DELETE FROM hivemind_app._vote_upsert;
     INSERT INTO hivemind_app._vote_upsert
         (id, post_id, voter_id, author_id, permlink_id, weight, rshares,
          vote_percent, last_update, num_changes, block_num, is_effective, first_is_effective)
@@ -1035,7 +1101,7 @@ BEGIN
         f.post_id, f.voter_id, f.author_id, f.permlink_id,
         f.weight, f.rshares, f.vote_percent, f.last_update,
         f.num_changes, f.block_num, f.is_effective, f.first_is_effective
-    FROM (SELECT * FROM folded ORDER BY ord) f;
+    FROM (SELECT * FROM hivemind_app._vote_folded ORDER BY ord) f;
 END
 $function$ LANGUAGE plpgsql VOLATILE;
 
@@ -1112,7 +1178,9 @@ CREATE OR REPLACE FUNCTION hivemind_app.process_votes_from_staging(
     _last_safe_cashout_block INT DEFAULT 0
 ) RETURNS INT AS $function$
 BEGIN
-    PERFORM hivemind_app.prepare_votes_from_staging();
+    PERFORM hivemind_app.prepare_votes_from_staging(1);
+    PERFORM hivemind_app.resolve_votes_partition(0, 1);
+    PERFORM hivemind_app.draw_vote_ids();
     RETURN hivemind_app.upsert_votes_partition(0, 1);
 END
 $function$ LANGUAGE plpgsql VOLATILE;

@@ -102,8 +102,8 @@ class Conf:
             '--massive-vote-workers',
             type=_positive_int,
             env_var='MASSIVE_VOTE_WORKERS',
-            help='connections that upsert a batch\'s votes into hive_votes concurrently during massive sync '
-            '(1 = a single connection, as in live sync)',
+            help='connections that resolve a batch\'s voted posts and upsert its votes into hive_votes '
+            'concurrently during massive sync, each on its own share (1 = a single connection, as in live sync)',
             default=4,
         )
         add(

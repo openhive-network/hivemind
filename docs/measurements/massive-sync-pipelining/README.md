@@ -499,7 +499,8 @@ restart reloads every batch from HAF.
 `[STAGE-TIMING]` lines now name their phases (format above):
 - **The A line** gives Stage A's phases: `staging_reset_a`, `load`, `accounts_community`, `posts`, `community_post`.
 - **The B line** gives Stage B's sequential phases (`parallel`, `flush`, `notify`, `vacuum`, `staging_reset`), then
-  Phase 4's lanes and sub-phases: `votes_prepare`, `votes_upsert`, `rshares_incr` (`MASSIVE_WITH_INDEXES`),
+  Phase 4's lanes and sub-phases: `votes_prepare` (with `votes_resolve` inside it since #573), `votes_upsert`,
+  `rshares_incr` (`MASSIVE_WITH_INDEXES`),
   `payouts`, `votes_payouts` (the whole lane), `reblogs`, `follows`, `cache_merge` (when it ran) and
   `account_updates` (4b).
 
@@ -641,3 +642,78 @@ hours 1–4, so the production share of `Lock:transactionid` and HAF's replay-to
 steem-20 rebuild. The rshares update of `MASSIVE_WITH_INDEXES` still waits for the posts it updates, as before. It
 reads `is_paidout` before the batch's payouts set it, so deferring it would defer those posts' payouts with it; the
 measured rebuild never left `MASSIVE_WITHOUT_INDEXES` (`rshares_incr` 0 throughout).
+
+## Batch step dependencies, and vote preparation in partitions (#573)
+
+On the steem-20 lockstep run of 2026-12-03 (rebuild `20261203-stage1`, 13.13 M to 20 M), hivemind averaged 2.5
+active sessions on a host that was half idle. The steps that ran on one session were posts, follows,
+`prepare_votes_from_staging` and reblogs. Most of the concurrency the issue asked for was already in place: Stage A
+of batch N+1 runs beside Stage B of N, and Stage B's Phase 4 runs the votes→payouts, reblogs and follows lanes at
+once. This section maps what each step reads and writes against the others, and records the one serial step that
+moved to several sessions.
+
+### What each step writes, and who reads it
+
+| step (stage) | writes | read by, within the batch | so it must run |
+|---|---|---|---|
+| posts, with `save_batch_post_results` (A) | `hive_posts`, `hive_permlink_data`, `hive_category_data`, `hive_post_tags`, the `hive_posts` id slots, `_post_results`, `_deleted_posts`, `_batch_post_results`, `posts_applied` | vote preparation (resolves the voted posts in `hive_posts`/`hive_permlink_data`), reblogs (resolve the post; `_deleted_posts_b` cascade), payouts (resolve the post), post counts (`_post_results_b`), the body merge and flush (the result rows), post notifications | committed before Stage B: the handoff gives Stage B `_post_results_b`/`_deleted_posts_b` |
+| community post ops (A) | `hive_posts` muting/pinning, `hive_moderation_log`, `stage_a_applied` | nothing in Stage B | after posts (they target the batch's posts) |
+| vote preparation (B, votes lane) | `_vote_batch`, `_vote_folded`, `_vote_upsert`; draws `hive_votes` ids | vote upsert | after posts; ids drawn in one serial step, in batch order |
+| vote upsert (B, votes lane) | `hive_votes` | the rshares update (`MASSIVE_WITH_INDEXES`) | after the preparation |
+| rshares update (B, votes lane, `MASSIVE_WITH_INDEXES` only) | the voted posts' `hive_posts` rshares columns | payouts (same rows; `is_paidout` is read before the batch's payouts set it) | after the upsert, before the payouts |
+| payouts (B, votes lane) | `hive_posts` payout columns, `_deferred_payouts` | nothing else in the batch | after the rshares update; payouts deferred beside the next posts phase are applied before the next Stage B (#534) |
+| reblogs (B) | `hive_reblogs`, `hive_feed_cache`, `_reblog_ops`, `_reblog_final`; draws `hive_reblogs` ids | reblog notifications | after posts; beside the votes and follows lanes, which write none of its tables |
+| follows (B) | `follows`, `muted`, `blacklisted`, `follow_muted`, `follow_blacklisted`, `hive_accounts` follower counters, `_follow_notification_events`, `_batch_mute_changes` | follow notifications | beside the votes and reblogs lanes |
+| account updates, lastread, post counts (B, 4b) | `hive_accounts` | nothing else in the batch | after the follows: all three and the follows update `hive_accounts` rows, in different orders |
+| post data flush (B, Phase 5) | `hive_post_data`, `hive_mentions`, `post_data_applied` | nothing else in the batch | after the body merge |
+| notifications (B, Phase 6) | `hive_notification_cache` | — | after the lanes they read (posts, follows, reblogs) |
+
+Every step that reads the batch's new posts reads them from tables Stage A committed, so each of them could run
+in Stage A's place only if it moved off Stage B's critical path without moving onto Stage A's. None of the Stage B
+lanes reads another lane's tables, which is why they already run at once. The barriers left are real
+dependencies: posts before every Stage B reader, the votes lane's order (votes, rshares, payouts), and the
+`hive_accounts` writers after the follows.
+
+### What changed: vote preparation runs in partitions
+
+After #526 and #534, the votes lane was `prepare_votes_from_staging` (one session) followed by the four-way upsert
+and payouts; #527 measured the preparation at 1.65 s per batch over 10–30 M and the longest piece of most batches
+from 25 M on, and the 2026-12-03 run at 1.88 s per call. It is now three steps, each committed before the next:
+
+1. `prepare_votes_from_staging(_parts)`, on `Votes.db`: folds the batch's vote and `effective_comment_vote` ops
+   into `_vote_batch`, one row per voter, post and block, as before. Each row also gets its partition,
+   `hashtext(author/permlink) % _parts`, the key the payout partitions use, so that every row of a post, and so of
+   each voter's vote on it, is in one partition. The analyze gate covers the partition column too.
+2. `resolve_votes_partition(_part, _parts)`, one per vote worker (`--massive-vote-workers`, default 4), on the
+   workers' connections at once: resolves its rows' posts in `hive_permlink_data` and `hive_posts`, folds each
+   voter's blocks of a vote on a post into one row, and writes it to `_vote_folded` with its `ord`. A partition
+   run again (a deadlock retry runs them all again) replaces its rows.
+3. `draw_vote_ids()`, on `Votes.db`: copies `_vote_folded` to `_vote_upsert` in `ord` order, drawing the
+   `hive_votes` ids as the one-step preparation drew them.
+
+`ord` is the rank of each row's (block, voter, author, permlink) among the whole batch, computed in step 1 before
+the split, and a folded row takes its first row's, so step 3 draws the ids in the same order whatever the
+partitions. The upsert partitions are unchanged. With one worker, `process_votes_from_staging` runs the three steps
+with one partition and then the upsert, as before.
+
+The partitions read no table another step of the batch writes while they run. They write only their own
+`_vote_folded` rows, and they read `hive_posts` while the next batch's posts phase may write it, as the one-step
+preparation did. So they add no lock and no deadlock source. `[STAGE-TIMING]` adds `votes_resolve`, the parallel
+step's time. It lies within `votes_prepare`, which still times the whole preparation and so stays comparable
+with earlier runs.
+
+### What this does not do
+
+- **Posts on several sessions.** The posts phase is one transaction: its id reservation, the Step 0 locks, and
+  the replay marker `posts_applied` all commit with it, so a replay never draws ids twice. Splitting it means
+  committing roots, then each wave of comments by depth (a comment's parent must exist, and its id is its op's
+  rank among the batch's comment ops). Each of those commits would need a replay marker of its own, and the
+  posts must still commit before Stage B reads them. That needs its own design and fidelity runs, and is left to
+  a follow-up issue.
+- **A deeper pipeline** (two Stage Bs at once) or moving vote preparation into Stage A. Both change the ordering
+  that #512 and #534 rely on (hive_votes ids in batch order, payouts in batch order).
+- **Measurements.** Nothing here was timed on production data. Step 1's JSON parsing and grouping is still
+  serial. Which share of the 1.65–1.88 s it takes against step 2's post lookups was not measured, so the gain
+  per batch is not known yet. The steem-20 lockstep run (`m3run.sh` from `hm12`, L=100k, target 20 M) is the
+  operator's check after the promote; workflows cannot reach steem-20.
+
