@@ -92,7 +92,7 @@ def process_profile(prof: dict[str, Any]) -> dict[str, str]:
     if website and len(website) > 100:
         website = None
     if website and not _valid_url_proto(website):
-        website = 'http://' + website
+        website = 'https://' + website
 
     if profile_image and not _valid_url_proto(profile_image):
         profile_image = None

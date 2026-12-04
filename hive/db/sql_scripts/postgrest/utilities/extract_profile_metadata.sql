@@ -81,8 +81,8 @@ BEGIN
     IF _metadata ? 'website' THEN
       _profile_text_field = _metadata->>'website';
       IF LENGTH(_profile_text_field) <= 100 THEN
-        IF LEFT(_profile_text_field, 7) <> 'http://' AND LEFT(_profile_text_field, 8) <> 'https://' THEN
-          _profile_text_field = 'http://' || _profile_text_field;
+        IF _profile_text_field <> '' AND LEFT(_profile_text_field, 7) <> 'http://' AND LEFT(_profile_text_field, 8) <> 'https://' THEN
+          _profile_text_field = 'https://' || _profile_text_field;
         END IF;
         _profile = jsonb_set(_profile, '{profile,website}', to_jsonb(_profile_text_field));
       END IF;
