@@ -5,7 +5,8 @@
 -- that edits posts of an earlier batch, replies to them, builds a thread three replies
 -- deep under a new post, replies to a missing post, re-creates a deleted post under which
 -- an older reply is edited, posts into a council community (muted, and muted through the
--- parent), and deletes and re-creates a post and its reply. Both must leave the same
+-- parent), deletes and re-creates a post and its reply, and sets the comment_options of a
+-- post of the batch, of a reply of an earlier one and of a missing post. Both must leave the same
 -- hive_posts rows (ids and every column), hive_replies, permlink and category ids, sequences,
 -- staged tags, deleted versions, notifications and result rows. So must a replay that finds
 -- one partition committed: the batch is staged and its pairs looked up again, in another
@@ -58,6 +59,8 @@ INSERT INTO pp_ops (batch, block, op, author, permlink, parent_author, parent_pe
   (2, 22, 'C', 'pp-a', 'pp-e3', 'pp-c', 'pp-e2'),
   (2, 23, 'C', 'pp-b', 'pp-e1', 'pp-a', 'pp-p4'),       -- edit of a reply of the batch
   (2, 23, 'O', 'pp-a', 'pp-p4', NULL, NULL),
+  (2, 23, 'O', 'pp-b', 'pp-c1', NULL, NULL),          -- comment_options of a reply of batch 1
+  (2, 23, 'O', 'pp-a', 'pp-gone', NULL, NULL),        -- ... and of a post that does not exist
   (2, 23, 'C', 'pp-b', 'pp-o1', 'pp-a', 'pp-gone'),     -- reply to a post that does not exist
   (2, 24, 'C', 'pp-a', 'pp-p5', '', 'pp-cat'),          -- the post deleted in batch 1 re-created,
   (2, 24, 'C', 'pp-b', 'pp-c5', 'pp-a', 'pp-p5'),       -- and its reply, live since, edited under it
@@ -177,6 +180,17 @@ CREATE FUNCTION pg_temp.pp_prepare(_key_parts INT, _parts INT, _draw_first BOOLE
   SELECT hivemind_app.prepare_posts_partitions(0, 2000000020);
 $$ LANGUAGE sql;
 
+-- Step 5 of the posts phase in partitions, its result rows then read in two shares of seq_id,
+-- as Blocks._fetch_post_results reads them after the step has committed
+CREATE FUNCTION pg_temp.pp_finish() RETURNS VOID AS $$
+DECLARE
+  _comment_ops INT := hivemind_app.finish_posts_partitions(0, 2000000020);
+BEGIN
+  INSERT INTO pp_results SELECT * FROM hivemind_app.post_staging_results(1, _comment_ops / 2);
+  INSERT INTO pp_results SELECT * FROM hivemind_app.post_staging_results(_comment_ops / 2 + 1, _comment_ops);
+END
+$$ LANGUAGE plpgsql;
+
 -- as massive sync drops them (DbState.ensure_fk_are_disabled); rolled back with the run
 CREATE FUNCTION pg_temp.pp_drop_foreign_keys() RETURNS VOID AS $$
 DECLARE
@@ -213,7 +227,7 @@ SELECT pg_temp.pp_prepare(3, 3) AS installed_parts,
   AS self_references \gset
 SELECT hivemind_app.apply_posts_partition(2000000020, p)
 FROM generate_series(0, :installed_parts - 1) p;
-INSERT INTO pp_results SELECT * FROM hivemind_app.finish_posts_partitions(0, 2000000020);
+SELECT pg_temp.pp_finish();
 SELECT pg_temp.pp_state() AS installed \gset
 
 ROLLBACK TO SAVEPOINT batch2;
@@ -227,7 +241,7 @@ SELECT pg_temp.pp_prepare(3, 3, TRUE) AS parts \gset
 SELECT count(DISTINCT r.part) AS parts_used FROM hivemind_app._post_rows r \gset
 SELECT array_agg(hivemind_app.apply_posts_partition(2000000020, p) ORDER BY p) AS applied
 FROM generate_series(0, 2) p \gset
-INSERT INTO pp_results SELECT * FROM hivemind_app.finish_posts_partitions(0, 2000000020);
+SELECT pg_temp.pp_finish();
 SELECT pg_temp.pp_state() AS partitioned \gset
 
 ROLLBACK TO SAVEPOINT batch2;
@@ -241,7 +255,7 @@ SELECT pg_temp.pp_prepare(3, 3);
 SELECT hivemind_app.apply_posts_partition(2000000020, 1) AS first_applied \gset
 DO $$
 BEGIN
-  PERFORM * FROM hivemind_app.finish_posts_partitions(0, 2000000020);
+  PERFORM hivemind_app.finish_posts_partitions(0, 2000000020);
   RAISE EXCEPTION 'finish_posts_partitions ran with partitions 0 and 2 not applied';
 EXCEPTION WHEN raise_exception THEN
   IF SQLERRM NOT LIKE '%has not applied all its 3 partitions%' THEN
@@ -253,7 +267,7 @@ SELECT pg_temp.pp_load(2);  -- the replay reloads the batch's operations
 SELECT pg_temp.pp_prepare(2, 2) AS replay_parts \gset
 SELECT array_agg(hivemind_app.apply_posts_partition(2000000020, p) ORDER BY p) AS replay_applied
 FROM generate_series(0, 2) p \gset
-INSERT INTO pp_results SELECT * FROM hivemind_app.finish_posts_partitions(0, 2000000020);
+SELECT pg_temp.pp_finish();
 SELECT pg_temp.pp_state() AS replayed \gset
 
 ROLLBACK TO SAVEPOINT batch2;
@@ -268,7 +282,7 @@ SELECT hivemind_app.resolve_post_keys_partition(2000000020, p, 3) FROM generate_
 SELECT pg_temp.pp_load(2);
 SELECT pg_temp.pp_prepare(2, 2) AS restarted_parts \gset
 SELECT hivemind_app.apply_posts_partition(2000000020, p) FROM generate_series(0, :restarted_parts - 1) p;
-INSERT INTO pp_results SELECT * FROM hivemind_app.finish_posts_partitions(0, 2000000020);
+SELECT pg_temp.pp_finish();
 SELECT pg_temp.pp_state() AS restarted \gset
 
 ROLLBACK TO SAVEPOINT batch2;
@@ -284,7 +298,7 @@ SELECT hivemind_app.resolve_post_keys_partition(2000000020, p, 3) FROM generate_
 SELECT pg_temp.pp_load(2);
 SELECT pg_temp.pp_prepare(2, 2) AS drawn_parts \gset
 SELECT hivemind_app.apply_posts_partition(2000000020, p) FROM generate_series(0, :drawn_parts - 1) p;
-INSERT INTO pp_results SELECT * FROM hivemind_app.finish_posts_partitions(0, 2000000020);
+SELECT pg_temp.pp_finish();
 SELECT pg_temp.pp_state() AS drawn \gset
 
 ROLLBACK TO SAVEPOINT batch2;
@@ -329,6 +343,7 @@ BEGIN
     format('pp-e3: %s', _posts->'pp-a/pp-e3#0');
   ASSERT _posts->'pp-a/pp-p4#0' = '{"depth": 0, "is_muted": false, "muted_reasons": 0, "percent_hbd": 0}',
     format('pp-p4: %s', _posts->'pp-a/pp-p4#0');
+  ASSERT _posts->'pp-b/pp-c1#0'->>'percent_hbd' = '0', format('pp-c1: %s', _posts->'pp-b/pp-c1#0');
   ASSERT _posts->'pp-n/pp-k1#0' = jsonb_build_object('depth', 0, 'is_muted', true,
            'muted_reasons', hivemind_app.encode_bitwise_mask(ARRAY[1]), 'percent_hbd', 10000),
     format('pp-k1: %s', _posts->'pp-n/pp-k1#0');
