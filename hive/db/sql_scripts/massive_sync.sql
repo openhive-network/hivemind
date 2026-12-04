@@ -27,8 +27,8 @@ CREATE TABLE IF NOT EXISTS hivemind_app._batch_queue (
 --   post_counts_applied: hive_accounts.post_count of the batch's posts (process_post_counts_from_staging)
 --   post_tags_applied: the batch's hive_post_tags (process_post_tags_from_staging), which draws
 --                      hive_tag_data ids
---   post_id_base, post_parts: set when the posts phase in partitions has prepared the batch
---                      (prepare_posts_partitions): its reserved post ids follow post_id_base and its
+--   post_id_base, post_parts: set when the posts phase in partitions has drawn the batch's ids
+--                      (draw_posts_partitions_ids): its reserved post ids follow post_id_base and its
 --                      permlinks and categories have committed; post_parts is its number of
 --                      partitions, whose commits _batch_post_partitions records
 -- A row per in-flight batch: two while pipelined massive sync runs a batch's Stage B beside
@@ -2817,11 +2817,12 @@ $function$ LANGUAGE plpgsql VOLATILE;
 --      draw no id.
 --   2. resolve_post_keys_partition, one call per share of the batch's author/permlink pairs,
 --      all at once on the post workers' connections: the pairs' account and permlink ids and
---      their live hive_posts rows from before the batch, into _post_keys.
---   3. prepare_posts_partitions, on Stage A's connection: the post id reservation and Step 3
+--      their live hive_posts rows from before the batch, into _post_keys. Beside them, on
+--      Stage A's connection, draw_posts_partitions_ids: the post id reservation and Step 3
 --      (insert_batch_permlinks_and_categories, as stage_comment_ops runs it), so both draw
---      the same ids, then the rows Steps 4 and 5 apply, resolved into _post_rows in one
---      statement. A post's id is its op's (_id_base + seq_id),
+--      the same ids.
+--   3. prepare_posts_partitions, on Stage A's connection: the rows Steps 4 and 5 apply,
+--      resolved into _post_rows in one statement. A post's id is its op's (_id_base + seq_id),
 --      so a reply to a post of the batch resolves its parent from the parent's resolved row,
 --      and no post needs another's committed.
 --   4. apply_posts_partition, one call per partition, all at once on the post workers'
@@ -2831,8 +2832,8 @@ $function$ LANGUAGE plpgsql VOLATILE;
 --      _post_rows, then Steps 5b-8 (finish_posts_from_staging), committed with the batch's
 --      posts_applied (save_batch_post_results).
 -- The tables and the result rows are those process_posts_from_staging gives, ids included.
--- Steps 1 and 2 write staging tables only: a replay of a batch whose step 3 did not commit
--- starts over. A replay of a batch whose step 3 committed runs steps 1-3 again on the post
+-- Step 1 and the lookups write staging tables only: a replay of a batch whose ids were not
+-- drawn starts over. A replay of a batch whose ids were drawn runs steps 1-3 again on the post
 -- ids it reserved, without the permlink and category inserts, and looks the pairs up as if
 -- none of the batch's own posts existed: each has its reserved id, and committed partitions
 -- may have inserted it. Step 4 then applies only the partitions that did not commit
@@ -2907,11 +2908,56 @@ BEGIN
 END
 $function$ LANGUAGE plpgsql VOLATILE;
 
+-- Step 2 of the posts phase in partitions (see stage_posts_partitions), on Stage A's connection
+-- beside the shares' lookups: reserves the batch's post ids and runs Step 3
+-- (insert_batch_permlinks_and_categories, as stage_comment_ops runs it on the same
+-- _comment_staging), so both paths draw the same ids, and saves the base and the number of
+-- partitions on the batch's _batch_queue row. Draws nothing for a batch whose base is saved.
+-- The lookups read no row it writes that changes what step 3 resolves: a permlink it inserts
+-- names no hive_posts row, and step 3 finds the id of one the lookups missed.
+CREATE OR REPLACE FUNCTION hivemind_app.draw_posts_partitions_ids(_parts INT, _first_block INT)
+RETURNS VOID AS $function$
+DECLARE
+    _id_base INT;
+BEGIN
+    SELECT bq.post_id_base INTO _id_base
+    FROM hivemind_app._batch_queue bq
+    WHERE bq.first_block = _first_block;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'hivemind_app._batch_queue has no row for the batch starting at block %', _first_block;
+    END IF;
+    IF _id_base IS NOT NULL THEN
+        RETURN;
+    END IF;
+    -- A reply may be in another partition than its parent, which may commit after it: while
+    -- hive_posts' references to itself are enforced (massive sync drops them,
+    -- DbState.ensure_fk_are_disabled), one partition inserts the batch's posts in op order.
+    IF EXISTS (
+        SELECT 1 FROM pg_constraint c
+        WHERE c.conrelid = 'hivemind_app.hive_posts'::regclass AND c.confrelid = c.conrelid AND c.contype = 'f'
+    ) THEN
+        _parts := 1;
+    END IF;
+
+    DELETE FROM hivemind_app._batch_post_partitions bpp
+    WHERE bpp.first_block = _first_block
+       OR NOT EXISTS (SELECT 1 FROM hivemind_app._batch_queue bq WHERE bq.first_block = bpp.first_block);
+
+    _id_base := hivemind_app.reserve_post_ids((SELECT count(*)::INT FROM hivemind_app._comment_staging));
+    PERFORM hivemind_app.insert_batch_permlinks_and_categories();
+
+    UPDATE hivemind_app._batch_queue
+    SET post_id_base = _id_base, post_parts = _parts
+    WHERE first_block = _first_block;
+END
+$function$ LANGUAGE plpgsql VOLATILE;
+
 -- Step 3 of the posts phase in partitions (see stage_posts_partitions), once every share of
--- _post_keys has committed; returns the number of partitions step 4 applies.
+-- _post_keys and the batch's ids (draw_posts_partitions_ids) have committed; returns the
+-- number of partitions step 4 applies.
+DROP FUNCTION IF EXISTS hivemind_app.prepare_posts_partitions(INT, INT, INT);
 CREATE OR REPLACE FUNCTION hivemind_app.prepare_posts_partitions(
     _community_support_start_block INT,
-    _parts INT,
     _first_block INT
 ) RETURNS INT AS $function$
 DECLARE
@@ -2920,36 +2966,17 @@ DECLARE
     __community_type_journal CONSTANT SMALLINT := 2;
     __community_type_council CONSTANT SMALLINT := 3;
     _id_base INT;
+    _parts INT;
     _comment_rows INT;
 BEGIN
-    SELECT bq.post_id_base, COALESCE(bq.post_parts, _parts) INTO _id_base, _parts
+    SELECT bq.post_id_base, bq.post_parts INTO _id_base, _parts
     FROM hivemind_app._batch_queue bq
     WHERE bq.first_block = _first_block;
-    IF NOT FOUND THEN
-        RAISE EXCEPTION 'hivemind_app._batch_queue has no row for the batch starting at block %', _first_block;
-    END IF;
-    -- A reply may be in another partition than its parent, which may commit after it: while
-    -- hive_posts' references to itself are enforced (massive sync drops them,
-    -- DbState.ensure_fk_are_disabled), one partition inserts the batch's posts in op order.
-    IF _id_base IS NULL AND EXISTS (
-        SELECT 1 FROM pg_constraint c
-        WHERE c.conrelid = 'hivemind_app.hive_posts'::regclass AND c.confrelid = c.conrelid AND c.contype = 'f'
-    ) THEN
-        _parts := 1;
+    IF _id_base IS NULL THEN
+        RAISE EXCEPTION 'the batch starting at block % has no post ids drawn (draw_posts_partitions_ids)', _first_block;
     END IF;
 
     SELECT count(*) INTO _comment_rows FROM hivemind_app._comment_staging;
-    IF _id_base IS NULL THEN
-        DELETE FROM hivemind_app._batch_post_partitions bpp
-        WHERE bpp.first_block = _first_block
-           OR NOT EXISTS (SELECT 1 FROM hivemind_app._batch_queue bq WHERE bq.first_block = bpp.first_block);
-
-        _id_base := hivemind_app.reserve_post_ids(_comment_rows);
-        PERFORM hivemind_app.insert_batch_permlinks_and_categories();
-    END IF;
-    UPDATE hivemind_app._batch_queue
-    SET post_id_base = _id_base, post_parts = _parts
-    WHERE first_block = _first_block;
 
     -- read by the statement below (see _comment_staging's ANALYZE)
     IF _comment_rows >= hivemind_app.staging_analyze_min_rows() THEN
@@ -3185,7 +3212,7 @@ BEGIN
     FROM hivemind_app._batch_queue bq
     WHERE bq.first_block = _first_block;
     IF _id_base IS NULL THEN
-        RAISE EXCEPTION 'the posts phase of the batch starting at block % was not prepared (prepare_posts_partitions)', _first_block;
+        RAISE EXCEPTION 'the posts phase of the batch starting at block % has no post ids drawn (draw_posts_partitions_ids)', _first_block;
     END IF;
     IF (SELECT count(*) FROM hivemind_app._batch_post_partitions bpp WHERE bpp.first_block = _first_block) <> _parts THEN
         RAISE EXCEPTION 'the posts phase of the batch starting at block % has not applied all its % partitions', _first_block, _parts;

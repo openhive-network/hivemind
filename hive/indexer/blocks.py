@@ -939,27 +939,30 @@ class Blocks:
         """Run the posts phase of the batch whose comment ops stage_posts_partitions has committed; return its rows.
 
         The post workers look up the batch's author/permlink pairs, one share each
-        (resolve_post_keys_partition); prepare_posts_partitions then commits the batch's
-        ids and resolved rows on `db`. The partitions run at once, one per post worker
+        (resolve_post_keys_partition), while `db` draws the batch's post, permlink and category
+        ids (draw_posts_partitions_ids); prepare_posts_partitions then commits the batch's
+        resolved rows on `db`. The partitions run at once, one per post worker
         connection (in rounds when a replay finds more partitions than connections), each
         in its own transaction, and apply_posts_partition skips one already committed, so
         a deadlock retry or a replay runs them all again. The last step commits with
         save_batch_post_results.
         """
         workers = cls._post_workers
-        cls._run_post_partitions(
-            lambda part: f"SELECT {SCHEMA_NAME}.resolve_post_keys_partition({first_block:d}, {part}, {workers:d})",
-            workers,
-        )
+        dbs = PostPartitions.partition_dbs()
+        # Both skip what a deadlock retry finds committed: a share replaces its rows, and the
+        # ids are drawn once per batch.
+        tasks: list[tuple[Db | None, str]] = [
+            (dbs[part], f"SELECT {SCHEMA_NAME}.resolve_post_keys_partition({first_block:d}, {part}, {workers:d})")
+            for part in range(workers)
+        ]
+        tasks.append((db, f"SELECT {SCHEMA_NAME}.draw_posts_partitions_ids({workers:d}, {first_block:d})"))
+        cls._run_parallel_sql(tasks, stage='A')
         cls._kill_if_at('post_keys_resolved', first_block)
 
         db.query_no_return("START TRANSACTION")
         try:
             parts = int(
-                db.query_one(
-                    f"SELECT {SCHEMA_NAME}.prepare_posts_partitions"
-                    f"({Community.start_block}, {workers:d}, {first_block:d})"
-                )
+                db.query_one(f"SELECT {SCHEMA_NAME}.prepare_posts_partitions({Community.start_block}, {first_block:d})")
             )
             db.query_no_return("COMMIT")
         except Exception:
