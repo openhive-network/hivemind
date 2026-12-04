@@ -333,6 +333,35 @@ CREATE INDEX _post_rows_seq_id_idx ON hivemind_app._post_rows (seq_id);
 CREATE INDEX _post_rows_author_permlink_idx ON hivemind_app._post_rows (author_id, permlink_id);
 ALTER TABLE hivemind_app._post_rows SET (autovacuum_enabled = false);
 
+-- Each author/permlink pair a batch's comment, delete or comment_options ops name, looked up
+-- by resolve_post_keys_partition in the posts phase in partitions, one share (part) per post
+-- worker: the account and permlink ids, NULL when missing, and the live hive_posts row from
+-- before the batch (id NULL when none). of_comment: a comment op's own pair; of_parent: a
+-- comment op's parent; of_other: a delete or comment_options op's pair.
+-- Out of autovacuum like _post_batch: prepare_posts_partitions analyzes each fill.
+DROP TABLE IF EXISTS hivemind_app._post_keys;
+CREATE UNLOGGED TABLE hivemind_app._post_keys (
+    author        TEXT NOT NULL,
+    permlink      TEXT NOT NULL,
+    part          INT NOT NULL,
+    of_comment    BOOLEAN NOT NULL,
+    of_parent     BOOLEAN NOT NULL,
+    of_other      BOOLEAN NOT NULL,
+    author_id     INT,
+    permlink_id   INT,
+    id            INT,
+    parent_id     INT,
+    depth         SMALLINT,
+    category_id   INT,
+    root_id       INT,
+    community_id  INT,
+    is_valid      BOOLEAN,
+    is_muted      BOOLEAN,
+    muted_reasons INT
+);
+CREATE INDEX _post_keys_author_permlink_idx ON hivemind_app._post_keys (author, permlink);
+ALTER TABLE hivemind_app._post_keys SET (autovacuum_enabled = false);
+
 
 -- Persistent staging table for vote batch processing (avoids per-call CREATE TEMP TABLE overhead):
 -- one row per (voter, author, permlink, block)
@@ -457,6 +486,7 @@ BEGIN
              hivemind_app._post_tags,
              hivemind_app._post_batch,
              hivemind_app._post_rows,
+             hivemind_app._post_keys,
              hivemind_app._vote_batch,
              hivemind_app._vote_folded,
              hivemind_app._vote_upsert,
@@ -478,7 +508,8 @@ BEGIN
              hivemind_app._deleted_posts,
              hivemind_app._post_tags,
              hivemind_app._post_batch,
-             hivemind_app._post_rows;
+             hivemind_app._post_rows,
+             hivemind_app._post_keys;
 END
 $function$ LANGUAGE plpgsql VOLATILE;
 
@@ -2042,22 +2073,17 @@ BEGIN
 END
 $function$ LANGUAGE plpgsql VOLATILE;
 
--- Steps 1-3 of the posts phase: stages the batch's comment ops in _comment_staging, numbered
--- seq_id in operation order, chooses the ops Step 7b replays (Step 2b) and inserts their
--- permlinks and categories. Returns the batch's post id base (reserve_post_ids) and its
--- number of comment ops. Given the base an earlier run of the same batch reserved and
--- committed with its permlinks and categories (prepare_posts_partitions), it reserves no
--- ids and inserts no permlink or category: an INSERT ... ON CONFLICT DO NOTHING draws an id
--- for every row it is given, so the next permlinks and categories would get other ids.
-CREATE OR REPLACE FUNCTION hivemind_app.stage_comment_ops(
-    _id_base INT,
-    OUT id_base INT,
-    OUT comment_rows INT
-) AS $function$
+-- Steps 1-2b of the posts phase: stages the batch's comment ops in _comment_staging, numbered
+-- seq_id in operation order, and chooses the ops Step 7b replays (Step 2b). Draws no id, so
+-- a replay of the batch runs it again. Returns the batch's number of comment ops.
+DROP FUNCTION IF EXISTS hivemind_app.stage_comment_ops(INT);
+CREATE OR REPLACE FUNCTION hivemind_app.stage_comment_rows()
+RETURNS INT AS $function$
 DECLARE
     _ineffective_keys TEXT[];
     _delete_create_pairs TEXT[];
     _changed INT;
+    _comment_rows INT;
 BEGIN
     -- Persistent unlogged staging tables (avoids PL/pgSQL stale OID with temp tables)
     DELETE FROM hivemind_app._comment_staging;
@@ -2093,15 +2119,8 @@ BEGIN
     -- in the comments of one call, which grow with the massive-sync batch size. Below
     -- staging_analyze_min_rows() rows any plan is cheap, and the ANALYZE (and the
     -- replanning it causes) would cost more than it saves.
-    GET DIAGNOSTICS comment_rows = ROW_COUNT;
-    -- A post takes the id of the comment op that creates it: ids follow operation order
-    -- and do not depend on how the blocks were batched (reserve_post_ids).
-    IF _id_base IS NULL THEN
-        id_base := hivemind_app.reserve_post_ids(comment_rows);
-    ELSE
-        id_base := _id_base;
-    END IF;
-    IF comment_rows >= hivemind_app.staging_analyze_min_rows() THEN
+    GET DIAGNOSTICS _comment_rows = ROW_COUNT;
+    IF _comment_rows >= hivemind_app.staging_analyze_min_rows() THEN
         ANALYZE hivemind_app._comment_staging (seq_id, staging_id, is_first, is_replayed, author, permlink, parent_author, parent_permlink);
     END IF;
 
@@ -2166,22 +2185,48 @@ BEGIN
         ON CONFLICT (author, permlink) DO NOTHING;
     END IF;
 
-    IF _id_base IS NULL THEN
-        -- Step 3: Bulk-insert permlinks and categories
-        INSERT INTO hivemind_app.hive_permlink_data (permlink)
-        SELECT DISTINCT p FROM (
-            SELECT permlink AS p FROM hivemind_app._comment_staging
-            UNION
-            SELECT parent_permlink AS p FROM hivemind_app._comment_staging WHERE parent_author != ''
-        ) sub
-        ON CONFLICT DO NOTHING;
+    RETURN _comment_rows;
+END
+$function$ LANGUAGE plpgsql VOLATILE;
 
-        INSERT INTO hivemind_app.hive_category_data (category)
-        SELECT DISTINCT parent_permlink
-        FROM hivemind_app._comment_staging
-        WHERE parent_author IS NULL OR parent_author = ''
-        ON CONFLICT (category) DO NOTHING;
-    END IF;
+-- Step 3: inserts the permlinks of the batch's comment ops and of their parents, and the root
+-- posts' categories. An INSERT ... ON CONFLICT DO NOTHING draws an id for every row it is
+-- given, existing or not, in the order its plan gives them: both posts phase paths run this
+-- one statement on the same _comment_staging, so they draw the same ids.
+DROP FUNCTION IF EXISTS hivemind_app.insert_batch_categories();
+CREATE OR REPLACE FUNCTION hivemind_app.insert_batch_permlinks_and_categories()
+RETURNS VOID AS $function$
+BEGIN
+    INSERT INTO hivemind_app.hive_permlink_data (permlink)
+    SELECT DISTINCT p FROM (
+        SELECT permlink AS p FROM hivemind_app._comment_staging
+        UNION
+        SELECT parent_permlink AS p FROM hivemind_app._comment_staging WHERE parent_author != ''
+    ) sub
+    ON CONFLICT DO NOTHING;
+
+    INSERT INTO hivemind_app.hive_category_data (category)
+    SELECT DISTINCT parent_permlink
+    FROM hivemind_app._comment_staging
+    WHERE parent_author IS NULL OR parent_author = ''
+    ON CONFLICT (category) DO NOTHING;
+END
+$function$ LANGUAGE plpgsql VOLATILE;
+
+-- Steps 1-3 of the posts phase: stages the batch's comment ops (stage_comment_rows), reserves
+-- their post ids and inserts their permlinks and categories. Returns the batch's post id
+-- base (reserve_post_ids) and its number of comment ops.
+CREATE OR REPLACE FUNCTION hivemind_app.stage_comment_ops(
+    OUT id_base INT,
+    OUT comment_rows INT
+) AS $function$
+BEGIN
+    comment_rows := hivemind_app.stage_comment_rows();
+    -- A post takes the id of the comment op that creates it: ids follow operation order
+    -- and do not depend on how the blocks were batched (reserve_post_ids).
+    id_base := hivemind_app.reserve_post_ids(comment_rows);
+
+    PERFORM hivemind_app.insert_batch_permlinks_and_categories();
 END
 $function$ LANGUAGE plpgsql VOLATILE;
 
@@ -2198,7 +2243,7 @@ BEGIN
     PERFORM hivemind_app.lock_batch_posts();
 
     SELECT s.id_base, s.comment_rows INTO _id_base, _comment_rows
-    FROM hivemind_app.stage_comment_ops(NULL::INT) s;
+    FROM hivemind_app.stage_comment_ops() s;
     -- The staging tables are refilled every call (see the ANALYZE of _comment_staging in stage_comment_ops).
     _analyze_staging := _comment_rows >= hivemind_app.staging_analyze_min_rows();
 
@@ -2331,6 +2376,9 @@ BEGIN
     -- Malformed json_metadata is silently ignored (matching old Python try/except).
     -- Uses UNION ALL instead of nested ARRAY(SELECT...) inside LATERAL to avoid
     -- potential planner issues with deeply nested correlated subqueries.
+    -- Staged in operation order, each post's tags in their json order and its category last:
+    -- Stage B draws new hive_tag_data ids in this order, whatever order _post_results was
+    -- filled in (wave by wave here, in one statement by finish_posts_partitions).
     PERFORM hivemind_app.stage_post_tags(1::SMALLINT,
         ARRAY(
             SELECT ROW(
@@ -2339,7 +2387,7 @@ BEGIN
                 base.is_new_post
             )::hivemind_app.post_tag_input
             FROM (
-                SELECT pr.post_id, pr.is_new_post, cs.parent_permlink,
+                SELECT cs.seq_id, pr.post_id, pr.is_new_post, cs.parent_permlink,
                        hivemind_app.safe_parse_jsonb_tolerant(cs.op_body->>'json_metadata') AS parsed_md
                 FROM hivemind_app._comment_staging cs
                 JOIN hivemind_app._post_results pr ON pr.seq_id = cs.seq_id
@@ -2351,13 +2399,15 @@ BEGIN
                 OFFSET 0
             ) base,
             LATERAL (
-                SELECT jsonb_array_elements_text(base.parsed_md->'tags') AS tag_val
+                SELECT t.tag_val, t.ord
+                FROM jsonb_array_elements_text(base.parsed_md->'tags') WITH ORDINALITY AS t(tag_val, ord)
                 WHERE base.parsed_md IS NOT NULL
                   AND base.parsed_md->'tags' IS NOT NULL
                   AND jsonb_typeof(base.parsed_md->'tags') = 'array'
                 UNION ALL
-                SELECT base.parent_permlink
+                SELECT base.parent_permlink, NULL
             ) tags
+            ORDER BY base.seq_id, tags.ord NULLS LAST
         )
     );
 
@@ -2375,7 +2425,7 @@ BEGIN
                 false  -- is_new_post = false so deleted_tags CTE removes stale tags
             )::hivemind_app.post_tag_input
             FROM (
-                SELECT pr.post_id,
+                SELECT cs_first.seq_id, pr.post_id,
                        cs_first.parent_permlink,
                        hivemind_app.safe_parse_jsonb_tolerant(cs_last.op_body->>'json_metadata') AS parsed_md
                 FROM hivemind_app._comment_staging cs_first
@@ -2394,13 +2444,15 @@ BEGIN
                 OFFSET 0  -- parse once per post, as in Step 5d
             ) base,
             LATERAL (
-                SELECT jsonb_array_elements_text(base.parsed_md->'tags') AS tag_val
+                SELECT t.tag_val, t.ord
+                FROM jsonb_array_elements_text(base.parsed_md->'tags') WITH ORDINALITY AS t(tag_val, ord)
                 WHERE base.parsed_md IS NOT NULL
                   AND base.parsed_md->'tags' IS NOT NULL
                   AND jsonb_typeof(base.parsed_md->'tags') = 'array'
                 UNION ALL
-                SELECT base.parent_permlink
+                SELECT base.parent_permlink, NULL
             ) tags
+            ORDER BY base.seq_id, tags.ord NULLS LAST
         )
     );
 
@@ -2761,23 +2813,102 @@ $function$ LANGUAGE plpgsql VOLATILE;
 
 -- The posts phase of a massive batch in partitions (Blocks._process_batch_posts with more
 -- than one post worker), each step committed before the next starts:
---   1. prepare_posts_partitions, on Stage A's connection: Steps 1-3 (stage_comment_ops), so
---      the post id reservation and the permlink and category inserts draw their ids as
---      process_posts_from_staging draws them, then the rows Steps 4 and 5 apply, resolved
---      into _post_rows. A post's id is its op's (_id_base + seq_id), so a reply to a post of
---      the batch resolves its parent from the parent's _post_rows row, wave by wave as Step 5
---      does, and no wave needs another's posts committed.
---   2. apply_posts_partition, one call per partition, all at once on the post workers'
+--   1. stage_posts_partitions, on Stage A's connection: Steps 1-2b (stage_comment_rows), which
+--      draw no id.
+--   2. resolve_post_keys_partition, one call per share of the batch's author/permlink pairs,
+--      all at once on the post workers' connections: the pairs' account and permlink ids and
+--      their live hive_posts rows from before the batch, into _post_keys.
+--   3. prepare_posts_partitions, on Stage A's connection: the post id reservation and Step 3
+--      (insert_batch_permlinks_and_categories, as stage_comment_ops runs it), so both draw
+--      the same ids, then the rows Steps 4 and 5 apply, resolved into _post_rows in one
+--      statement. A post's id is its op's (_id_base + seq_id),
+--      so a reply to a post of the batch resolves its parent from the parent's resolved row,
+--      and no post needs another's committed.
+--   4. apply_posts_partition, one call per partition, all at once on the post workers'
 --      connections: inserts and edits its own share of _post_rows' hive_posts rows (every
 --      row of a post, so every op on it, is in one share) and the new replies' hive_replies.
---   3. finish_posts_partitions, on Stage A's connection: Step 0's locks, _post_results from
+--   5. finish_posts_partitions, on Stage A's connection: Step 0's locks, _post_results from
 --      _post_rows, then Steps 5b-8 (finish_posts_from_staging), committed with the batch's
 --      posts_applied (save_batch_post_results).
 -- The tables and the result rows are those process_posts_from_staging gives, ids included.
--- A replay of a batch whose step 1 committed runs step 1 again on the post ids it reserved,
--- without the permlink and category inserts, and resolves as if none of the batch's own
--- posts existed: each is its reserved id, and committed partitions may have inserted it.
--- Step 2 then applies only the partitions that did not commit (_batch_post_partitions).
+-- Steps 1 and 2 write staging tables only: a replay of a batch whose step 3 did not commit
+-- starts over. A replay of a batch whose step 3 committed runs steps 1-3 again on the post
+-- ids it reserved, without the permlink and category inserts, and looks the pairs up as if
+-- none of the batch's own posts existed: each has its reserved id, and committed partitions
+-- may have inserted it. Step 4 then applies only the partitions that did not commit
+-- (_batch_post_partitions).
+CREATE OR REPLACE FUNCTION hivemind_app.stage_posts_partitions(_first_block INT)
+RETURNS VOID AS $function$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM hivemind_app._batch_queue bq WHERE bq.first_block = _first_block) THEN
+        RAISE EXCEPTION 'hivemind_app._batch_queue has no row for the batch starting at block %', _first_block;
+    END IF;
+    DELETE FROM hivemind_app._post_keys;
+    PERFORM hivemind_app.stage_comment_rows();
+END
+$function$ LANGUAGE plpgsql VOLATILE;
+
+-- Step 2 of the posts phase in partitions (see stage_posts_partitions): looks up share _part of
+-- _parts of the author/permlink pairs the batch's comment, delete and comment_options ops name,
+-- and of the comment ops' parents, into _post_keys, replacing the share's rows a retry of the
+-- step finds; returns the number of pairs. The index probes of hive_accounts,
+-- hive_permlink_data and hive_posts that Steps 0, 4 and 5 make by name run here, beside the
+-- other shares.
+CREATE OR REPLACE FUNCTION hivemind_app.resolve_post_keys_partition(_first_block INT, _part INT, _parts INT)
+RETURNS INT AS $function$
+DECLARE
+    _id_base INT;
+    _reserved_from INT := 1;
+    _reserved_to INT := 0;
+    _pairs INT;
+BEGIN
+    SELECT bq.post_id_base INTO _id_base
+    FROM hivemind_app._batch_queue bq
+    WHERE bq.first_block = _first_block;
+    -- A replay: the batch's own posts, which committed partitions may have inserted, are not
+    -- from before the batch.
+    IF _id_base IS NOT NULL THEN
+        _reserved_from := _id_base + 1;
+        _reserved_to := _id_base + (SELECT count(*) FROM hivemind_app._comment_staging);
+    END IF;
+
+    DELETE FROM hivemind_app._post_keys k WHERE k.part = _part;
+    INSERT INTO hivemind_app._post_keys
+        (author, permlink, part, of_comment, of_parent, of_other, author_id, permlink_id,
+         id, parent_id, depth, category_id, root_id, community_id, is_valid, is_muted, muted_reasons)
+    SELECT k.author, k.permlink, _part, k.of_comment, k.of_parent, k.of_other, ha.id, hpd.id,
+           hp.id, hp.parent_id, hp.depth, hp.category_id, hp.root_id, hp.community_id,
+           hp.is_valid, hp.is_muted, hp.muted_reasons
+    FROM (
+        SELECT n.author, n.permlink,
+               bool_or(n.of_comment) AS of_comment, bool_or(n.of_parent) AS of_parent, bool_or(n.of_other) AS of_other
+        FROM (
+            SELECT cs.author, cs.permlink, TRUE AS of_comment, FALSE AS of_parent, FALSE AS of_other
+            FROM hivemind_app._comment_staging cs
+            UNION ALL
+            SELECT cs.parent_author, cs.parent_permlink, FALSE, TRUE, FALSE
+            FROM hivemind_app._comment_staging cs
+            WHERE cs.parent_author != ''
+            UNION ALL
+            SELECT s.val->>'author', s.val->>'permlink', FALSE, FALSE, TRUE
+            FROM hivemind_app._ops_staging s
+            WHERE s.op_type_id IN (17, 19)
+        ) n
+        WHERE (hashtext(n.author || '/' || n.permlink) & 2147483647) % _parts = _part
+        GROUP BY n.author, n.permlink
+    ) k
+    LEFT JOIN hivemind_app.hive_accounts ha ON ha.name = k.author
+    LEFT JOIN hivemind_app.hive_permlink_data hpd ON hpd.permlink = k.permlink
+    LEFT JOIN hivemind_app.hive_posts hp
+        ON hp.author_id = ha.id AND hp.permlink_id = hpd.id AND hp.counter_deleted = 0
+       AND hp.id NOT BETWEEN _reserved_from AND _reserved_to;
+    GET DIAGNOSTICS _pairs = ROW_COUNT;
+    RETURN _pairs;
+END
+$function$ LANGUAGE plpgsql VOLATILE;
+
+-- Step 3 of the posts phase in partitions (see stage_posts_partitions), once every share of
+-- _post_keys has committed; returns the number of partitions step 4 applies.
 CREATE OR REPLACE FUNCTION hivemind_app.prepare_posts_partitions(
     _community_support_start_block INT,
     _parts INT,
@@ -2790,9 +2921,6 @@ DECLARE
     __community_type_council CONSTANT SMALLINT := 3;
     _id_base INT;
     _comment_rows INT;
-    _analyze_staging BOOLEAN;
-    _wave INT := 0;
-    _resolved INT;
 BEGIN
     SELECT bq.post_id_base, COALESCE(bq.post_parts, _parts) INTO _id_base, _parts
     FROM hivemind_app._batch_queue bq
@@ -2809,199 +2937,169 @@ BEGIN
     ) THEN
         _parts := 1;
     END IF;
+
+    SELECT count(*) INTO _comment_rows FROM hivemind_app._comment_staging;
     IF _id_base IS NULL THEN
         DELETE FROM hivemind_app._batch_post_partitions bpp
         WHERE bpp.first_block = _first_block
            OR NOT EXISTS (SELECT 1 FROM hivemind_app._batch_queue bq WHERE bq.first_block = bpp.first_block);
-    END IF;
 
-    SELECT s.id_base, s.comment_rows INTO _id_base, _comment_rows
-    FROM hivemind_app.stage_comment_ops(_id_base) s;
+        _id_base := hivemind_app.reserve_post_ids(_comment_rows);
+        PERFORM hivemind_app.insert_batch_permlinks_and_categories();
+    END IF;
     UPDATE hivemind_app._batch_queue
     SET post_id_base = _id_base, post_parts = _parts
     WHERE first_block = _first_block;
-    _analyze_staging := _comment_rows >= hivemind_app.staging_analyze_min_rows();
 
-    -- Wave 0 is Step 4's root posts, each later one a wave of Step 5's comments; _post_batch
-    -- holds a wave's rows as the batch functions would insert them.
+    -- read by the statement below (see _comment_staging's ANALYZE)
+    IF _comment_rows >= hivemind_app.staging_analyze_min_rows() THEN
+        ANALYZE hivemind_app._post_keys (author, permlink, of_parent, id);
+    END IF;
+
+    -- The rows Steps 4 and 5 apply, as process_root_posts_batch and process_comments_batch
+    -- resolve them, in one pass over the batch's comment trees instead of a statement per
+    -- depth: a tree's root is a root post of the batch or a post live before it, and a
+    -- reply's parent is the post a first comment op of the batch creates, or a post live
+    -- before the batch. A reply none of whose ancestors is either is not applied.
     DELETE FROM hivemind_app._post_rows;
-    LOOP
-        DELETE FROM hivemind_app._post_batch;
-        IF _wave = 0 THEN
-            -- process_root_posts_batch's resolution
-            INSERT INTO hivemind_app._post_batch
-                (seq_id, author_id, permlink_id, parent_id, parent_author_id, depth, category_id,
-                 root_id, community_id, is_valid, is_muted, muted_reasons, date, block_num, parent_permlink)
-            WITH resolved AS (
-                SELECT cs.seq_id, cs.block_date, cs.block_num, cs.parent_permlink,
-                       ha.id AS author_id,
-                       hpd.id AS permlink_id,
-                       hcd.id AS category_id,
-                       hc.id AS community_id,
-                       hc.type_id AS community_type_id,
-                       hr.role_id AS role_id
-                FROM hivemind_app._comment_staging cs
-                INNER JOIN hivemind_app.hive_accounts ha ON ha.name = cs.author
-                INNER JOIN hivemind_app.hive_permlink_data hpd ON hpd.permlink = cs.permlink
-                LEFT JOIN hivemind_app.hive_category_data hcd ON hcd.category = cs.parent_permlink
-                LEFT JOIN hivemind_app.hive_communities hc ON hc.name = cs.parent_permlink
-                                                           AND cs.block_num >= _community_support_start_block
-                LEFT JOIN hivemind_app.hive_roles hr ON hr.community_id = hc.id AND hr.account_id = ha.id
-                WHERE cs.is_first AND NOT cs.is_replayed
-                  AND (cs.parent_author IS NULL OR cs.parent_author = '')
-            )
-            SELECT r.seq_id, r.author_id, r.permlink_id, 0, 0, 0, r.category_id,
-                   _id_base + r.seq_id,  -- a root post is its own root
-                   r.community_id, TRUE,
-                   CASE
-                       WHEN r.community_id IS NULL THEN FALSE
-                       WHEN r.community_type_id = __community_type_topic THEN FALSE
-                       WHEN r.community_type_id = __community_type_journal
-                            AND r.role_id IS NOT NULL AND r.role_id >= __member_role THEN FALSE
-                       WHEN r.community_type_id = __community_type_council
-                            AND r.role_id IS NOT NULL AND r.role_id >= __member_role THEN FALSE
-                       WHEN r.community_id IS NOT NULL THEN TRUE
-                       ELSE FALSE
-                   END,
-                   CASE
-                       WHEN r.community_id IS NOT NULL
-                            AND r.community_type_id != __community_type_topic
-                            AND NOT (r.community_type_id = __community_type_journal
-                                     AND r.role_id IS NOT NULL AND r.role_id >= __member_role)
-                            AND NOT (r.community_type_id = __community_type_council
-                                     AND r.role_id IS NOT NULL AND r.role_id >= __member_role)
-                       THEN hivemind_app.encode_bitwise_mask(ARRAY[1])
-                       ELSE 0
-                   END,
-                   r.block_date, r.block_num, r.parent_permlink
-            FROM resolved r;
-        ELSE
-            -- process_comments_batch's resolution, the parent a live post from before the
-            -- batch or a post an earlier wave of the batch creates
-            INSERT INTO hivemind_app._post_batch
-                (seq_id, author_id, permlink_id, parent_id, parent_author_id, depth, category_id,
-                 root_id, community_id, is_valid, is_muted, muted_reasons, date, block_num, parent_permlink)
-            WITH resolved AS (
-                SELECT cs.seq_id, cs.block_date, cs.block_num, cs.parent_permlink,
-                       ha.id AS author_id,
-                       hpd.id AS permlink_id,
-                       php.id AS parent_id,
-                       php.author_id AS parent_author_id,
-                       php.depth + 1 AS depth,
-                       COALESCE(php.category_id,
-                           (SELECT hcg.id FROM hivemind_app.hive_category_data hcg
-                            WHERE hcg.category = cs.parent_permlink)) AS category_id,
-                       CASE php.root_id WHEN 0 THEN php.id ELSE php.root_id END AS root_id,
-                       php.is_valid AS is_valid,
-                       php.community_id AS parent_community_id,
-                       php.is_muted AS parent_is_muted
-                FROM hivemind_app._comment_staging cs
-                INNER JOIN hivemind_app.hive_accounts ha ON ha.name = cs.author
-                INNER JOIN hivemind_app.hive_permlink_data hpd ON hpd.permlink = cs.permlink
-                INNER JOIN hivemind_app.hive_accounts pha ON pha.name = cs.parent_author
-                INNER JOIN hivemind_app.hive_permlink_data phpd ON phpd.permlink = cs.parent_permlink
-                INNER JOIN LATERAL (
-                    SELECT hp.id, hp.author_id, hp.depth, hp.category_id, hp.root_id, hp.is_valid,
-                           hp.community_id, hp.is_muted
-                    FROM hivemind_app.hive_posts hp
-                    WHERE hp.author_id = pha.id AND hp.permlink_id = phpd.id AND hp.counter_deleted = 0
-                      AND hp.id NOT BETWEEN _id_base + 1 AND _id_base + _comment_rows
-                    UNION ALL
-                    SELECT pr.id, pr.author_id, pr.depth, pr.category_id, pr.root_id, pr.is_valid,
-                           pr.community_id, pr.is_muted
-                    FROM hivemind_app._post_rows pr
-                    WHERE pr.author_id = pha.id AND pr.permlink_id = phpd.id AND pr.is_new_post
-                ) php ON TRUE
-                WHERE cs.is_first AND NOT cs.is_replayed
-                  AND cs.parent_author IS NOT NULL AND cs.parent_author != ''
-                  AND NOT EXISTS (SELECT 1 FROM hivemind_app._post_rows done WHERE done.seq_id = cs.seq_id)
-            ),
-            with_community AS (
-                SELECT r.*,
-                    CASE
-                        WHEN r.block_num < _community_support_start_block THEN NULL
-                        ELSE r.parent_community_id
-                    END AS community_id,
-                    hc.type_id AS community_type_id,
-                    hr.role_id AS role_id
-                FROM resolved r
-                LEFT JOIN hivemind_app.hive_communities hc
-                    ON hc.id = r.parent_community_id AND r.block_num >= _community_support_start_block
-                LEFT JOIN hivemind_app.hive_roles hr
-                    ON hr.community_id = r.parent_community_id AND hr.account_id = r.author_id
-                       AND r.block_num >= _community_support_start_block
-            )
-            SELECT wc.seq_id, wc.author_id, wc.permlink_id, wc.parent_id, wc.parent_author_id, wc.depth,
-                   wc.category_id, wc.root_id, wc.community_id, wc.is_valid,
-                   CASE
-                       WHEN wc.parent_is_muted THEN TRUE
-                       WHEN wc.community_id IS NULL THEN FALSE
-                       WHEN wc.community_type_id = __community_type_topic THEN FALSE
-                       WHEN wc.community_type_id = __community_type_journal THEN FALSE
-                       WHEN wc.community_type_id = __community_type_council
-                            AND wc.role_id IS NOT NULL AND wc.role_id >= __member_role THEN FALSE
-                       WHEN wc.community_type_id = __community_type_council THEN TRUE
-                       ELSE FALSE
-                   END,
-                   hivemind_app.encode_bitwise_mask(
-                       ARRAY_REMOVE(ARRAY[
-                           CASE
-                               WHEN wc.community_id IS NOT NULL
-                                    AND wc.community_type_id = __community_type_council
-                                    AND (wc.role_id IS NULL OR wc.role_id < __member_role)
-                               THEN 1 ELSE NULL
-                           END,
-                           CASE WHEN wc.parent_is_muted THEN 2 ELSE NULL END
-                       ], NULL)
-                   ),
-                   wc.block_date, wc.block_num, wc.parent_permlink
-            FROM with_community wc;
-        END IF;
-        GET DIAGNOSTICS _resolved = ROW_COUNT;
-        EXIT WHEN _resolved = 0 AND _wave > 0;
-        IF _resolved >= hivemind_app.staging_analyze_min_rows() THEN
-            ANALYZE hivemind_app._post_batch (seq_id, author_id, permlink_id);
-        END IF;
-
-        -- The batch functions' ON CONFLICT: an op on a post live before the batch edits it,
-        -- and its result is that row. The batch's own posts, which a replay may find
-        -- committed, take the ids reserved for it.
-        INSERT INTO hivemind_app._post_rows
-            (seq_id, part, id, is_new_post, author_id, permlink_id, parent_id, parent_author_id,
-             depth, category_id, root_id, community_id, is_valid, is_muted, muted_reasons, date, block_num)
-        SELECT wm.seq_id,
-               (hashtext(wm.author_id || '/' || wm.permlink_id) & 2147483647) % _parts,
-               COALESCE(ex.id, _id_base + wm.seq_id),
-               ex.id IS NULL,
-               wm.author_id,
-               wm.permlink_id,
-               CASE WHEN ex.id IS NULL THEN wm.parent_id ELSE ex.parent_id END,
-               wm.parent_author_id,
-               CASE WHEN ex.id IS NULL THEN wm.depth::SMALLINT ELSE ex.depth END,
-               CASE WHEN ex.id IS NULL THEN wm.category_id ELSE ex.category_id END,
-               CASE WHEN ex.id IS NULL THEN wm.root_id ELSE ex.root_id END,
-               CASE WHEN ex.id IS NULL THEN wm.community_id ELSE ex.community_id END,
-               CASE WHEN ex.id IS NULL THEN wm.is_valid ELSE ex.is_valid END,
-               CASE WHEN ex.id IS NULL THEN wm.is_muted ELSE ex.is_muted END,
-               CASE WHEN ex.id IS NULL THEN wm.muted_reasons ELSE ex.muted_reasons END,
-               wm.date,
-               wm.block_num
-        FROM hivemind_app._post_batch wm
-        LEFT JOIN hivemind_app.hive_posts ex
-            ON ex.author_id = wm.author_id AND ex.permlink_id = wm.permlink_id AND ex.counter_deleted = 0
-           AND ex.id NOT BETWEEN _id_base + 1 AND _id_base + _comment_rows;
-        -- read by the next wave's parent lookup and anti-join (see _comment_staging's ANALYZE)
-        IF _analyze_staging THEN
-            ANALYZE hivemind_app._post_rows (seq_id, part, is_new_post, author_id, permlink_id);
-        END IF;
-        _wave := _wave + 1;
-    END LOOP;
+    INSERT INTO hivemind_app._post_rows
+        (seq_id, part, id, is_new_post, author_id, permlink_id, parent_id, parent_author_id,
+         depth, category_id, root_id, community_id, is_valid, is_muted, muted_reasons, date, block_num)
+    WITH RECURSIVE ops AS MATERIALIZED (
+        -- each first comment op Steps 4 and 5 apply, with its pair's live row from before
+        -- the batch (ex_), which it edits
+        SELECT o.*
+        FROM (
+            SELECT cs.seq_id, cs.block_date, cs.block_num, cs.author, cs.permlink,
+                   cs.parent_author, cs.parent_permlink,
+                   (cs.parent_author IS NULL OR cs.parent_author = '') AS is_root,
+                   k.author_id,
+                   -- a permlink Step 3 has just inserted
+                   COALESCE(k.permlink_id,
+                       (SELECT hpd.id FROM hivemind_app.hive_permlink_data hpd WHERE hpd.permlink = cs.permlink)
+                   ) AS permlink_id,
+                   k.id AS ex_id, k.parent_id AS ex_parent_id, k.depth AS ex_depth,
+                   k.category_id AS ex_category_id, k.root_id AS ex_root_id,
+                   k.community_id AS ex_community_id, k.is_valid AS ex_is_valid,
+                   k.is_muted AS ex_is_muted, k.muted_reasons AS ex_muted_reasons
+            FROM hivemind_app._comment_staging cs
+            JOIN hivemind_app._post_keys k ON k.author = cs.author AND k.permlink = cs.permlink
+            WHERE cs.is_first AND NOT cs.is_replayed AND k.author_id IS NOT NULL
+        ) o
+        WHERE o.permlink_id IS NOT NULL
+    ),
+    -- A row per post a reply can take as its parent (is_parent): a post live before the
+    -- batch, seq_id NULL, or the post a first comment op creates; and a row per first comment
+    -- op that edits a post live before the batch, which no reply takes, as replies to it take
+    -- the post's own row. Its columns are the new post's, as the batch functions resolve them.
+    tree (seq_id, author, permlink, is_parent, id, author_id, parent_id, parent_author_id,
+          depth, category_id, root_id, community_id, is_valid, is_muted, muted_reasons) AS (
+        SELECT NULL::INT, pk.author, pk.permlink, TRUE, pk.id, pk.author_id, pk.parent_id, NULL::INT,
+               pk.depth::INT, pk.category_id, pk.root_id, pk.community_id, pk.is_valid, pk.is_muted,
+               pk.muted_reasons
+        FROM hivemind_app._post_keys pk
+        WHERE pk.of_parent AND pk.id IS NOT NULL
+        UNION ALL
+        -- Step 4: process_root_posts_batch's resolution
+        SELECT o.seq_id, o.author, o.permlink, o.ex_id IS NULL, _id_base + o.seq_id, o.author_id, 0, 0,
+               0, hcd.id, _id_base + o.seq_id,  -- a root post is its own root
+               hc.id, TRUE,
+               CASE
+                   WHEN hc.id IS NULL THEN FALSE
+                   WHEN hc.type_id = __community_type_topic THEN FALSE
+                   WHEN hc.type_id = __community_type_journal
+                        AND hr.role_id IS NOT NULL AND hr.role_id >= __member_role THEN FALSE
+                   WHEN hc.type_id = __community_type_council
+                        AND hr.role_id IS NOT NULL AND hr.role_id >= __member_role THEN FALSE
+                   WHEN hc.id IS NOT NULL THEN TRUE
+                   ELSE FALSE
+               END,
+               CASE
+                   WHEN hc.id IS NOT NULL
+                        AND hc.type_id != __community_type_topic
+                        AND NOT (hc.type_id = __community_type_journal
+                                 AND hr.role_id IS NOT NULL AND hr.role_id >= __member_role)
+                        AND NOT (hc.type_id = __community_type_council
+                                 AND hr.role_id IS NOT NULL AND hr.role_id >= __member_role)
+                   THEN hivemind_app.encode_bitwise_mask(ARRAY[1])
+                   ELSE 0
+               END
+        FROM ops o
+        LEFT JOIN hivemind_app.hive_category_data hcd ON hcd.category = o.parent_permlink
+        LEFT JOIN hivemind_app.hive_communities hc ON hc.name = o.parent_permlink
+                                                   AND o.block_num >= _community_support_start_block
+        LEFT JOIN hivemind_app.hive_roles hr ON hr.community_id = hc.id AND hr.account_id = o.author_id
+        WHERE o.is_root
+        UNION ALL
+        -- Step 5: process_comments_batch's resolution, under the parent's row
+        SELECT c.seq_id, c.author, c.permlink, c.ex_id IS NULL, _id_base + c.seq_id, c.author_id,
+               t.id, t.author_id, t.depth + 1,
+               COALESCE(t.category_id,
+                   (SELECT hcg.id FROM hivemind_app.hive_category_data hcg WHERE hcg.category = c.parent_permlink)),
+               CASE t.root_id WHEN 0 THEN t.id ELSE t.root_id END,
+               CASE WHEN c.block_num < _community_support_start_block THEN NULL ELSE t.community_id END,
+               t.is_valid,
+               CASE
+                   WHEN t.is_muted THEN TRUE
+                   WHEN c.block_num < _community_support_start_block OR t.community_id IS NULL THEN FALSE
+                   WHEN hc.type_id = __community_type_topic THEN FALSE
+                   WHEN hc.type_id = __community_type_journal THEN FALSE
+                   WHEN hc.type_id = __community_type_council
+                        AND hr.role_id IS NOT NULL AND hr.role_id >= __member_role THEN FALSE
+                   WHEN hc.type_id = __community_type_council THEN TRUE
+                   ELSE FALSE
+               END,
+               hivemind_app.encode_bitwise_mask(
+                   ARRAY_REMOVE(ARRAY[
+                       CASE
+                           WHEN c.block_num >= _community_support_start_block AND t.community_id IS NOT NULL
+                                AND hc.type_id = __community_type_council
+                                AND (hr.role_id IS NULL OR hr.role_id < __member_role)
+                           THEN 1 ELSE NULL
+                       END,
+                       CASE WHEN t.is_muted THEN 2 ELSE NULL END
+                   ], NULL)
+               )
+        FROM tree t
+        JOIN ops c ON c.parent_author = t.author AND c.parent_permlink = t.permlink AND NOT c.is_root
+        LEFT JOIN hivemind_app.hive_communities hc
+            ON hc.id = t.community_id AND c.block_num >= _community_support_start_block
+        LEFT JOIN hivemind_app.hive_roles hr
+            ON hr.community_id = t.community_id AND hr.account_id = c.author_id
+           AND c.block_num >= _community_support_start_block
+        WHERE t.is_parent
+    )
+    -- The batch functions' ON CONFLICT: an op on a post live before the batch edits it, and
+    -- its result is that row.
+    SELECT t.seq_id,
+           (hashtext(o.author_id || '/' || o.permlink_id) & 2147483647) % _parts,
+           COALESCE(o.ex_id, t.id),
+           o.ex_id IS NULL,
+           o.author_id,
+           o.permlink_id,
+           CASE WHEN o.ex_id IS NULL THEN t.parent_id ELSE o.ex_parent_id END,
+           t.parent_author_id,
+           CASE WHEN o.ex_id IS NULL THEN t.depth::SMALLINT ELSE o.ex_depth END,
+           CASE WHEN o.ex_id IS NULL THEN t.category_id ELSE o.ex_category_id END,
+           CASE WHEN o.ex_id IS NULL THEN t.root_id ELSE o.ex_root_id END,
+           CASE WHEN o.ex_id IS NULL THEN t.community_id ELSE o.ex_community_id END,
+           CASE WHEN o.ex_id IS NULL THEN t.is_valid ELSE o.ex_is_valid END,
+           CASE WHEN o.ex_id IS NULL THEN t.is_muted ELSE o.ex_is_muted END,
+           CASE WHEN o.ex_id IS NULL THEN t.muted_reasons ELSE o.ex_muted_reasons END,
+           o.block_date,
+           o.block_num
+    FROM tree t
+    JOIN ops o ON o.seq_id = t.seq_id;
+    -- read by the partitions and finish_posts_partitions (see _comment_staging's ANALYZE)
+    IF _comment_rows >= hivemind_app.staging_analyze_min_rows() THEN
+        ANALYZE hivemind_app._post_rows (seq_id, part, is_new_post, author_id, permlink_id);
+    END IF;
 
     RETURN _parts;
 END
 $function$ LANGUAGE plpgsql VOLATILE;
 
--- Step 2 of the posts phase in partitions (see prepare_posts_partitions): applies the
+-- Step 4 of the posts phase in partitions (see stage_posts_partitions): applies the
 -- _post_rows of partition _part to hive_posts and hive_replies as Steps 4 and 5 do, and
 -- records it in _batch_post_partitions; returns the posts it inserted. Does nothing for a
 -- partition already recorded. The partitions write disjoint hive_posts rows; the live rows
@@ -3073,7 +3171,7 @@ BEGIN
 END
 $function$ LANGUAGE plpgsql VOLATILE;
 
--- Step 3 of the posts phase in partitions (see prepare_posts_partitions), once every
+-- Step 5 of the posts phase in partitions (see stage_posts_partitions), once every
 -- partition has committed; returns the rows process_posts_from_staging returns.
 CREATE OR REPLACE FUNCTION hivemind_app.finish_posts_partitions(
     _community_support_start_block INT,
@@ -3093,7 +3191,17 @@ BEGIN
         RAISE EXCEPTION 'the posts phase of the batch starting at block % has not applied all its % partitions', _first_block, _parts;
     END IF;
 
-    PERFORM hivemind_app.lock_batch_posts();
+    -- Step 0's locks (lock_batch_posts), by the ids step 2 looked up: the rows the steps
+    -- below update that another session may update too are the live rows from before the
+    -- batch. The partitions inserted the others, which no op from before the batch names.
+    PERFORM hp.id
+    FROM hivemind_app.hive_posts hp
+    WHERE hp.id IN (
+        SELECT k.id FROM hivemind_app._post_keys k
+        WHERE (k.of_comment OR k.of_other) AND k.id IS NOT NULL
+    )
+    ORDER BY hp.id
+    FOR UPDATE OF hp;
 
     INSERT INTO hivemind_app._post_results
     SELECT r.seq_id, r.id, r.is_new_post, r.author_id, r.permlink_id,
