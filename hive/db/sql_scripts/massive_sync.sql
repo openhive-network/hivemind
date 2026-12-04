@@ -205,9 +205,13 @@ CREATE UNLOGGED TABLE hivemind_app._comment_staging (
     block_date  TIMESTAMP NOT NULL,
     author      TEXT,
     permlink    TEXT,
-    parent_author TEXT,
+    parent_author TEXT,             -- the pair's first op's, which Steps 4-5 apply
     parent_permlink TEXT,
-    op_body     JSONB,
+    op_parent_author TEXT,          -- the op's own, which Step 7b replays
+    op_parent_permlink TEXT,
+    json_metadata TEXT,
+    -- The op's body stays in _ops_staging (staging_id), read by post_staging_results only:
+    -- copied here, every body over the toast threshold was written again.
     is_replayed BOOLEAN NOT NULL DEFAULT FALSE  -- applied in chain order by Step 7b, not by Steps 4-5
 );
 
@@ -237,7 +241,7 @@ CREATE UNLOGGED TABLE IF NOT EXISTS hivemind_app._post_results (
     muted_reasons INT,
     block_num   INT,
     block_date  TIMESTAMP,
-    op_body     JSONB
+    op_body     JSONB  -- filled by restore_batch_post_results only; post_staging_results reads it from _ops_staging
 );
 
 -- The post versions process_posts_from_staging deleted: Stage B removes their reblogs and
@@ -361,6 +365,17 @@ CREATE UNLOGGED TABLE hivemind_app._post_keys (
 );
 CREATE INDEX _post_keys_author_permlink_idx ON hivemind_app._post_keys (author, permlink);
 ALTER TABLE hivemind_app._post_keys SET (autovacuum_enabled = false);
+
+-- The hive_permlink_data rows insert_batch_permlinks_and_categories inserted, with their ids:
+-- prepare_posts_partitions takes a new permlink's id from here instead of looking it up. Each
+-- row holds a permlink's own id, so the rows of an earlier batch, which a replay whose ids
+-- were drawn finds, are right too. Out of autovacuum like _post_batch: its writer analyzes it.
+DROP TABLE IF EXISTS hivemind_app._batch_permlinks;
+CREATE UNLOGGED TABLE hivemind_app._batch_permlinks (
+    permlink TEXT NOT NULL,
+    id       INT NOT NULL
+);
+ALTER TABLE hivemind_app._batch_permlinks SET (autovacuum_enabled = false);
 
 
 -- Persistent staging table for vote batch processing (avoids per-call CREATE TEMP TABLE overhead):
@@ -487,6 +502,7 @@ BEGIN
              hivemind_app._post_batch,
              hivemind_app._post_rows,
              hivemind_app._post_keys,
+             hivemind_app._batch_permlinks,
              hivemind_app._vote_batch,
              hivemind_app._vote_folded,
              hivemind_app._vote_upsert,
@@ -509,7 +525,8 @@ BEGIN
              hivemind_app._post_tags,
              hivemind_app._post_batch,
              hivemind_app._post_rows,
-             hivemind_app._post_keys;
+             hivemind_app._post_keys,
+             hivemind_app._batch_permlinks;
 END
 $function$ LANGUAGE plpgsql VOLATILE;
 
@@ -2053,7 +2070,7 @@ END
 $function$ LANGUAGE plpgsql VOLATILE;
 
 -- The author/permlink keys of the pairs the batch deletes and then comments on again: their
--- delete-create cycles are replayed in chain order (Steps 2b and 7b).
+-- delete-create cycles are replayed in chain order (Steps 2b and 7b). Reads _comment_staging.
 CREATE OR REPLACE FUNCTION hivemind_app.delete_create_pairs(_ineffective_keys TEXT[])
 RETURNS TEXT[] AS $function$
 BEGIN
@@ -2062,12 +2079,12 @@ BEGIN
         FROM hivemind_app._ops_staging s_del
         WHERE s_del.op_type_id = 17
           AND NOT ((s_del.val->>'author') || '/' || (s_del.val->>'permlink') = ANY(_ineffective_keys))
+          -- the comment ops' pairs as stage_comment_rows extracted them, not by reading each op's body again
           AND EXISTS (
-              SELECT 1 FROM hivemind_app._ops_staging s_cr
-              WHERE s_cr.op_type_id = 1
-                AND s_cr.val->>'author' = s_del.val->>'author'
-                AND s_cr.val->>'permlink' = s_del.val->>'permlink'
-                AND s_cr.id > s_del.id
+              SELECT 1 FROM hivemind_app._comment_staging s_cr
+              WHERE s_cr.author = s_del.val->>'author'
+                AND s_cr.permlink = s_del.val->>'permlink'
+                AND s_cr.staging_id > s_del.id
           )
     ), '{}');
 END
@@ -2098,20 +2115,30 @@ BEGIN
     -- (HAF operation IDs are BIGINT and overflow hive_post_op_input.seq_id INTEGER)
     -- is_first marks the first occurrence per (author, permlink) — only these go to batch functions.
     -- Subsequent occurrences are edits that need PostDataCache body merging but not re-insertion.
-    INSERT INTO hivemind_app._comment_staging (seq_id, staging_id, is_first, block_num, block_date, author, permlink, parent_author, parent_permlink, op_body)
+    -- The fields come out of one read of each op's body (jsonb_to_record), as ->> gives them.
+    -- Inserted in operation order, which the plan's last window sort gives anyway: Step 3's permlink
+    -- insert draws its ids in the order its plan reads this table.
+    INSERT INTO hivemind_app._comment_staging
+        (seq_id, staging_id, is_first, block_num, block_date, author, permlink, parent_author, parent_permlink,
+         op_parent_author, op_parent_permlink, json_metadata)
     SELECT
         ROW_NUMBER() OVER (ORDER BY s.id)::INT AS seq_id,
         s.id AS staging_id,
-        (ROW_NUMBER() OVER (PARTITION BY s.val->>'author', s.val->>'permlink' ORDER BY s.id) = 1) AS is_first,
+        (ROW_NUMBER() OVER (PARTITION BY f.author, f.permlink ORDER BY s.id) = 1) AS is_first,
         s.block_num,
         s.block_date,
-        s.val->>'author' AS author,
-        s.val->>'permlink' AS permlink,
-        s.val->>'parent_author' AS parent_author,
-        s.val->>'parent_permlink' AS parent_permlink,
-        s.val AS op_body
+        f.author,
+        f.permlink,
+        f.parent_author,
+        f.parent_permlink,
+        f.parent_author,
+        f.parent_permlink,
+        f.json_metadata
     FROM hivemind_app._ops_staging s
-    WHERE s.op_type_id = 1;
+    CROSS JOIN LATERAL jsonb_to_record(s.val)
+        AS f(author TEXT, permlink TEXT, parent_author TEXT, parent_permlink TEXT, json_metadata TEXT)
+    WHERE s.op_type_id = 1
+    ORDER BY s.id;
 
     -- The staging tables are refilled every call, so the statistics autovacuum last took
     -- describe some earlier fill. Planned on a stale near-empty estimate, the joins on them
@@ -2161,8 +2188,8 @@ BEGIN
             SELECT cs.author, cs.permlink, min(cs.staging_id)
             FROM hivemind_app._comment_staging cs
             JOIN hivemind_app._replay_pairs parent
-                ON parent.author = cs.op_body->>'parent_author'
-               AND parent.permlink = cs.op_body->>'parent_permlink'
+                ON parent.author = cs.op_parent_author
+               AND parent.permlink = cs.op_parent_permlink
             WHERE cs.staging_id > parent.replay_from
             GROUP BY cs.author, cs.permlink
             ON CONFLICT (author, permlink) DO UPDATE SET replay_from = EXCLUDED.replay_from
@@ -2179,9 +2206,9 @@ BEGIN
           AND cs.staging_id >= rp.replay_from;
 
         INSERT INTO hivemind_app._replay_pairs (author, permlink)
-        SELECT DISTINCT cs.op_body->>'parent_author', cs.op_body->>'parent_permlink'
+        SELECT DISTINCT cs.op_parent_author, cs.op_parent_permlink
         FROM hivemind_app._comment_staging cs
-        WHERE cs.is_replayed AND cs.op_body->>'parent_author' != ''
+        WHERE cs.is_replayed AND cs.op_parent_author != ''
         ON CONFLICT (author, permlink) DO NOTHING;
     END IF;
 
@@ -2192,18 +2219,33 @@ $function$ LANGUAGE plpgsql VOLATILE;
 -- Step 3: inserts the permlinks of the batch's comment ops and of their parents, and the root
 -- posts' categories. An INSERT ... ON CONFLICT DO NOTHING draws an id for every row it is
 -- given, existing or not, in the order its plan gives them: both posts phase paths run this
--- one statement on the same _comment_staging, so they draw the same ids.
+-- one statement on the same _comment_staging, so they draw the same ids. The permlinks it
+-- inserts go to _batch_permlinks with their ids; the insert is planned as on its own, as a
+-- data-modifying WITH is planned apart from the statement that reads it.
 DROP FUNCTION IF EXISTS hivemind_app.insert_batch_categories();
 CREATE OR REPLACE FUNCTION hivemind_app.insert_batch_permlinks_and_categories()
 RETURNS VOID AS $function$
+DECLARE
+    _inserted INT;
 BEGIN
-    INSERT INTO hivemind_app.hive_permlink_data (permlink)
-    SELECT DISTINCT p FROM (
-        SELECT permlink AS p FROM hivemind_app._comment_staging
-        UNION
-        SELECT parent_permlink AS p FROM hivemind_app._comment_staging WHERE parent_author != ''
-    ) sub
-    ON CONFLICT DO NOTHING;
+    DELETE FROM hivemind_app._batch_permlinks;
+    WITH inserted AS (
+        INSERT INTO hivemind_app.hive_permlink_data (permlink)
+        SELECT DISTINCT p FROM (
+            SELECT permlink AS p FROM hivemind_app._comment_staging
+            UNION
+            SELECT parent_permlink AS p FROM hivemind_app._comment_staging WHERE parent_author != ''
+        ) sub
+        ON CONFLICT DO NOTHING
+        RETURNING id, permlink
+    )
+    INSERT INTO hivemind_app._batch_permlinks (permlink, id)
+    SELECT i.permlink, i.id FROM inserted i;
+    -- read by prepare_posts_partitions (see _comment_staging's ANALYZE)
+    GET DIAGNOSTICS _inserted = ROW_COUNT;
+    IF _inserted >= hivemind_app.staging_analyze_min_rows() THEN
+        ANALYZE hivemind_app._batch_permlinks;
+    END IF;
 
     INSERT INTO hivemind_app.hive_category_data (category)
     SELECT DISTINCT parent_permlink
@@ -2252,7 +2294,7 @@ BEGIN
     INSERT INTO hivemind_app._post_results
     SELECT br.seq_id, br.id, br.is_new_post, br.author_id, br.permlink_id,
            br.depth, br.parent_id, br.parent_author_id, br.community_id,
-           br.is_post_muted, br.muted_reasons, cs.block_num, cs.block_date, cs.op_body
+           br.is_post_muted, br.muted_reasons, cs.block_num, cs.block_date, NULL
     FROM hivemind_app.process_root_posts_batch(
         ARRAY(
             SELECT ROW(cs.seq_id, cs.author, cs.permlink,
@@ -2290,7 +2332,7 @@ BEGIN
         INSERT INTO hivemind_app._post_results
         SELECT br.seq_id, br.id, br.is_new_post, br.author_id, br.permlink_id,
                br.depth, br.parent_id, br.parent_author_id, br.community_id,
-               br.is_post_muted, br.muted_reasons, cs.block_num, cs.block_date, cs.op_body
+               br.is_post_muted, br.muted_reasons, cs.block_num, cs.block_date, NULL
         FROM hivemind_app.process_comments_batch(
             ARRAY(
                 SELECT ROW(cs.seq_id, cs.author, cs.permlink,
@@ -2311,36 +2353,42 @@ BEGIN
         EXIT WHEN _processed_count = 0;
     END LOOP;
 
-    RETURN QUERY SELECT * FROM hivemind_app.finish_posts_from_staging(_community_support_start_block, _id_base);
+    PERFORM hivemind_app.apply_comment_edits();
+    PERFORM hivemind_app.apply_comment_options();
+    PERFORM hivemind_app.finish_posts_from_staging(_community_support_start_block, _id_base);
+    RETURN QUERY SELECT * FROM hivemind_app.post_staging_results(1, _comment_rows);
 END
 $function$ LANGUAGE plpgsql VOLATILE;
 
--- Steps 5b-8 of the posts phase, once _post_results holds the result of each first comment
--- op Steps 4 and 5 applied (process_posts_from_staging, or the partitions of
--- prepare_posts_partitions): edits, comment_options, deletes and the replay of delete-create
--- cycles (whose posts take _id_base + their op's seq_id), community muting corrections and
--- muted post notifications. Returns _post_results.
-CREATE OR REPLACE FUNCTION hivemind_app.finish_posts_from_staging(
-    _community_support_start_block INT,
-    _id_base INT
-) RETURNS SETOF hivemind_app.post_staging_result AS $function$
-DECLARE
-    _rec RECORD;
-    _ineffective_keys TEXT[];
-    _delete_create_pairs TEXT[];
-    _post_id INT;
-    _replay_tag_ord INT := 0;
-BEGIN
-    _ineffective_keys := hivemind_app.ineffective_delete_keys();
-    _delete_create_pairs := hivemind_app.delete_create_pairs(_ineffective_keys);
+-- The posts phase's result rows whose seq_id is _from to _to, from _post_results, in seq_id
+-- order, each with its op's body from _ops_staging (for PostDataCache's body merge).
+CREATE OR REPLACE FUNCTION hivemind_app.post_staging_results(_from INT, _to INT)
+RETURNS SETOF hivemind_app.post_staging_result AS $function$
+    SELECT pr.seq_id, pr.post_id, pr.is_new_post, pr.author_id, pr.permlink_id, pr.depth, pr.parent_id,
+           pr.parent_author_id, pr.community_id, pr.is_post_muted, pr.muted_reasons, pr.block_num,
+           pr.block_date, s.val
+    FROM hivemind_app._post_results pr
+    JOIN hivemind_app._comment_staging cs ON cs.seq_id = pr.seq_id
+    JOIN hivemind_app._ops_staging s
+        ON s.op_type_id = 1 AND s.block_num = cs.block_num AND s.id = cs.staging_id
+    WHERE pr.seq_id BETWEEN _from AND _to
+    ORDER BY pr.seq_id;
+$function$ LANGUAGE sql STABLE;
 
+-- Steps 5b-5c of the posts phase, once _post_results holds the result of each first comment op
+-- Steps 4 and 5 applied: the results of the later ops of each pair (edits), which share the
+-- first op's row, and that row's updated_at, active and block_num, set to its last edit's.
+-- apply_posts_partition runs them per partition.
+CREATE OR REPLACE FUNCTION hivemind_app.apply_comment_edits()
+RETURNS VOID AS $function$
+BEGIN
     -- Step 5b: Generate results for edit ops (is_first = false)
-    -- These share post_id and metadata with the first occurrence but have their own op_body
+    -- These share post_id and metadata with the first occurrence
     INSERT INTO hivemind_app._post_results
     SELECT cs.seq_id, pr_first.post_id, false, pr_first.author_id, pr_first.permlink_id,
            pr_first.depth, pr_first.parent_id, pr_first.parent_author_id,
            pr_first.community_id, pr_first.is_post_muted, pr_first.muted_reasons,
-           cs.block_num, cs.block_date, cs.op_body
+           cs.block_num, cs.block_date, NULL
     FROM hivemind_app._comment_staging cs
     JOIN hivemind_app._comment_staging cs_first
         ON cs_first.author = cs.author AND cs_first.permlink = cs.permlink AND cs_first.is_first
@@ -2368,6 +2416,82 @@ BEGIN
         ORDER BY pr.post_id, cs.seq_id DESC
     ) last_edit
     WHERE hp.id = last_edit.post_id;
+END
+$function$ LANGUAGE plpgsql VOLATILE;
+
+-- The last comment_options op (type 19) of each author/permlink pair of the batch, as Step 6
+-- applies it. DISTINCT ON keeps only the last op per (author, permlink) when the same
+-- post has multiple comment_options in one batch (e.g. post created with
+-- beneficiaries then edited clearing them). Without this, PostgreSQL's
+-- UPDATE FROM would non-deterministically pick any matching row.
+CREATE OR REPLACE FUNCTION hivemind_app.batch_comment_options()
+RETURNS TABLE (
+    author TEXT,
+    permlink TEXT,
+    max_accepted_payout TEXT,
+    percent_hbd INT,
+    allow_votes BOOLEAN,
+    allow_curation_rewards BOOLEAN,
+    beneficiaries JSONB
+) AS $function$
+    SELECT DISTINCT ON (s.val->>'author', s.val->>'permlink')
+        s.val->>'author',
+        s.val->>'permlink',
+        COALESCE(hivemind_app.legacy_amount(s.val->'max_accepted_payout'), '1000000.000 HBD'),
+        COALESCE((s.val->>'percent_hbd')::INT, 10000),
+        COALESCE((s.val->>'allow_votes')::BOOLEAN, TRUE),
+        COALESCE((s.val->>'allow_curation_rewards')::BOOLEAN, TRUE),
+        COALESCE(
+            (SELECT elem->'value'->'beneficiaries'
+             FROM jsonb_array_elements(s.val->'extensions') elem
+             WHERE elem->>'type' = 'comment_payout_beneficiaries'
+             LIMIT 1),
+            '[]'::jsonb
+        )
+    FROM hivemind_app._ops_staging s
+    WHERE s.op_type_id = 19
+    ORDER BY s.val->>'author', s.val->>'permlink', s.id DESC;
+$function$ LANGUAGE sql STABLE;
+
+-- Step 6 of the posts phase, after Steps 5b-5c (apply_comment_edits): applies each pair's last
+-- comment_options op of the batch to the pair's live hive_posts row. apply_posts_partition
+-- runs it per partition.
+CREATE OR REPLACE FUNCTION hivemind_app.apply_comment_options()
+RETURNS VOID AS $function$
+BEGIN
+    UPDATE hivemind_app.hive_posts hp
+    SET
+        max_accepted_payout = co.max_accepted_payout,
+        percent_hbd = co.percent_hbd,
+        allow_votes = co.allow_votes,
+        allow_curation_rewards = co.allow_curation_rewards,
+        beneficiaries = co.beneficiaries
+    FROM hivemind_app.batch_comment_options() co
+    JOIN hivemind_app.hive_accounts ha ON ha.name = co.author
+    JOIN hivemind_app.hive_permlink_data hpd ON hpd.permlink = co.permlink
+    WHERE hp.author_id = ha.id AND hp.permlink_id = hpd.id AND hp.counter_deleted = 0;
+END
+$function$ LANGUAGE plpgsql VOLATILE;
+
+-- Steps 5d-8 of the posts phase, once _post_results holds the result of each first comment
+-- op Steps 4 and 5 applied and of each edit (Step 5b), and Steps 5c and 6 have run
+-- (process_posts_from_staging, or the partitions of prepare_posts_partitions): the staged
+-- tags, deletes and the replay of delete-create cycles (whose posts take _id_base + their op's
+-- seq_id), community muting corrections and muted post notifications.
+DROP FUNCTION IF EXISTS hivemind_app.finish_posts_from_staging(INT, INT);
+CREATE OR REPLACE FUNCTION hivemind_app.finish_posts_from_staging(
+    _community_support_start_block INT,
+    _id_base INT
+) RETURNS VOID AS $function$
+DECLARE
+    _rec RECORD;
+    _ineffective_keys TEXT[];
+    _delete_create_pairs TEXT[];
+    _post_id INT;
+    _replay_tag_ord INT := 0;
+BEGIN
+    _ineffective_keys := hivemind_app.ineffective_delete_keys();
+    _delete_create_pairs := hivemind_app.delete_create_pairs(_ineffective_keys);
 
     -- Step 5d: Process tags for root posts (staged in _post_tags, applied in Stage B)
     -- Tags come from json_metadata.tags array + parent_permlink (category).
@@ -2378,7 +2502,7 @@ BEGIN
     -- potential planner issues with deeply nested correlated subqueries.
     -- Staged in operation order, each post's tags in their json order and its category last:
     -- Stage B draws new hive_tag_data ids in this order, whatever order _post_results was
-    -- filled in (wave by wave here, in one statement by finish_posts_partitions).
+    -- filled in (wave by wave by process_posts_from_staging, by partition by apply_posts_partition).
     PERFORM hivemind_app.stage_post_tags(1::SMALLINT,
         ARRAY(
             SELECT ROW(
@@ -2388,7 +2512,7 @@ BEGIN
             )::hivemind_app.post_tag_input
             FROM (
                 SELECT cs.seq_id, pr.post_id, pr.is_new_post, cs.parent_permlink,
-                       hivemind_app.safe_parse_jsonb_tolerant(cs.op_body->>'json_metadata') AS parsed_md
+                       hivemind_app.safe_parse_jsonb_tolerant(cs.json_metadata) AS parsed_md
                 FROM hivemind_app._comment_staging cs
                 JOIN hivemind_app._post_results pr ON pr.seq_id = cs.seq_id
                 WHERE cs.is_first
@@ -2427,11 +2551,11 @@ BEGIN
             FROM (
                 SELECT cs_first.seq_id, pr.post_id,
                        cs_first.parent_permlink,
-                       hivemind_app.safe_parse_jsonb_tolerant(cs_last.op_body->>'json_metadata') AS parsed_md
+                       hivemind_app.safe_parse_jsonb_tolerant(cs_last.json_metadata) AS parsed_md
                 FROM hivemind_app._comment_staging cs_first
                 JOIN hivemind_app._post_results pr ON pr.seq_id = cs_first.seq_id
                 JOIN LATERAL (
-                    SELECT cs2.op_body
+                    SELECT cs2.json_metadata
                     FROM hivemind_app._comment_staging cs2
                     WHERE cs2.author = cs_first.author
                       AND cs2.permlink = cs_first.permlink
@@ -2456,42 +2580,7 @@ BEGIN
         )
     );
 
-    -- Step 6: Process comment_options (type 19) - update hive_posts columns.
-    -- DISTINCT ON keeps only the last op per (author, permlink) when the same
-    -- post has multiple comment_options in one batch (e.g. post created with
-    -- beneficiaries then edited clearing them). Without this, PostgreSQL's
-    -- UPDATE FROM would non-deterministically pick any matching row.
-    WITH co_ops AS (
-        SELECT DISTINCT ON (s.val->>'author', s.val->>'permlink')
-            s.id,
-            s.val->>'author' AS author,
-            s.val->>'permlink' AS permlink,
-            COALESCE(hivemind_app.legacy_amount(s.val->'max_accepted_payout'), '1000000.000 HBD') AS max_accepted_payout,
-            COALESCE((s.val->>'percent_hbd')::INT, 10000) AS percent_hbd,
-            COALESCE((s.val->>'allow_votes')::BOOLEAN, TRUE) AS allow_votes,
-            COALESCE((s.val->>'allow_curation_rewards')::BOOLEAN, TRUE) AS allow_curation_rewards,
-            COALESCE(
-                (SELECT elem->'value'->'beneficiaries'
-                 FROM jsonb_array_elements(s.val->'extensions') elem
-                 WHERE elem->>'type' = 'comment_payout_beneficiaries'
-                 LIMIT 1),
-                '[]'::jsonb
-            ) AS beneficiaries
-        FROM hivemind_app._ops_staging s
-        WHERE s.op_type_id = 19
-        ORDER BY s.val->>'author', s.val->>'permlink', s.id DESC
-    )
-    UPDATE hivemind_app.hive_posts hp
-    SET
-        max_accepted_payout = co.max_accepted_payout,
-        percent_hbd = co.percent_hbd,
-        allow_votes = co.allow_votes,
-        allow_curation_rewards = co.allow_curation_rewards,
-        beneficiaries = co.beneficiaries
-    FROM co_ops co
-    JOIN hivemind_app.hive_accounts ha ON ha.name = co.author
-    JOIN hivemind_app.hive_permlink_data hpd ON hpd.permlink = co.permlink
-    WHERE hp.author_id = ha.id AND hp.permlink_id = hpd.id AND hp.counter_deleted = 0;
+    -- (Step 6: apply_comment_options)
 
     -- Step 7: Process deletes (type 17) and handle delete-create cycles.
     -- When a post is created, deleted, and re-created within the same batch,
@@ -2555,14 +2644,14 @@ BEGIN
     IF array_length(_delete_create_pairs, 1) > 0 THEN
         FOR _rec IN
             SELECT cs.staging_id, cs.seq_id, 1 AS op_type_id, cs.author, cs.permlink,
-                   cs.op_body->>'parent_author' AS parent_author,
-                   cs.op_body->>'parent_permlink' AS parent_permlink,
-                   cs.block_num, cs.block_date, cs.op_body
+                   cs.op_parent_author AS parent_author,
+                   cs.op_parent_permlink AS parent_permlink,
+                   cs.block_num, cs.block_date
             FROM hivemind_app._comment_staging cs
             WHERE cs.is_replayed
             UNION ALL
             SELECT s.id, NULL, 17, s.val->>'author', s.val->>'permlink', NULL, NULL,
-                   s.block_num, s.block_date, NULL
+                   s.block_num, s.block_date
             FROM hivemind_app._ops_staging s
             JOIN hivemind_app._replay_pairs rp
                 ON rp.author = s.val->>'author' AND rp.permlink = s.val->>'permlink'
@@ -2586,7 +2675,7 @@ BEGIN
                 INSERT INTO hivemind_app._post_results
                 SELECT _rec.seq_id, op.id, op.is_new_post, op.author_id, op.permlink_id,
                        op.depth, op.parent_id, op.parent_author_id, op.community_id,
-                       op.is_post_muted, op.muted_reasons, _rec.block_num, _rec.block_date, _rec.op_body
+                       op.is_post_muted, op.muted_reasons, _rec.block_num, _rec.block_date, NULL
                 FROM hivemind_app.process_hive_post_operation(
                     _rec.author, _rec.permlink,
                     COALESCE(_rec.parent_author, ''), COALESCE(_rec.parent_permlink, ''),
@@ -2644,7 +2733,7 @@ BEGIN
                 CROSS JOIN LATERAL (
                     SELECT jsonb_array_elements_text(parsed.md->'tags') AS tag_val
                     FROM (
-                        SELECT hivemind_app.safe_parse_jsonb_tolerant(cs.op_body->>'json_metadata') AS md
+                        SELECT hivemind_app.safe_parse_jsonb_tolerant(cs.json_metadata) AS md
                         FROM hivemind_app._comment_staging cs
                         WHERE cs.author = fa.author AND cs.permlink = fa.permlink
                           AND cs.staging_id > ld.last_delete_staging_id
@@ -2805,9 +2894,6 @@ BEGIN
       AND pr.block_num > (SELECT hivemind_app.block_before_irreversible('90 days'))
       AND pr.community_id IS DISTINCT FROM pr.author_id
     ON CONFLICT (src, dst, type_id, post_id, block_num) DO NOTHING;
-
-    -- Return all post results
-    RETURN QUERY SELECT * FROM hivemind_app._post_results ORDER BY seq_id;
 END
 $function$ LANGUAGE plpgsql VOLATILE;
 
@@ -2826,11 +2912,13 @@ $function$ LANGUAGE plpgsql VOLATILE;
 --      so a reply to a post of the batch resolves its parent from the parent's resolved row,
 --      and no post needs another's committed.
 --   4. apply_posts_partition, one call per partition, all at once on the post workers'
---      connections: inserts and edits its own share of _post_rows' hive_posts rows (every
---      row of a post, so every op on it, is in one share) and the new replies' hive_replies.
---   5. finish_posts_partitions, on Stage A's connection: Step 0's locks, _post_results from
---      _post_rows, then Steps 5b-8 (finish_posts_from_staging), committed with the batch's
---      posts_applied (save_batch_post_results).
+--      connections: its own share of _post_results (Steps 4, 5 and 5b), inserts and edits its
+--      share of _post_rows' hive_posts rows (every row of a post, so every op on it, is in one
+--      share), the new replies' hive_replies, and Steps 5c and 6 on those rows.
+--   5. finish_posts_partitions, on Stage A's connection: Step 0's locks, then Steps 5d-8
+--      (finish_posts_from_staging), committed with the batch's posts_applied
+--      (save_batch_post_results). The result rows (post_staging_results) are read after the
+--      commit, in shares of seq_id, on the post workers' connections.
 -- The tables and the result rows are those process_posts_from_staging gives, ids included.
 -- Step 1 and the lookups write staging tables only: a replay of a batch whose ids were not
 -- drawn starts over. A replay of a batch whose ids were drawn runs steps 1-3 again on the post
@@ -3001,8 +3089,8 @@ BEGIN
                    cs.parent_author, cs.parent_permlink,
                    (cs.parent_author IS NULL OR cs.parent_author = '') AS is_root,
                    k.author_id,
-                   -- a permlink Step 3 has just inserted
-                   COALESCE(k.permlink_id,
+                   -- a permlink Step 3 has just inserted, which a replay's lookups find
+                   COALESCE(k.permlink_id, bp.id,
                        (SELECT hpd.id FROM hivemind_app.hive_permlink_data hpd WHERE hpd.permlink = cs.permlink)
                    ) AS permlink_id,
                    k.id AS ex_id, k.parent_id AS ex_parent_id, k.depth AS ex_depth,
@@ -3011,6 +3099,7 @@ BEGIN
                    k.is_muted AS ex_is_muted, k.muted_reasons AS ex_muted_reasons
             FROM hivemind_app._comment_staging cs
             JOIN hivemind_app._post_keys k ON k.author = cs.author AND k.permlink = cs.permlink
+            LEFT JOIN hivemind_app._batch_permlinks bp ON bp.permlink = cs.permlink AND k.permlink_id IS NULL
             WHERE cs.is_first AND NOT cs.is_replayed AND k.author_id IS NOT NULL
         ) o
         WHERE o.permlink_id IS NOT NULL
@@ -3126,25 +3215,67 @@ BEGIN
 END
 $function$ LANGUAGE plpgsql VOLATILE;
 
--- Step 4 of the posts phase in partitions (see stage_posts_partitions): applies the
--- _post_rows of partition _part to hive_posts and hive_replies as Steps 4 and 5 do, and
--- records it in _batch_post_partitions; returns the posts it inserted. Does nothing for a
--- partition already recorded. The partitions write disjoint hive_posts rows; the live rows
--- they edit are locked in id order first, as Step 0 does, beside Stage B's payouts.
+-- Step 4 of the posts phase in partitions (see stage_posts_partitions): adds the results of the
+-- partition's first comment ops and of their edits (Steps 4, 5 and 5b) to _post_results, but
+-- those a retry finds there; then, unless _batch_post_partitions records the partition, applies
+-- its _post_rows to hive_posts and hive_replies as Steps 4 and 5 do, and Steps 5c and 6 to its
+-- rows, and records it; returns the posts it inserted. The partitions write disjoint hive_posts
+-- rows: a post's ops, and its comment_options ops, are in the partition of its author and
+-- permlink ids. The live rows they edit are locked in id order first, as Step 0 does, beside
+-- Stage B's payouts.
 CREATE OR REPLACE FUNCTION hivemind_app.apply_posts_partition(_first_block INT, _part INT)
 RETURNS INT AS $function$
 DECLARE
+    _parts INT;
     _inserted INT;
 BEGIN
+    SELECT bq.post_parts INTO _parts
+    FROM hivemind_app._batch_queue bq
+    WHERE bq.first_block = _first_block;
+    IF _parts IS NULL THEN
+        RAISE EXCEPTION 'the batch starting at block % has no post ids drawn (draw_posts_partitions_ids)', _first_block;
+    END IF;
+
+    -- The results stay out of the partition's record: a replay restages them, as it does
+    -- _post_rows, whether the partition committed or not.
+    INSERT INTO hivemind_app._post_results
+    SELECT x.*
+    FROM (
+        SELECT r.seq_id, r.id, r.is_new_post, r.author_id, r.permlink_id, r.depth, r.parent_id,
+               r.parent_author_id, r.community_id, r.is_muted, r.muted_reasons, r.block_num, r.date,
+               NULL::JSONB
+        FROM hivemind_app._post_rows r
+        WHERE r.part = _part
+        UNION ALL
+        -- Step 5b: an edit's result is its pair's first op's
+        SELECT cs.seq_id, r.id, FALSE, r.author_id, r.permlink_id, r.depth, r.parent_id,
+               r.parent_author_id, r.community_id, r.is_muted, r.muted_reasons, cs.block_num, cs.block_date,
+               NULL
+        FROM hivemind_app._comment_staging cs
+        JOIN hivemind_app._comment_staging cs_first
+            ON cs_first.author = cs.author AND cs_first.permlink = cs.permlink AND cs_first.is_first
+        JOIN hivemind_app._post_rows r ON r.seq_id = cs_first.seq_id AND r.part = _part
+        WHERE NOT cs.is_first AND NOT cs.is_replayed
+    ) x
+    WHERE NOT EXISTS (SELECT 1 FROM hivemind_app._post_results pr WHERE pr.seq_id = x.seq_id);
+
     IF EXISTS (SELECT 1 FROM hivemind_app._batch_post_partitions bpp
                WHERE bpp.first_block = _first_block AND bpp.part = _part) THEN
         RETURN 0;
     END IF;
 
+    -- the live rows from before the batch its ops edit, and those its delete and
+    -- comment_options ops name (the latter Step 6 updates)
     PERFORM hp.id
-    FROM hivemind_app._post_rows r
-    JOIN hivemind_app.hive_posts hp ON hp.id = r.id
-    WHERE r.part = _part AND NOT r.is_new_post
+    FROM hivemind_app.hive_posts hp
+    WHERE hp.id IN (
+        SELECT r.id FROM hivemind_app._post_rows r
+        WHERE r.part = _part AND NOT r.is_new_post
+        UNION ALL
+        SELECT k.id FROM hivemind_app._post_keys k
+        WHERE k.of_other AND k.id IS NOT NULL
+          AND (hashtext(k.author_id || '/' || k.permlink_id) & 2147483647) % _parts = _part
+    )
     ORDER BY hp.id
     FOR UPDATE OF hp;
 
@@ -3188,10 +3319,48 @@ BEGIN
     FROM hivemind_app._post_rows r
     WHERE r.part = _part AND NOT r.is_new_post AND hp.id = r.id;
 
+    -- Step 5c (apply_comment_edits): a row's last edit's
+    UPDATE hivemind_app.hive_posts hp
+    SET updated_at = last_edit.block_date,
+        active = last_edit.block_date,
+        block_num = last_edit.block_num
+    FROM (
+        SELECT DISTINCT ON (r.id)
+            r.id, cs.block_date, cs.block_num
+        FROM hivemind_app._comment_staging cs
+        JOIN hivemind_app._comment_staging cs_first
+            ON cs_first.author = cs.author AND cs_first.permlink = cs.permlink AND cs_first.is_first
+        JOIN hivemind_app._post_rows r ON r.seq_id = cs_first.seq_id AND r.part = _part
+        WHERE NOT cs.is_first AND NOT cs.is_replayed
+        ORDER BY r.id, cs.seq_id DESC
+    ) last_edit
+    WHERE hp.id = last_edit.id;
+
     INSERT INTO hivemind_app.hive_replies (parent_author_id, post_id)
     SELECT r.parent_author_id, r.id
     FROM hivemind_app._post_rows r
     WHERE r.part = _part AND r.is_new_post AND r.depth > 0;
+
+    -- Step 6 (apply_comment_options), by the ids step 2 looked up: the pair's live row is the
+    -- one from before the batch or the one this partition has just inserted
+    UPDATE hivemind_app.hive_posts hp
+    SET
+        max_accepted_payout = co.max_accepted_payout,
+        percent_hbd = co.percent_hbd,
+        allow_votes = co.allow_votes,
+        allow_curation_rewards = co.allow_curation_rewards,
+        beneficiaries = co.beneficiaries
+    FROM hivemind_app.batch_comment_options() co
+    JOIN hivemind_app._post_keys k ON k.author = co.author AND k.permlink = co.permlink
+    LEFT JOIN hivemind_app._batch_permlinks bp ON bp.permlink = k.permlink AND k.permlink_id IS NULL
+    CROSS JOIN LATERAL (
+        SELECT COALESCE(k.permlink_id, bp.id,
+            (SELECT hpd.id FROM hivemind_app.hive_permlink_data hpd WHERE hpd.permlink = k.permlink)
+        ) AS permlink_id
+    ) p
+    WHERE k.author_id IS NOT NULL
+      AND (hashtext(k.author_id || '/' || p.permlink_id) & 2147483647) % _parts = _part
+      AND hp.author_id = k.author_id AND hp.permlink_id = p.permlink_id AND hp.counter_deleted = 0;
 
     INSERT INTO hivemind_app._batch_post_partitions (first_block, part) VALUES (_first_block, _part);
     RETURN _inserted;
@@ -3199,14 +3368,17 @@ END
 $function$ LANGUAGE plpgsql VOLATILE;
 
 -- Step 5 of the posts phase in partitions (see stage_posts_partitions), once every
--- partition has committed; returns the rows process_posts_from_staging returns.
+-- partition has committed; returns the batch's number of comment ops, the last seq_id of the
+-- rows post_staging_results returns, which are those process_posts_from_staging returns.
+DROP FUNCTION IF EXISTS hivemind_app.finish_posts_partitions(INT, INT);
 CREATE OR REPLACE FUNCTION hivemind_app.finish_posts_partitions(
     _community_support_start_block INT,
     _first_block INT
-) RETURNS SETOF hivemind_app.post_staging_result AS $function$
+) RETURNS INT AS $function$
 DECLARE
     _id_base INT;
     _parts INT;
+    _comment_rows INT;
 BEGIN
     SELECT bq.post_id_base, bq.post_parts INTO _id_base, _parts
     FROM hivemind_app._batch_queue bq
@@ -3230,18 +3402,14 @@ BEGIN
     ORDER BY hp.id
     FOR UPDATE OF hp;
 
-    INSERT INTO hivemind_app._post_results
-    SELECT r.seq_id, r.id, r.is_new_post, r.author_id, r.permlink_id,
-           r.depth, r.parent_id, r.parent_author_id, r.community_id,
-           r.is_muted, r.muted_reasons, cs.block_num, cs.block_date, cs.op_body
-    FROM hivemind_app._post_rows r
-    JOIN hivemind_app._comment_staging cs ON cs.seq_id = r.seq_id;
-    -- read by the joins of Steps 5b-8 (see _comment_staging's ANALYZE)
-    IF (SELECT count(*) FROM hivemind_app._comment_staging) >= hivemind_app.staging_analyze_min_rows() THEN
+    -- read by the joins of Steps 5d-8 (see _comment_staging's ANALYZE)
+    SELECT count(*) INTO _comment_rows FROM hivemind_app._comment_staging;
+    IF _comment_rows >= hivemind_app.staging_analyze_min_rows() THEN
         ANALYZE hivemind_app._post_results (seq_id);
     END IF;
 
-    RETURN QUERY SELECT * FROM hivemind_app.finish_posts_from_staging(_community_support_start_block, _id_base);
+    PERFORM hivemind_app.finish_posts_from_staging(_community_support_start_block, _id_base);
+    RETURN _comment_rows;
 END
 $function$ LANGUAGE plpgsql VOLATILE;
 

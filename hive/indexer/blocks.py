@@ -945,7 +945,8 @@ class Blocks:
         connection (in rounds when a replay finds more partitions than connections), each
         in its own transaction, and apply_posts_partition skips one already committed, so
         a deadlock retry or a replay runs them all again. The last step commits with
-        save_batch_post_results.
+        save_batch_post_results; its rows are then read in shares on the post workers'
+        connections (_fetch_post_results).
         """
         workers = cls._post_workers
         dbs = PostPartitions.partition_dbs()
@@ -979,8 +980,8 @@ class Blocks:
 
         db.query_no_return("START TRANSACTION")
         try:
-            post_results = db.query_all(
-                f"SELECT * FROM {SCHEMA_NAME}.finish_posts_partitions({Community.start_block}, {first_block:d})"
+            comment_ops = int(
+                db.query_one(f"SELECT {SCHEMA_NAME}.finish_posts_partitions({Community.start_block}, {first_block:d})")
             )
             db.query_no_return(f"SELECT {SCHEMA_NAME}.save_batch_post_results({first_block:d})")
             db.query_no_return("COMMIT")
@@ -988,7 +989,26 @@ class Blocks:
             with contextlib.suppress(Exception):
                 db.query_no_return("ROLLBACK")
             raise
-        return post_results
+        return cls._fetch_post_results(comment_ops)
+
+    @staticmethod
+    def _fetch_post_results(comment_ops: int) -> list[Row]:
+        """Return the committed posts phase's rows, seq_id 1 to comment_ops in order.
+
+        They are read in contiguous shares of seq_id, at once on the post workers' connections:
+        each row carries its op's body, which the reading session converts to text.
+        """
+        if comment_ops == 0:
+            return []
+        dbs = PostPartitions.partition_dbs()
+        share = -(-comment_ops // len(dbs))
+        ranges = [(start, min(comment_ops, start + share - 1)) for start in range(1, comment_ops + 1, share)]
+        with ThreadPoolExecutor(max_workers=max(1, len(ranges))) as pool:
+            futures = [
+                pool.submit(db_conn.query_all, f"SELECT * FROM {SCHEMA_NAME}.post_staging_results({first:d}, {last:d})")
+                for db_conn, (first, last) in zip(dbs, ranges, strict=False)
+            ]
+            return [row for f in futures for row in f.result()]
 
     @classmethod
     def _run_post_partitions(cls, sql_of_part: Callable[[int], str], parts: int) -> None:

@@ -996,3 +996,74 @@ must leave the tables of the one-transaction phase, ids, sequences and staged ta
 the partitions wrote, and its staged tag and notification orders follow its own statements. The serial time this
 change saves is at most the shorter of the permlink insert and the lookups. The steem-20 lockstep run is the
 operator's check.
+
+
+## The op bodies out of the posts phase's staging, and Steps 5b, 5c and 6 on the post workers (#586)
+
+After #584, the posts phase in partitions still ran about 2.2 s of serial work per batch on Stage A's session on
+steem-20 (134c611a, 9.6k-block batches): `prepare_posts_partitions` 919 ms, `stage_posts_partitions` 622 ms and
+`finish_posts_partitions` 675 ms. No profile of 1966dbb9 (#584) at 13–30M exists; this change was chosen from the
+statements of those three steps and from the #472 profile of the one-transaction phase
+(`docs/measurements/posts-phase-profile/`), scaled to the batch size.
+
+### What changed
+
+- **Op bodies stay in `_ops_staging`.** `_comment_staging` no longer copies each comment op's body (`op_body`): every
+  body over the toast threshold was written to its toast table again, once per batch, and `_post_results` copied it a
+  second time. The fields the phase reads come out of one `jsonb_to_record` of the body (author, permlink, parents,
+  `json_metadata`, the op's own parents for Step 7b), and `post_staging_results(from, to)` joins the bodies back from
+  `_ops_staging` for the rows returned to Python's body merge. `_post_results.op_body` is left NULL; only
+  `restore_batch_post_results` fills it, as before.
+- **`delete_create_pairs`** looks the deleted pairs up in `_comment_staging` (its `(author, permlink)` index) instead
+  of reading every comment op's body in `_ops_staging` again. It runs twice per batch (stage and finish). On shape
+  9381e39f59cb with production's statistics the old form plans as a nested loop that scans every comment op per
+  delete; the new one probes the index per delete.
+- **Steps 5b, 5c and 6 per partition.** `apply_posts_partition` now also adds its partition's result rows to
+  `_post_results` (the first ops, from `_post_rows`, and Step 5b's edits), updates its edited rows' `updated_at`,
+  `active` and `block_num` (Step 5c) and applies the batch's comment_options ops to its rows (Step 6). It finds a
+  pair's live row by the ids `resolve_post_keys_partition` looked up, not by three name probes per op. A post's
+  comment_options ops go to the partition of its author and permlink ids, as its comment ops do. The partition locks
+  the live rows from before the batch that its delete and comment_options ops name, with the rows it edits, in id
+  order. The one-worker path runs the same steps whole: `apply_comment_edits` and `apply_comment_options`.
+- **New permlink ids from the draw.** `insert_batch_permlinks_and_categories` keeps the permlinks it inserts and
+  their ids in `_batch_permlinks`, through a data-modifying `WITH`. `prepare_posts_partitions` takes a new permlink's
+  id from there instead of probing `hive_permlink_data`'s 9 GB permlink index once per new post. The insert statement
+  is the same and is planned on its own, so its ids are drawn in the same order. A row left from an earlier batch is still
+  correct, so a replay whose draw was skipped can read it; it also falls back to the probe.
+- **The result rows are read in shares.** `finish_posts_partitions` returns the batch's number of comment ops. Once
+  its transaction has committed, `Blocks._fetch_post_results` reads `post_staging_results` in contiguous seq_id shares
+  on the post workers' connections at once. Each session detoasts and converts its share's bodies to text.
+
+### Order of the drawn ids
+
+Step 3's permlink insert draws a sequence value for every candidate in the order its plan reads `_comment_staging`
+(#584). This change keeps that table's rows, their physical order and their statistics as they were. The fill is the
+same two window functions. Its last sort is by operation order, which an explicit `ORDER BY s.id` now states; the
+shape plans it without an extra sort. The normalization and replay updates are the same. The analyzed columns are
+the same, and the bodies were never among them. The fill is not split across the workers for this reason: rows
+inserted by several sessions at once would land in another physical order.
+
+### Restart and deadlock retry
+
+No commit point was added. An `apply_posts_partition` that finds its partition recorded still adds its result rows,
+which a replay's `stage_comment_rows` cleared, and then returns. Re-running a partition skips rows already there, so a
+deadlock retry of the step, which runs every partition again, adds no row twice. Steps 5c and 6 commit with the
+partition's hive_posts rows and are skipped with them. The result rows are read after the last step's commit. A
+replay after it restores them (`restore_batch_post_results`), as before.
+
+### Checked
+
+`tests/sql/posts_partitions_equal.sql` now reads the partitioned runs' result rows in two seq_id shares. Its batch also
+sets the comment_options of a reply of the earlier batch (a live row from before the batch, locked and updated by its
+partition) and of a missing post. Every run (installed foreign keys, partitions, replay after one partition committed,
+restarts before and after the draw) must leave the one-transaction phase's tables and results. Ran:
+`aidev test run --slot full --suite checks --with-stack -- --rerun` on it and on `massive_sync_reply_parents.sql`,
+`post_batches_staged_join.sql`, `massive_batch_block_by_block.sql`, `pipelined_stage_order.sql`,
+`staging_autovacuum_off.sql` and `post_count_maintained.sql`. All passed.
+
+### Not done
+
+Still serial on Stage A's session: the `_comment_staging` fill (now without the bodies), Step 2b, the recursive
+resolution and its `hive_category_data`, `hive_communities` and `hive_roles` probes, Steps 5d–5e's tag staging
+(the staged `ord` is the operation order across all posts), the deletes and replay (Step 7), and Steps 7e–8. The
+serial time per batch and the time to 20M are the operator's steem-20 lockstep measurement.
