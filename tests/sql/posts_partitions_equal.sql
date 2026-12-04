@@ -5,11 +5,14 @@
 -- that edits posts of an earlier batch, replies to them, builds a thread three replies
 -- deep under a new post, replies to a missing post, re-creates a deleted post under which
 -- an older reply is edited, posts into a council community (muted, and muted through the
--- parent), deletes and re-creates a post and its reply, and sets the comment_options of a
--- post of the batch, of a reply of an earlier one and of a missing post, and of posts deleted
--- and re-created in the batch, before and after each re-create: each version must carry the
--- comment_options set while it was live, as when the batch's blocks are processed one at a
--- time (which the test also does). Both must leave the same
+-- parent), deletes and re-creates a post and its reply, edits a post of an earlier batch three
+-- times and posts of the batch twice, and sets the comment_options of a post of the batch, of a
+-- reply of an earlier one and of a missing post, twice of a post of an earlier one, and of posts
+-- deleted and re-created in the batch, before and after each re-create: each version must carry
+-- the comment_options set while it was live, as when the batch's blocks are processed one at a
+-- time (which the test also does), and the edited posts their last edit's dates, title and tags
+-- and the last comment_options' values, fixed values both runs are checked against. Both must
+-- leave the same
 -- hive_posts rows (ids and every column), hive_replies, permlink and category ids, sequences,
 -- staged tags, deleted versions, notifications and result rows. So must a replay that finds
 -- one partition committed: the batch is staged and its pairs looked up again, in another
@@ -43,10 +46,13 @@ SELECT ha.id, hc.id, '2016-06-01', 2
 FROM hivemind_app.hive_accounts ha, hivemind_app.hive_communities hc
 WHERE ha.name = 'pp-m' AND hc.name = 'hive-990001';
 
--- C: comment, D: delete_comment, O: comment_options (percent_hbd 0 unless given); in operation order
+-- C: comment, D: delete_comment, O: comment_options (percent_hbd 0, max_accepted_payout
+-- 1000000 HBD and allow_votes unless given); in operation order. A comment's rev, when given,
+-- goes into its title, body and json_metadata tag.
 CREATE TEMP TABLE pp_ops (
   n INT GENERATED ALWAYS AS IDENTITY, batch INT, block INT, op CHAR,
-  author TEXT, permlink TEXT, parent_author TEXT, parent_permlink TEXT, percent_hbd INT DEFAULT 0
+  author TEXT, permlink TEXT, parent_author TEXT, parent_permlink TEXT, percent_hbd INT DEFAULT 0,
+  rev TEXT, max_payout BIGINT DEFAULT 1000000000, allow_votes BOOLEAN DEFAULT TRUE
 );
 INSERT INTO pp_ops (batch, block, op, author, permlink, parent_author, parent_permlink) VALUES
   (1, 10, 'C', 'pp-a', 'pp-p1', '', 'pp-cat'),
@@ -97,6 +103,26 @@ INSERT INTO pp_ops (batch, block, op, author, permlink, parent_author, parent_pe
   (2, 42, 'D', 'pp-a', 'pp-p9', NULL, NULL, NULL),      -- the same, on a post of batch 1
   (2, 43, 'C', 'pp-a', 'pp-p9', '', 'pp-cat', NULL),
   (2, 44, 'O', 'pp-a', 'pp-p9', NULL, NULL, 500);
+INSERT INTO pp_ops (batch, block, op, author, permlink, parent_author, parent_permlink, percent_hbd, rev, max_payout, allow_votes) VALUES
+  (1, 12, 'C', 'pp-b', 'pp-t1', '', 'pp-cat', NULL, NULL, NULL, NULL),
+  (1, 12, 'C', 'pp-a', 'pp-t2', '', 'pp-cat', NULL, NULL, NULL, NULL),
+  -- pp-t1, a post of batch 1, edited three times: its first edit's row, its last edit's dates;
+  -- pp-t2, a post of batch 1, given comment_options twice: the last one's values; pp-t3 to
+  -- pp-t5, each created and edited twice, so that one falls in another partition than pp-t1
+  (2, 45, 'C', 'pp-b', 'pp-t1', '', 'pp-cat', NULL, 'r1', NULL, NULL),
+  (2, 45, 'O', 'pp-a', 'pp-t2', NULL, NULL, 1000, NULL, 5000, TRUE),
+  (2, 45, 'C', 'pp-c', 'pp-t3', '', 'pp-cat', NULL, 'r0', NULL, NULL),
+  (2, 45, 'C', 'pp-c', 'pp-t4', '', 'pp-cat', NULL, 'r0', NULL, NULL),
+  (2, 45, 'C', 'pp-c', 'pp-t5', '', 'pp-cat', NULL, 'r0', NULL, NULL),
+  (2, 46, 'C', 'pp-b', 'pp-t1', '', 'pp-cat', NULL, 'r2', NULL, NULL),
+  (2, 46, 'C', 'pp-c', 'pp-t3', '', 'pp-cat', NULL, 'r1', NULL, NULL),
+  (2, 46, 'C', 'pp-c', 'pp-t4', '', 'pp-cat', NULL, 'r1', NULL, NULL),
+  (2, 46, 'C', 'pp-c', 'pp-t5', '', 'pp-cat', NULL, 'r1', NULL, NULL),
+  (2, 47, 'C', 'pp-b', 'pp-t1', '', 'pp-cat', NULL, 'r3', NULL, NULL),
+  (2, 47, 'O', 'pp-a', 'pp-t2', NULL, NULL, 2000, NULL, 7000, FALSE),
+  (2, 47, 'C', 'pp-c', 'pp-t3', '', 'pp-cat', NULL, 'r2', NULL, NULL),
+  (2, 47, 'C', 'pp-c', 'pp-t4', '', 'pp-cat', NULL, 'r2', NULL, NULL),
+  (2, 47, 'C', 'pp-c', 'pp-t5', '', 'pp-cat', NULL, 'r2', NULL, NULL);
 
 -- the batch's operations, or only those of its block _block
 CREATE FUNCTION pg_temp.pp_load(_batch INT, _block INT DEFAULT NULL) RETURNS VOID AS $$
@@ -107,12 +133,12 @@ CREATE FUNCTION pg_temp.pp_load(_batch INT, _block INT DEFAULT NULL) RETURNS VOI
     CASE o.op
       WHEN 'C' THEN jsonb_build_object('author', o.author, 'permlink', o.permlink,
         'parent_author', o.parent_author, 'parent_permlink', o.parent_permlink,
-        'title', 'title of ' || o.permlink, 'body', 'body of ' || o.permlink,
-        'json_metadata', '{"tags": ["pp-tag"]}')
+        'title', concat_ws(' ', 'title of', o.permlink, o.rev), 'body', concat_ws(' ', 'body of', o.permlink, o.rev),
+        'json_metadata', jsonb_build_object('tags', jsonb_build_array(concat_ws('-', 'pp-tag', o.rev)))::TEXT)
       WHEN 'D' THEN jsonb_build_object('author', o.author, 'permlink', o.permlink)
       ELSE jsonb_build_object('author', o.author, 'permlink', o.permlink, 'percent_hbd', o.percent_hbd,
-        'allow_votes', true, 'allow_curation_rewards', true, 'extensions', '[]'::jsonb,
-        'max_accepted_payout', '{"amount": "1000000000", "precision": 3, "nai": "@@000000013"}'::jsonb)
+        'allow_votes', o.allow_votes, 'allow_curation_rewards', true, 'extensions', '[]'::jsonb,
+        'max_accepted_payout', jsonb_build_object('amount', o.max_payout::TEXT, 'precision', 3, 'nai', '@@000000013'))
     END
   FROM pp_ops o
   WHERE o.batch = _batch AND (_block IS NULL OR o.block = _block);
@@ -178,7 +204,22 @@ CREATE FUNCTION pg_temp.pp_state() RETURNS JSONB AS $$
     'named_results', (SELECT jsonb_agg(jsonb_build_array(ha.name || '/' || hpd.permlink, r.is_new_post) ORDER BY r.seq_id)
                       FROM pp_results r
                       JOIN hivemind_app.hive_accounts ha ON ha.id = r.author_id
-                      JOIN hivemind_app.hive_permlink_data hpd ON hpd.id = r.permlink_id)
+                      JOIN hivemind_app.hive_permlink_data hpd ON hpd.id = r.permlink_id),
+    -- the pp-t posts' values the batch's edits and comment_options set, their results' titles
+    -- and their staged tags
+    'edited', (SELECT jsonb_object_agg(ha.name || '/' || hpd.permlink || '#' || hp.counter_deleted,
+                 jsonb_build_object('created_at', hp.created_at, 'updated_at', hp.updated_at, 'active', hp.active,
+                   'block_num', hp.block_num, 'block_num_created', hp.block_num_created,
+                   'max_accepted_payout', hp.max_accepted_payout, 'percent_hbd', hp.percent_hbd,
+                   'allow_votes', hp.allow_votes,
+                   'titles', (SELECT jsonb_agg(r.op_body->>'title' ORDER BY r.seq_id) FROM pp_results r
+                              WHERE r.post_id = hp.id),
+                   'tags', (SELECT jsonb_agg(jsonb_build_array(pt.step, pt.raw_tag, pt.is_new_post) ORDER BY pt.step, pt.ord)
+                            FROM hivemind_app._post_tags pt WHERE pt.post_id = hp.id)))
+               FROM hivemind_app.hive_posts hp
+               JOIN hivemind_app.hive_accounts ha ON ha.id = hp.author_id
+               JOIN hivemind_app.hive_permlink_data hpd ON hpd.id = hp.permlink_id
+               WHERE ha.name LIKE 'pp-_' AND hpd.permlink LIKE 'pp-t_')
   );
 $$ LANGUAGE sql;
 
@@ -273,7 +314,7 @@ SELECT pg_temp.pp_reset_sequences(:'sequences');
 
 -- in partitions, hive_posts' foreign keys as installed
 SELECT pg_temp.pp_load(2);
-INSERT INTO hivemind_app._batch_queue (first_block, last_block) VALUES (2000000020, 2000000044);
+INSERT INTO hivemind_app._batch_queue (first_block, last_block) VALUES (2000000020, 2000000047);
 SELECT pg_temp.pp_prepare(3, 3) AS installed_parts,
   EXISTS (SELECT 1 FROM pg_constraint c
           WHERE c.conrelid = 'hivemind_app.hive_posts'::regclass AND c.confrelid = c.conrelid AND c.contype = 'f')
@@ -289,9 +330,13 @@ SELECT pg_temp.pp_reset_sequences(:'sequences');
 -- in partitions, hive_posts' foreign keys dropped as massive sync drops them
 SELECT pg_temp.pp_drop_foreign_keys();
 SELECT pg_temp.pp_load(2);
-INSERT INTO hivemind_app._batch_queue (first_block, last_block) VALUES (2000000020, 2000000044);
+INSERT INTO hivemind_app._batch_queue (first_block, last_block) VALUES (2000000020, 2000000047);
 SELECT pg_temp.pp_prepare(3, 3, TRUE) AS parts \gset
 SELECT count(DISTINCT r.part) AS parts_used FROM hivemind_app._post_rows r \gset
+SELECT jsonb_object_agg(cs.author || '/' || cs.permlink, r.part) AS edited_parts
+FROM hivemind_app._post_rows r
+JOIN hivemind_app._comment_staging cs ON cs.seq_id = r.seq_id
+WHERE cs.permlink LIKE 'pp-t_' \gset
 SELECT array_agg(hivemind_app.apply_posts_partition(2000000020, p) ORDER BY p) AS applied
 FROM generate_series(0, 2) p \gset
 SELECT pg_temp.pp_finish();
@@ -303,7 +348,7 @@ SELECT pg_temp.pp_reset_sequences(:'sequences');
 -- in partitions, replayed after partition 1 committed
 SELECT pg_temp.pp_drop_foreign_keys();
 SELECT pg_temp.pp_load(2);
-INSERT INTO hivemind_app._batch_queue (first_block, last_block) VALUES (2000000020, 2000000044);
+INSERT INTO hivemind_app._batch_queue (first_block, last_block) VALUES (2000000020, 2000000047);
 SELECT pg_temp.pp_prepare(3, 3);
 SELECT hivemind_app.apply_posts_partition(2000000020, 1) AS first_applied \gset
 DO $$
@@ -329,7 +374,7 @@ SELECT pg_temp.pp_reset_sequences(:'sequences');
 -- in partitions, replayed after partitions 0 and 1 committed under an older version
 SELECT pg_temp.pp_drop_foreign_keys();
 SELECT pg_temp.pp_load(2);
-INSERT INTO hivemind_app._batch_queue (first_block, last_block) VALUES (2000000020, 2000000044);
+INSERT INTO hivemind_app._batch_queue (first_block, last_block) VALUES (2000000020, 2000000047);
 SELECT pg_temp.pp_prepare(3, 3);
 SELECT hivemind_app.apply_posts_partition(2000000020, p) FROM generate_series(0, 1) p;
 SELECT pg_temp.pp_as_older_version();
@@ -350,7 +395,7 @@ SELECT pg_temp.pp_reset_sequences(:'sequences');
 -- so what they committed stays, here as an older version would have left it
 SELECT pg_temp.pp_drop_foreign_keys();
 SELECT pg_temp.pp_load(2);
-INSERT INTO hivemind_app._batch_queue (first_block, last_block) VALUES (2000000020, 2000000044);
+INSERT INTO hivemind_app._batch_queue (first_block, last_block) VALUES (2000000020, 2000000047);
 SELECT pg_temp.pp_prepare(3, 3);
 SELECT hivemind_app.apply_posts_partition(2000000020, p) FROM generate_series(0, 2) p;
 SELECT pg_temp.pp_as_older_version();
@@ -367,7 +412,7 @@ SELECT pg_temp.pp_reset_sequences(:'sequences');
 -- in partitions, replayed after its pairs were looked up and before it was prepared
 SELECT pg_temp.pp_drop_foreign_keys();
 SELECT pg_temp.pp_load(2);
-INSERT INTO hivemind_app._batch_queue (first_block, last_block) VALUES (2000000020, 2000000044);
+INSERT INTO hivemind_app._batch_queue (first_block, last_block) VALUES (2000000020, 2000000047);
 SELECT hivemind_app.stage_posts_partitions(2000000020);
 SELECT hivemind_app.resolve_post_keys_partition(2000000020, p, 3) FROM generate_series(0, 2) p;
 SELECT pg_temp.pp_load(2);
@@ -382,7 +427,7 @@ SELECT pg_temp.pp_reset_sequences(:'sequences');
 -- in partitions, replayed after its ids were drawn and its pairs looked up, before it was prepared
 SELECT pg_temp.pp_drop_foreign_keys();
 SELECT pg_temp.pp_load(2);
-INSERT INTO hivemind_app._batch_queue (first_block, last_block) VALUES (2000000020, 2000000044);
+INSERT INTO hivemind_app._batch_queue (first_block, last_block) VALUES (2000000020, 2000000047);
 SELECT hivemind_app.stage_posts_partitions(2000000020);
 SELECT hivemind_app.draw_posts_partitions_ids(3, 2000000020);
 SELECT hivemind_app.resolve_post_keys_partition(2000000020, p, 3) FROM generate_series(0, 2) p;
@@ -399,7 +444,7 @@ SELECT set_config('pp.single', :'single', true), set_config('pp.partitioned', :'
   set_config('pp.installed', :'installed', true), set_config('pp.installed_parts', :'installed_parts', true),
   set_config('pp.self_references', :'self_references', true),
   set_config('pp.replayed', :'replayed', true), set_config('pp.parts', :'parts', true),
-  set_config('pp.parts_used', :'parts_used', true), set_config('pp.applied', :'applied', true),
+  set_config('pp.parts_used', :'parts_used', true), set_config('pp.edited_parts', :'edited_parts', true), set_config('pp.applied', :'applied', true),
   set_config('pp.first_applied', :'first_applied', true), set_config('pp.replay_parts', :'replay_parts', true),
   set_config('pp.replay_applied', :'replay_applied', true),
   set_config('pp.restarted', :'restarted', true), set_config('pp.restarted_parts', :'restarted_parts', true),
@@ -423,6 +468,9 @@ DECLARE
   _stale_applied INT[] := current_setting('pp.stale_applied')::INT[];
   _kept JSONB := current_setting('pp.kept')::JSONB;
   _one_by_one JSONB := current_setting('pp.one_by_one')::JSONB;
+  _edited_parts JSONB := current_setting('pp.edited_parts')::JSONB;
+  _run TEXT;
+  _edited JSONB;
   _posts JSONB;
   _key TEXT;
 BEGIN
@@ -475,6 +523,36 @@ BEGIN
            _posts->'pp-a/pp-p9#0'->'percent_hbd')
          = '[100, 200, 300, 10000, 400, 10000, 500]',
     format('pp-p7, pp-p8 and pp-p9 versions: %s', _posts);
+
+  -- the last of a post's edits sets its dates and its staged tags, whichever partition applies
+  -- it, and the last of its comment_options ops its payout options
+  ASSERT EXISTS (SELECT 1 FROM unnest(ARRAY['pp-c/pp-t3', 'pp-c/pp-t4', 'pp-c/pp-t5']) k
+                 WHERE _edited_parts->k IS DISTINCT FROM _edited_parts->'pp-b/pp-t1'),
+    format('pp-t3 to pp-t5 all fell in pp-t1''s partition: %s', _edited_parts);
+  FOREACH _run IN ARRAY ARRAY['single', 'partitioned'] LOOP
+    _edited := CASE _run WHEN 'single' THEN _single ELSE _partitioned END->'edited';
+    ASSERT _edited->'pp-b/pp-t1#0' = '{"created_at": "2016-06-03T00:00:36", "updated_at": "2016-06-03T00:02:21",
+             "active": "2016-06-03T00:02:21", "block_num": 2000000047, "block_num_created": 2000000012,
+             "max_accepted_payout": "1000000.000 HBD", "percent_hbd": 10000, "allow_votes": true,
+             "titles": ["title of pp-t1 r1", "title of pp-t1 r2", "title of pp-t1 r3"],
+             "tags": [[1, "pp-tag-r1", false], [1, "pp-cat", false], [2, "pp-tag-r3", false], [2, "pp-cat", false]]}',
+      format('%s, pp-t1, edited three times: %s', _run, _edited->'pp-b/pp-t1#0');
+    ASSERT _edited->'pp-a/pp-t2#0' = '{"created_at": "2016-06-03T00:00:36", "updated_at": "2016-06-03T00:00:36",
+             "active": "2016-06-03T00:00:36", "block_num": 2000000012, "block_num_created": 2000000012,
+             "max_accepted_payout": "7.000 HBD", "percent_hbd": 2000, "allow_votes": false,
+             "titles": null, "tags": null}',
+      format('%s, pp-t2, given comment_options twice: %s', _run, _edited->'pp-a/pp-t2#0');
+    FOREACH _key IN ARRAY ARRAY['pp-t3', 'pp-t4', 'pp-t5'] LOOP
+      ASSERT _edited->('pp-c/' || _key || '#0') = jsonb_build_object('created_at', '2016-06-03T00:02:15',
+               'updated_at', '2016-06-03T00:02:21', 'active', '2016-06-03T00:02:21', 'block_num', 2000000047,
+               'block_num_created', 2000000045, 'max_accepted_payout', '1000000.000 HBD', 'percent_hbd', 10000,
+               'allow_votes', true,
+               'titles', jsonb_build_array('title of ' || _key || ' r0', 'title of ' || _key || ' r1',
+                 'title of ' || _key || ' r2'),
+               'tags', '[[1, "pp-tag-r0", true], [1, "pp-cat", true], [2, "pp-tag-r2", false], [2, "pp-cat", false]]'::JSONB),
+        format('%s, %s, created and edited twice: %s', _run, _key, _edited->('pp-c/' || _key || '#0'));
+    END LOOP;
+  END LOOP;
 
   IF _installed IS DISTINCT FROM _single THEN
     RAISE EXCEPTION E'the posts phase in partitions, foreign keys as installed, differs from process_posts_from_staging:\n%', pg_temp.pp_diff(_installed, _single);
