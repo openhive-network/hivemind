@@ -31,6 +31,8 @@ CREATE TABLE IF NOT EXISTS hivemind_app._batch_queue (
 --                      (draw_posts_partitions_ids): its reserved post ids follow post_id_base and its
 --                      permlinks and categories have committed; post_parts is its number of
 --                      partitions, whose commits _batch_post_partitions records
+--   post_parts_version: posts_partitions_version() of the code that drew them; a replay by
+--                      other code redoes the partitions (prepare_posts_partitions)
 -- A row per in-flight batch: two while pipelined massive sync runs a batch's Stage B beside
 -- the next one's Stage A. The markers are read and set by the batch's first_block.
 ALTER TABLE hivemind_app._batch_queue
@@ -39,7 +41,8 @@ ALTER TABLE hivemind_app._batch_queue
     ADD COLUMN IF NOT EXISTS follows_applied BOOLEAN NOT NULL DEFAULT FALSE,
     ADD COLUMN IF NOT EXISTS stage_a_applied BOOLEAN NOT NULL DEFAULT FALSE,
     ADD COLUMN IF NOT EXISTS post_id_base INT,
-    ADD COLUMN IF NOT EXISTS post_parts INT;
+    ADD COLUMN IF NOT EXISTS post_parts INT,
+    ADD COLUMN IF NOT EXISTS post_parts_version INT;
 DO $$
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_attribute
@@ -2925,7 +2928,8 @@ $function$ LANGUAGE plpgsql VOLATILE;
 -- ids it reserved, without the permlink and category inserts, and looks the pairs up as if
 -- none of the batch's own posts existed: each has its reserved id, and committed partitions
 -- may have inserted it. Step 4 then applies only the partitions that did not commit
--- (_batch_post_partitions).
+-- (_batch_post_partitions), unless they committed under another split of the work between
+-- the partitions and step 5 (posts_partitions_version): then it applies them all again.
 CREATE OR REPLACE FUNCTION hivemind_app.stage_posts_partitions(_first_block INT)
 RETURNS VOID AS $function$
 BEGIN
@@ -2996,11 +3000,21 @@ BEGIN
 END
 $function$ LANGUAGE plpgsql VOLATILE;
 
+-- The split of the posts phase in partitions between apply_posts_partition and
+-- finish_posts_partitions. Bump it whenever work moves between them: a replay of a batch
+-- whose partitions committed under another value applies them all again
+-- (prepare_posts_partitions), as the finish would not do what those partitions left to it.
+CREATE OR REPLACE FUNCTION hivemind_app.posts_partitions_version()
+RETURNS INT AS $function$
+    SELECT 2;  -- 2: Steps 5b, 5c and 6 run in the partitions
+$function$ LANGUAGE sql IMMUTABLE;
+
 -- Step 2 of the posts phase in partitions (see stage_posts_partitions), on Stage A's connection
 -- beside the shares' lookups: reserves the batch's post ids and runs Step 3
 -- (insert_batch_permlinks_and_categories, as stage_comment_ops runs it on the same
--- _comment_staging), so both paths draw the same ids, and saves the base and the number of
--- partitions on the batch's _batch_queue row. Draws nothing for a batch whose base is saved.
+-- _comment_staging), so both paths draw the same ids, and saves the base, the number of
+-- partitions and posts_partitions_version() on the batch's _batch_queue row. Draws nothing for
+-- a batch whose base is saved.
 -- The lookups read no row it writes that changes what step 3 resolves: a permlink it inserts
 -- names no hive_posts row, and step 3 finds the id of one the lookups missed.
 CREATE OR REPLACE FUNCTION hivemind_app.draw_posts_partitions_ids(_parts INT, _first_block INT)
@@ -3035,14 +3049,19 @@ BEGIN
     PERFORM hivemind_app.insert_batch_permlinks_and_categories();
 
     UPDATE hivemind_app._batch_queue
-    SET post_id_base = _id_base, post_parts = _parts
+    SET post_id_base = _id_base, post_parts = _parts, post_parts_version = hivemind_app.posts_partitions_version()
     WHERE first_block = _first_block;
 END
 $function$ LANGUAGE plpgsql VOLATILE;
 
 -- Step 3 of the posts phase in partitions (see stage_posts_partitions), once every share of
 -- _post_keys and the batch's ids (draw_posts_partitions_ids) have committed; returns the
--- number of partitions step 4 applies.
+-- number of partitions step 4 applies. If another posts_partitions_version() drew the ids, the
+-- partitions that committed are undone for step 4 to apply them all again on the same ids:
+-- the posts they inserted (the batch's reserved ids) and their hive_replies rows are deleted
+-- with their _batch_post_partitions records. The edits they made to live rows need no undoing,
+-- as a partition sets them anew. The batch is not finished (posts_applied), so nothing else
+-- has read its posts.
 DROP FUNCTION IF EXISTS hivemind_app.prepare_posts_partitions(INT, INT, INT);
 CREATE OR REPLACE FUNCTION hivemind_app.prepare_posts_partitions(
     _community_support_start_block INT,
@@ -3055,9 +3074,11 @@ DECLARE
     __community_type_council CONSTANT SMALLINT := 3;
     _id_base INT;
     _parts INT;
+    _version INT;
     _comment_rows INT;
+    _committed INT;
 BEGIN
-    SELECT bq.post_id_base, bq.post_parts INTO _id_base, _parts
+    SELECT bq.post_id_base, bq.post_parts, bq.post_parts_version INTO _id_base, _parts, _version
     FROM hivemind_app._batch_queue bq
     WHERE bq.first_block = _first_block;
     IF _id_base IS NULL THEN
@@ -3209,6 +3230,23 @@ BEGIN
     -- read by the partitions and finish_posts_partitions (see _comment_staging's ANALYZE)
     IF _comment_rows >= hivemind_app.staging_analyze_min_rows() THEN
         ANALYZE hivemind_app._post_rows (seq_id, part, is_new_post, author_id, permlink_id);
+    END IF;
+
+    IF _version IS DISTINCT FROM hivemind_app.posts_partitions_version() THEN
+        -- the rows the partitions inserted, which _post_rows names again on the same ids
+        DELETE FROM hivemind_app.hive_replies hr
+        USING hivemind_app._post_rows r
+        WHERE r.is_new_post AND r.depth > 0
+          AND hr.parent_author_id = r.parent_author_id AND hr.post_id = r.id;
+        DELETE FROM hivemind_app.hive_posts hp
+        WHERE hp.id BETWEEN _id_base + 1 AND _id_base + _comment_rows;
+        DELETE FROM hivemind_app._batch_post_partitions bpp WHERE bpp.first_block = _first_block;
+        GET DIAGNOSTICS _committed = ROW_COUNT;
+        UPDATE hivemind_app._batch_queue
+        SET post_parts_version = hivemind_app.posts_partitions_version()
+        WHERE first_block = _first_block;
+        RAISE NOTICE 'the posts phase of the batch starting at block % was prepared by posts partitions version %, not %: its % committed partitions are applied again',
+            _first_block, COALESCE(_version::TEXT, 'unknown'), hivemind_app.posts_partitions_version(), _committed;
     END IF;
 
     RETURN _parts;
