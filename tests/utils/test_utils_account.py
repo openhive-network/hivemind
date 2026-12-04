@@ -51,6 +51,12 @@ def test_invalid_account() -> None:
     assert safe_profile['name'] == 'NameIsTooBigByOneChar' + 'x' * 26 + '...'
     assert safe_profile['about'] == ''
     assert safe_profile['location'] == ''
-    assert safe_profile['website'] == 'http://davincilife.com/'  # TODO: should normalize to https?
+    assert safe_profile['website'] == 'https://davincilife.com/'
     assert safe_profile['cover_image'] == ''
     assert safe_profile['profile_image'] == ''
+
+
+def test_empty_website_stays_empty() -> None:
+    account = {'name': 'foo', 'posting_json_metadata': json.dumps({'profile': {'website': '', 'version': 2}})}
+
+    assert safe_profile_metadata(account)['website'] == ''
