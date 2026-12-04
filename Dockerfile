@@ -14,7 +14,6 @@ FROM --platform=$BUILDPLATFORM python:3.14-slim-bookworm as runtime-build
 
 ARG TARGETPLATFORM
 ARG BUILDPLATFORM
-ARG COMMON_CI_REF=develop
 ARG PIP_INDEX_URL
 ARG PIP_TRUSTED_HOST
 
@@ -24,12 +23,8 @@ ENV PIP_TRUSTED_HOST=${PIP_TRUSTED_HOST}
 ENV TARGETPLATFORM=${TARGETPLATFORM}
 ENV BUILDPLATFORM=${BUILDPLATFORM}
 
-# Fetch HAF setup script from common-ci-configuration (no submodule needed)
-ADD https://gitlab.syncad.com/hive/common-ci-configuration/-/raw/${COMMON_CI_REF}/haf-app-tools/scripts/setup_ubuntu.sh /root/setup_os.sh
-
 RUN <<EOF
   set -e
-  chmod +x /root/setup_os.sh
 
   # Install auto-apt-proxy for automatic apt caching proxy detection (safe no-op when no proxy available)
   apt update && apt install -y --no-install-recommends auto-apt-proxy && rm -rf /var/lib/apt/lists/*
@@ -49,7 +44,12 @@ RUN <<EOF
 
   DEBIAN_FRONTEND=noniteractive apt-get clean && rm -rf /var/lib/apt/lists/*
 
-  /root/setup_os.sh --haf-admin-account="haf_admin"
+  # The haf_admin account common-ci-configuration's setup_ubuntu.sh --haf-admin-account used to create (the
+  # script is gone from there; HAF's own copy now ignores the option). It needs sudo to write PostgreSQL's
+  # root-owned extension directory.
+  useradd -ms /bin/bash -c "HAF admin account" -u 4000 -U "haf_admin" --groups users
+  echo "haf_admin ALL=(ALL) NOPASSWD:ALL" >> /etc/sudoers
+  chown -R haf_admin:users /home/haf_admin
   # This user needs UID of 1000 to be able to save logs to cache when run in CI
   useradd -ms /bin/bash -c "Hivemind service account" -u 1000 "hivemind" --groups users
   # Grant hivemind sudo access for CI operations (e.g., relaxing pgdata permissions for caching)
