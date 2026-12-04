@@ -3,10 +3,14 @@
 # Use scripts/ci/build_ci_base_image.sh to build a new version of the CI base image. It must be properly tagged and pushed to the container registry.
 
 ARG POSTGREST_VERSION=409108966606eba9e8f270c76dfb929cae65dba3
+# The image the `runtime` stage is: by default built here (runtime-build), as scripts/ci/build_ci_base_image.sh
+# does once per tag. CI passes that prebuilt image as the `runtime` build context instead; a build that cannot
+# pass a context (AIDEV's publish) names it here.
+ARG RUNTIME_IMAGE=runtime-build
 
 FROM registry.gitlab.syncad.com/hive/common-ci-configuration/postgrest:${POSTGREST_VERSION} AS pure_postgrest
 
-FROM --platform=$BUILDPLATFORM python:3.14-slim-bookworm as runtime
+FROM --platform=$BUILDPLATFORM python:3.14-slim-bookworm as runtime-build
 
 ARG TARGETPLATFORM
 ARG BUILDPLATFORM
@@ -55,6 +59,8 @@ EOF
 COPY --chmod=755 --from=pure_postgrest /bin/postgrest /usr/local/bin
 
 SHELL ["/bin/bash", "-c"] 
+
+FROM ${RUNTIME_IMAGE} AS runtime
 
 FROM runtime AS ci-base-image
 

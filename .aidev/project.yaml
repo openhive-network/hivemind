@@ -693,6 +693,81 @@ performance:
       - docker/rewriter_entrypoint.sh
       - Dockerfile.rewriter
 
+# The images every promote to aidev/integration publishes as <repository>:<8-char sha>, the tag
+# `aidev stack rebuild` and the perf runs resolve (aidev docs/operations/project-release.md,
+# "Publishing"): the two scripts/ci-helpers/build_instance.sh builds, in the repositories CI pushes
+# to. CI's image jobs stay until a promote has published through here.
+#
+# Each image is built from a `git archive` export with the submodules filled in, so there is no
+# .git: scripts/ci/build.sh takes the hafah and reputation_tracker commits from .aidev-submodules,
+# and versioningit (scripts/versioningit_vcs.py) gives the package CI's version, 2.0.0dev1.
+#
+# A promote that changes none of an image's `inputs` re-tags the previous digest instead of
+# building. The inputs are what the Dockerfile copies into the final stage, and what builds it:
+# - instance: the package (hive, setup.cfg, pyproject.toml; README.md and LICENSE are its long
+#   description), scripts (copied whole, build.sh and the versioningit step among them), the
+#   entrypoint and healthcheck, the mock data and the two app submodules. .dockerignore keeps
+#   what no input names (.aidev, docs, tests, .gitlab-ci.yml) out of the build context.
+# - rewriter: the three files Dockerfile.rewriter copies.
+# Not covered: the common-ci-configuration scripts the Dockerfile ADDs from its develop branch and
+# the base images, which a reused image keeps at the versions it was built with.
+#
+# Since the instance image may carry another commit's build, the publish stamps the commit it
+# publishes into HIVEMIND_GIT_REVISION / HIVEMIND_GIT_DATE (the committer date), which hive/version.py
+# prefers over _version.py, so /version, hive_state and the runtime-code check name it.
+#
+# The `runtime` stage is CI's prebuilt image (RUNTIME_IMAGE; CI passes it with --build-context, which
+# a publish cannot), the CI_IMAGE_TAG of scripts/ci-helpers/build_instance.sh: rebuilding it from the
+# Dockerfile no longer works (common-ci-configuration's develop dropped setup_ubuntu.sh). Move it
+# with that tag. API_VERSION is what CI's `git describe --tags` gives after scripts/ci/fix_ci_tag.sh.
+# Unlike CI, the per-commit labels (build time, commit date, log message, committer) keep their
+# defaults: a per-commit build arg would rebuild the image on every commit.
+publish:
+  images:
+    - name: hivemind
+      repository: registry.gitlab.syncad.com/hive/hivemind
+      dockerfile: Dockerfile
+      context: .
+      target: instance
+      build_args: [PIP_INDEX_URL, PIP_TRUSTED_HOST]
+      args:
+        RUNTIME_IMAGE: registry.gitlab.syncad.com/hive/hivemind/runtime:python-3.14-slim-1
+        API_VERSION: v2.0.0dev1
+        GIT_CURRENT_BRANCH: ${AIDEV_COMMIT_BRANCH}
+      inputs:
+        - hive
+        - setup.cfg
+        - pyproject.toml
+        - README.md
+        - LICENSE
+        - .dockerignore
+        - scripts
+        - docker/docker_entrypoint.sh
+        - docker/block-processing-healthcheck.sh
+        - mock_data/block_data
+        - mock_data/vops_data
+        - hafah
+        - reputation_tracker
+      stamp_env:
+        HIVEMIND_GIT_REVISION: ${AIDEV_COMMIT_SHA}
+        HIVEMIND_GIT_DATE: ${AIDEV_COMMIT_DATE}
+    - name: postgrest-rewriter
+      repository: registry.gitlab.syncad.com/hive/hivemind/postgrest-rewriter
+      dockerfile: Dockerfile.rewriter
+      context: .
+      args:
+        API_VERSION: v2.0.0dev1
+        GIT_CURRENT_BRANCH: ${AIDEV_COMMIT_BRANCH}
+      inputs:
+        - .dockerignore
+        - docker/hivemind_nginx.conf.template
+        - rewrite_rules.conf
+        - docker/rewriter_entrypoint.sh
+  # Not `latest`, which CI moves on develop. No `stable`: AIDEV releases nothing here (`branches`).
+  channels:
+    integration: aidev-integration
+  credentials: hive-registry
+
 # Commit trailers AIDEV asks the implementing agent to declare (aidev#15385).
 # `Hivemind-Sync` tells CI's detect_changes whether the commit needs a full sync;
 # scripts/ci/sync_decision.sh applies it behind path guards.
