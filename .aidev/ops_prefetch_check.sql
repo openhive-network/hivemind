@@ -16,7 +16,11 @@
 --     the stage covers the range, and reads hafd.operations, as without the stage, when it
 --     covers only part of the range or leaves out an operation type hivemind stages. The
 --     part before it runs on the test stack's HAF, without the stage (or, on a HAF with
---     haf#561, with no chunk staged).
+--     haf#561, with no chunk staged);
+--   - reports the source it read (prefetch_ops_staging_with_source), and why the stage was
+--     not read, as the stage's chunk registry (here a stub of hafd.operation_stage_chunks)
+--     shows it: a chunk past HAF's consistent block, a registry row that does not vouch for
+--     its chunk, a vouched chunk the attach did not take, or a type the stage leaves out.
 -- Needs an empty HAF (no blocks), as .aidev/test-stack.compose.yml starts it.
 --   psql -X -v ON_ERROR_STOP=1 -f .aidev/ops_prefetch_check.sql
 \set QUIET on
@@ -156,8 +160,13 @@ $$;
 
 CREATE TEMP TABLE prefetched_from_haf AS SELECT * FROM hivemind_app._ops_staging_next WHERE FALSE;
 DO $$
+DECLARE
+    __prefetch RECORD;
 BEGIN
-    PERFORM hivemind_app.prefetch_ops_staging( 11, 40 );
+    SELECT * INTO __prefetch FROM hivemind_app.prefetch_ops_staging_with_source( 11, 40 );
+    ASSERT __prefetch.loaded_last = 25 AND __prefetch.source = 'operations' AND __prefetch.reason IS NOT NULL
+       AND __prefetch.rows_loaded = ( SELECT count(*) FROM hivemind_app._ops_staging_next ),
+        format( 'the prefetch of 11..40 without a staged chunk reported %s', __prefetch );
     INSERT INTO prefetched_from_haf SELECT * FROM hivemind_app._ops_staging_next;
     -- (FALSE without haf#561; on a HAF with it, the context joins its stage)
     PERFORM hivemind_app.join_operation_stage( 11 );
@@ -210,6 +219,26 @@ END;
 $BODY$;
 GRANT EXECUTE ON FUNCTION hive.operation_stage_op_types(), hive.app_attach_staged_operations( hafd.context_name, INTEGER, INTEGER ) TO hivemind;
 
+-- haf#561's registry of staged chunks, of 10,000 blocks each; empty
+CREATE UNLOGGED TABLE IF NOT EXISTS hafd.operation_stage_chunks (
+    first_block INTEGER NOT NULL PRIMARY KEY,
+    last_block INTEGER NOT NULL,
+    chunk_table TEXT NOT NULL,
+    row_count BIGINT NOT NULL,
+    bytes BIGINT NOT NULL,
+    filenode OID NOT NULL,
+    loaded_at TIMESTAMP WITHOUT TIME ZONE NOT NULL DEFAULT now()
+);
+GRANT SELECT, INSERT, UPDATE ON hafd.operation_stage_chunks TO hivemind;
+CREATE OR REPLACE FUNCTION hive.operation_stage_chunk_of( _block_num INTEGER )
+    RETURNS INTEGER
+    LANGUAGE sql
+    IMMUTABLE
+AS $BODY$
+    SELECT ( GREATEST( _block_num - 1, 0 ) / 10000 ) * 10000 + 1
+$BODY$;
+GRANT EXECUTE ON FUNCTION hive.operation_stage_chunk_of( INTEGER ) TO hivemind;
+
 SET LOCAL ROLE hivemind;
 
 CREATE FUNCTION pg_temp.operations_scans() RETURNS BIGINT LANGUAGE sql VOLATILE AS $BODY$
@@ -221,6 +250,7 @@ DO $$
 DECLARE
     __scans BIGINT;
     __loaded_last INT;
+    __prefetch RECORD;
 BEGIN
     ASSERT hivemind_app.join_operation_stage( 11 ), 'join_operation_stage did not find the stage';
     ASSERT ( SELECT array_agg( format( '%s %s..%s', context, first_block, last_block ) ) FROM hafd.ops_check_attach_calls )
@@ -259,6 +289,31 @@ BEGIN
        AND NOT EXISTS ( SELECT * FROM prefetched_from_haf EXCEPT ALL SELECT * FROM hivemind_app._ops_staging_next ),
         'the prefetch of a range the stage covers in part differs from the one without the stage';
 
+    -- the source each prefetch reports, and why it did not read the stage
+    SELECT * INTO __prefetch FROM hivemind_app.prefetch_ops_staging_with_source( 11, 20 );
+    ASSERT __prefetch.loaded_last = 20 AND __prefetch.source = 'stage' AND __prefetch.reason IS NULL
+       AND __prefetch.rows_loaded = ( SELECT count(*) FROM loaded ) AND __prefetch.insert_seconds >= 0,
+        format( 'the prefetch of 11..20 from the stage reported %s', __prefetch );
+    SELECT * INTO __prefetch FROM hivemind_app.prefetch_ops_staging_with_source( 11, 40 );
+    ASSERT __prefetch.loaded_last = 25 AND __prefetch.source = 'operations' AND __prefetch.reason = 'past_head'
+       AND __prefetch.rows_loaded = ( SELECT count(*) FROM prefetched_from_haf ),
+        format( 'the prefetch of 11..40, in a chunk ending past the consistent block, reported %s', __prefetch );
+    INSERT INTO hafd.operation_stage_chunks ( first_block, last_block, chunk_table, row_count, bytes, filenode )
+    VALUES ( 1, 10000, 'hafd.ops_check_stage', ( SELECT count(*) FROM hafd.ops_check_stage ),
+             pg_table_size( 'hafd.ops_check_stage' ), 0 );
+    SELECT * INTO __prefetch FROM hivemind_app.prefetch_ops_staging_with_source( 11, 40 );
+    ASSERT __prefetch.source = 'operations' AND __prefetch.reason = 'chunk_mismatch'
+       AND __prefetch.detail = 'chunk 1..10000; staged 1..10000 in 1 chunks, consistent block 25',
+        format( 'the prefetch past a chunk of another filenode reported %s', __prefetch );
+    UPDATE hafd.operation_stage_chunks SET filenode = pg_relation_filenode( 'hafd.ops_check_stage' );
+    SELECT * INTO __prefetch FROM hivemind_app.prefetch_ops_staging_with_source( 11, 40 );
+    ASSERT __prefetch.source = 'operations' AND __prefetch.reason = 'chunk_locked',
+        format( 'the prefetch past a vouched chunk the attach did not take reported %s', __prefetch );
+    SELECT * INTO __prefetch FROM hivemind_app.prefetch_ops_staging_with_source( 11, 20 );
+    ASSERT __prefetch.source = 'stage'
+       AND __prefetch.detail = format( 'chunks 1..10000, %s rows', ( SELECT count(*) FROM hafd.ops_check_stage ) ),
+        format( 'the prefetch from the stage reported %s', __prefetch );
+
     -- the stage leaves out a type hivemind stages
     DELETE FROM hafd.ops_check_stage_types WHERE id = 51;
     __scans := pg_temp.operations_scans();
@@ -267,6 +322,9 @@ BEGIN
     ASSERT NOT EXISTS ( SELECT * FROM hivemind_app._ops_staging_next EXCEPT ALL SELECT * FROM loaded )
        AND NOT EXISTS ( SELECT * FROM loaded EXCEPT ALL SELECT * FROM hivemind_app._ops_staging_next ),
         'the prefetch past a stage that leaves out a type differs from what load_ops_staging(11, 20) stages';
+    SELECT * INTO __prefetch FROM hivemind_app.prefetch_ops_staging_with_source( 11, 20 );
+    ASSERT __prefetch.source = 'operations' AND __prefetch.reason = 'op_types' AND __prefetch.detail = 'types {51} not staged',
+        format( 'the prefetch past a stage that leaves out author_reward_operation reported %s', __prefetch );
 END
 $$;
 

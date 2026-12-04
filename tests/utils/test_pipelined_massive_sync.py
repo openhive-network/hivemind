@@ -440,7 +440,7 @@ def test_a_stage_b_run_alone_applies_the_deferred_payouts_first(monkeypatch: pyt
         if 'apply_deferred_payouts' in sql:
             events.append('apply_deferred')
             return 0
-        return 4510000 if 'prefetch_ops_staging' in sql else True
+        return True
 
     def stage_b(*args: Any, defer_locked_payouts: bool = False) -> dict[str, float]:
         assert not defer_locked_payouts, 'nothing runs beside it, so nothing is deferred'
@@ -448,7 +448,9 @@ def test_a_stage_b_run_alone_applies_the_deferred_payouts_first(monkeypatch: pyt
         return {}
 
     db.query_one.side_effect = query_one
-    db.query_all.return_value = []
+    db.query_all.side_effect = lambda sql: (
+        [(4510000, 'operations', 'no_stage', None, 0, 0.0)] if 'prefetch_ops_staging_with_source' in sql else []
+    )
     monkeypatch.setattr(DbAdapterHolder, '_block_processing_thread_sync_db', db)
     monkeypatch.setattr(Blocks, '_handoff_tables', False)
     monkeypatch.setattr(Blocks, '_run_stage_a', lambda *args: ([], True, None))

@@ -28,7 +28,7 @@ from hive.indexer.notification_cache import (
     VoteNotificationCache,
 )
 from hive.indexer.notify import Notify
-from hive.indexer.ops_prefetch import OpsPrefetch, raise_work_mem_locally
+from hive.indexer.ops_prefetch import OpsPrefetch, prefetch_ops, raise_work_mem_locally
 from hive.indexer.payouts import Payouts
 from hive.indexer.post_data_cache import PostDataCache
 from hive.indexer.posts import PostPartitions, Posts
@@ -501,7 +501,7 @@ class Blocks:
         db.query_no_return("START TRANSACTION")
         try:
             raise_work_mem_locally(db, cls._prefetch_work_mem)
-            loaded = db.query_one(f"SELECT {SCHEMA_NAME}.prefetch_ops_staging({first_block:d}, {last_block:d})")
+            loaded = prefetch_ops(db, first_block, last_block).loaded_last
             if loaded != last_block:
                 raise RuntimeError(
                     f"Cannot replay Stage B of blocks {first_block}-{last_block}: "

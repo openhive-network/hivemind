@@ -754,6 +754,94 @@ BEGIN
 END
 $function$ LANGUAGE plpgsql VOLATILE;
 
+-- Why staged_operations(_first_block, _last_block, _op_types) returned NULL, as HAF's
+-- registry of the stage shows it just after; it may have changed since (a chunk loaded or
+-- dropped meanwhile reads as chunk_locked). reason is one of
+--   no_stage          HAF has no shared operation stage
+--   op_types          the stage leaves out types hivemind stages (detail names them)
+--   no_registry       HAF keeps no registry of staged chunks (hafd.operation_stage_chunks)
+--   not_consumer      hivemind_app is not a consumer: never attached, or in its live stage
+--   past_head         a chunk of the range ends past HAF's consistent block, which a chunk never does
+--   chunk_not_loaded  a chunk of the range is not staged, and none from it on is: the stager is behind,
+--                     idle (hived not in its massive sync), or ignores hivemind_app over its byte cap
+--   chunk_released    a chunk of the range is not staged, though a later one is: dropped, or skipped
+--   chunk_mismatch    a staged chunk's filenode or emptiness does not match its registry row
+--   chunk_locked      every chunk is staged and vouched for: the attach could not lock one (its drop)
+-- detail names the chunk and the staged chunks, and HAF's consistent block.
+CREATE OR REPLACE FUNCTION hivemind_app.operation_stage_miss(
+    _first_block INT,
+    _last_block INT,
+    _op_types SMALLINT[],
+    OUT reason TEXT,
+    OUT detail TEXT
+) AS $function$
+DECLARE
+    _head INT;
+    _staged TEXT;
+    _chunk RECORD;
+BEGIN
+    -- apart, as an expression naming a function or table HAF does not have fails to parse
+    IF to_regprocedure('hive.app_attach_staged_operations(hafd.context_name, integer, integer)') IS NULL
+       OR to_regprocedure('hive.operation_stage_op_types()') IS NULL THEN
+        reason := 'no_stage';
+        RETURN;
+    END IF;
+    IF NOT hive.operation_stage_op_types() @> _op_types THEN
+        reason := 'op_types';
+        SELECT format('types %s not staged', array_agg(t ORDER BY t)) INTO detail
+        FROM unnest(_op_types) t
+        WHERE t <> ALL(hive.operation_stage_op_types());
+        RETURN;
+    END IF;
+    IF to_regclass('hafd.operation_stage_chunks') IS NULL
+       OR to_regprocedure('hive.operation_stage_chunk_of(integer)') IS NULL THEN
+        reason := 'no_registry';
+        RETURN;
+    END IF;
+
+    SELECT COALESCE(MAX(hs.consistent_block), 0) INTO _head FROM hafd.hive_state hs;
+    SELECT CASE WHEN COUNT(*) = 0 THEN 'none staged'
+                ELSE format('staged %s..%s in %s chunks', MIN(sc.first_block), MAX(sc.last_block), COUNT(*))
+           END
+    INTO _staged
+    FROM hafd.operation_stage_chunks sc;
+    detail := format('%s, consistent block %s', _staged, _head);
+
+    IF to_regprocedure('hive.operation_stage_consumer_contexts()') IS NOT NULL THEN
+        IF NOT EXISTS (SELECT 1 FROM hive.operation_stage_consumer_contexts() c WHERE c.name = 'hivemind_app') THEN
+            reason := 'not_consumer';
+            RETURN;
+        END IF;
+    END IF;
+
+    FOR _chunk IN
+        SELECT k AS first_block, k + 9999 AS last_block, sc.chunk_table, sc.filenode, sc.row_count,
+               EXISTS (SELECT 1 FROM hafd.operation_stage_chunks later WHERE later.first_block > k) AS later_staged
+        FROM generate_series(hive.operation_stage_chunk_of(_first_block), _last_block, 10000) k
+        LEFT JOIN hafd.operation_stage_chunks sc ON sc.first_block = k
+        ORDER BY k
+    LOOP
+        IF _chunk.chunk_table IS NULL THEN
+            reason := CASE
+                WHEN _chunk.last_block > _head THEN 'past_head'
+                WHEN _chunk.later_staged THEN 'chunk_released'
+                ELSE 'chunk_not_loaded'
+            END;
+            detail := format('chunk %s..%s; %s', _chunk.first_block, _chunk.last_block, detail);
+            RETURN;
+        END IF;
+        IF to_regclass(_chunk.chunk_table) IS NULL
+           OR _chunk.filenode IS DISTINCT FROM pg_relation_filenode(to_regclass(_chunk.chunk_table))
+           OR (_chunk.row_count > 0 AND pg_relation_size(to_regclass(_chunk.chunk_table)) = 0) THEN
+            reason := 'chunk_mismatch';
+            detail := format('chunk %s..%s; %s', _chunk.first_block, _chunk.last_block, detail);
+            RETURN;
+        END IF;
+    END LOOP;
+    reason := 'chunk_locked';
+END
+$function$ LANGUAGE plpgsql VOLATILE;
+
 -- Makes hivemind_app a consumer of HAF's shared operation stage from _next_block on, so that
 -- HAF stages the blocks the massive sync's prefetch reads next. Returns whether HAF has the
 -- stage. To be called before the first prefetch, in a transaction of its own, so that the
@@ -795,26 +883,40 @@ $function$ LANGUAGE plpgsql VOLATILE;
 -- The rows come from HAF's shared operation stage (staged_operations) when it holds the
 -- whole range, else from hafd.operations, never from both; the block dates come from
 -- hafd.blocks either way.
-CREATE OR REPLACE FUNCTION hivemind_app.prefetch_ops_staging(
+--
+-- Besides the last block loaded (NULL when none is, and then no source), it returns where
+-- the rows came from: source 'stage' or 'operations', reason why the stage was not read
+-- (operation_stage_miss) and its detail, the rows loaded and how long their INSERT took.
+CREATE OR REPLACE FUNCTION hivemind_app.prefetch_ops_staging_with_source(
     _first_block INT,
-    _last_block INT
-) RETURNS INT AS $function$
+    _last_block INT,
+    OUT loaded_last INT,
+    OUT source TEXT,
+    OUT reason TEXT,
+    OUT detail TEXT,
+    OUT rows_loaded BIGINT,
+    OUT insert_seconds DOUBLE PRECISION
+) AS $function$
 DECLARE
     _loaded_last INT := LEAST(_last_block, hive.app_get_irreversible_block());
     -- the operation types load_ops_staging stages
     _op_types CONSTANT SMALLINT[] := '{0,1,9,10,14,17,18,19,23,30,41,43,51,53,61,72,73}';
     _stage REGCLASS;
+    _insert_start TIMESTAMPTZ;
 BEGIN
     TRUNCATE hivemind_app._ops_staging_next;
     IF _loaded_last < _first_block THEN
-        RETURN NULL;
+        RETURN;
     END IF;
+    loaded_last := _loaded_last;
 
     DROP INDEX hivemind_app._ops_staging_next_op_type_id_idx;
     DROP INDEX hivemind_app._ops_staging_next_block_num_id_idx;
 
     _stage := hivemind_app.staged_operations(_first_block, _loaded_last, _op_types);
+    _insert_start := clock_timestamp();
     IF _stage IS NOT NULL THEN
+        source := 'stage';
         -- The query below, on the stage's copy of hafd.operations
         EXECUTE format($query$
             INSERT INTO hivemind_app._ops_staging_next (id, block_num, block_date, op_type_id, val)
@@ -841,7 +943,18 @@ BEGIN
                 ))
             ORDER BY so.id
         $query$, _stage) USING _first_block, _loaded_last, _op_types;
+        GET DIAGNOSTICS rows_loaded = ROW_COUNT;
+        insert_seconds := EXTRACT(EPOCH FROM clock_timestamp() - _insert_start);
+        -- what the stage's view scans: its chunks whole, as they have no index
+        IF to_regclass('hafd.operation_stage_chunks') IS NOT NULL THEN
+            SELECT format('chunks %s..%s, %s rows', MIN(sc.first_block), MAX(sc.last_block), SUM(sc.row_count))
+            INTO detail
+            FROM hafd.operation_stage_chunks sc
+            WHERE sc.last_block >= _first_block AND sc.first_block <= _loaded_last
+            HAVING COUNT(*) > 0;
+        END IF;
     ELSE
+        source := 'operations';
         -- The query of load_ops_staging, on the tables behind blocks_view and operations_view,
         -- one block at a time. Sorting the whole batch by id held every row's body in one
         -- sort, which spilled to temporary files at any work_mem a batch could outgrow; the
@@ -877,6 +990,10 @@ BEGIN
         WHERE bd.num BETWEEN _first_block AND _loaded_last
         -- id order, the order load_ops_staging_from_prefetch inserts in, for take_prefetched_ops_staging
         ORDER BY bd.num, o.id;
+        GET DIAGNOSTICS rows_loaded = ROW_COUNT;
+        insert_seconds := EXTRACT(EPOCH FROM clock_timestamp() - _insert_start);
+        SELECT m.reason, m.detail INTO reason, detail
+        FROM hivemind_app.operation_stage_miss(_first_block, _loaded_last, _op_types) m;
     END IF;
 
     CREATE INDEX _ops_staging_next_op_type_id_idx ON hivemind_app._ops_staging_next (op_type_id);
@@ -884,10 +1001,16 @@ BEGIN
 
     -- What load_ops_staging analyzes, done here, off the batch's own load
     ANALYZE hivemind_app._ops_staging_next (op_type_id, block_num);
-
-    RETURN _loaded_last;
 END
 $function$ LANGUAGE plpgsql VOLATILE;
+
+-- prefetch_ops_staging_with_source's last block loaded alone.
+CREATE OR REPLACE FUNCTION hivemind_app.prefetch_ops_staging(
+    _first_block INT,
+    _last_block INT
+) RETURNS INT AS $function$
+    SELECT p.loaded_last FROM hivemind_app.prefetch_ops_staging_with_source(_first_block, _last_block) p
+$function$ LANGUAGE sql VOLATILE;
 
 -- load_ops_staging(_first_block, _last_block) from the rows prefetch_ops_staging loaded,
 -- which must cover the range.
