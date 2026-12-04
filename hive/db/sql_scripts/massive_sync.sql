@@ -2422,11 +2422,36 @@ BEGIN
 END
 $function$ LANGUAGE plpgsql VOLATILE;
 
+-- The hive_posts values a comment_options op (type 19) sets, from its body.
+CREATE OR REPLACE FUNCTION hivemind_app.comment_options_values(_val JSONB)
+RETURNS TABLE (
+    max_accepted_payout TEXT,
+    percent_hbd INT,
+    allow_votes BOOLEAN,
+    allow_curation_rewards BOOLEAN,
+    beneficiaries JSONB
+) AS $function$
+    SELECT
+        COALESCE(hivemind_app.legacy_amount(_val->'max_accepted_payout'), '1000000.000 HBD'),
+        COALESCE((_val->>'percent_hbd')::INT, 10000),
+        COALESCE((_val->>'allow_votes')::BOOLEAN, TRUE),
+        COALESCE((_val->>'allow_curation_rewards')::BOOLEAN, TRUE),
+        COALESCE(
+            (SELECT elem->'value'->'beneficiaries'
+             FROM jsonb_array_elements(_val->'extensions') elem
+             WHERE elem->>'type' = 'comment_payout_beneficiaries'
+             LIMIT 1),
+            '[]'::jsonb
+        );
+$function$ LANGUAGE sql IMMUTABLE;
+
 -- The last comment_options op (type 19) of each author/permlink pair of the batch, as Step 6
 -- applies it. DISTINCT ON keeps only the last op per (author, permlink) when the same
 -- post has multiple comment_options in one batch (e.g. post created with
 -- beneficiaries then edited clearing them). Without this, PostgreSQL's
 -- UPDATE FROM would non-deterministically pick any matching row.
+-- Leaves out the ops from a pair's replay_from on: Step 7b applies them in chain order, to
+-- the version of the post live at each (Step 6 would put them on the one the replay deletes).
 CREATE OR REPLACE FUNCTION hivemind_app.batch_comment_options()
 RETURNS TABLE (
     author TEXT,
@@ -2440,19 +2465,19 @@ RETURNS TABLE (
     SELECT DISTINCT ON (s.val->>'author', s.val->>'permlink')
         s.val->>'author',
         s.val->>'permlink',
-        COALESCE(hivemind_app.legacy_amount(s.val->'max_accepted_payout'), '1000000.000 HBD'),
-        COALESCE((s.val->>'percent_hbd')::INT, 10000),
-        COALESCE((s.val->>'allow_votes')::BOOLEAN, TRUE),
-        COALESCE((s.val->>'allow_curation_rewards')::BOOLEAN, TRUE),
-        COALESCE(
-            (SELECT elem->'value'->'beneficiaries'
-             FROM jsonb_array_elements(s.val->'extensions') elem
-             WHERE elem->>'type' = 'comment_payout_beneficiaries'
-             LIMIT 1),
-            '[]'::jsonb
-        )
+        co.max_accepted_payout,
+        co.percent_hbd,
+        co.allow_votes,
+        co.allow_curation_rewards,
+        co.beneficiaries
     FROM hivemind_app._ops_staging s
+    CROSS JOIN LATERAL hivemind_app.comment_options_values(s.val) co
     WHERE s.op_type_id = 19
+      AND NOT EXISTS (
+          SELECT 1 FROM hivemind_app._replay_pairs rp
+          WHERE rp.author = s.val->>'author' AND rp.permlink = s.val->>'permlink'
+            AND s.id >= rp.replay_from
+      )
     ORDER BY s.val->>'author', s.val->>'permlink', s.id DESC;
 $function$ LANGUAGE sql STABLE;
 
@@ -2591,7 +2616,8 @@ BEGIN
     -- a new post_id (so old votes don't carry over). We replicate this by:
     --   (a) simple deletes: no op of the pair is replayed → just delete as before
     --   (b) replayed ops (Step 2b): iterate them in chain order, alternating
-    --       delete_hive_post and INSERT of new rows
+    --       delete_hive_post and INSERT of new rows, with the pairs' comment_options ops
+    --       from replay_from on (which Step 6 leaves out) applied to the row live at each
 
     -- Every deleted version goes to _deleted_posts: Stage B removes its reblogs and feed
     -- cache rows (process_reblogs_from_staging) and its post tags
@@ -2643,7 +2669,7 @@ BEGIN
     -- (b) Replayed ops in chain order, across pairs: each comment op resolves its
     -- parent as it is at that op. A create of a pair with no live row inserts a new
     -- row with a fresh post_id; an edit updates the live one. Each op's result row
-    -- carries the row it was applied to.
+    -- carries the row it was applied to. A comment_options op updates the live row.
     IF array_length(_delete_create_pairs, 1) > 0 THEN
         FOR _rec IN
             SELECT cs.staging_id, cs.seq_id, 1 AS op_type_id, cs.author, cs.permlink,
@@ -2660,9 +2686,29 @@ BEGIN
                 ON rp.author = s.val->>'author' AND rp.permlink = s.val->>'permlink'
             WHERE s.op_type_id = 17
               AND NOT ((s.val->>'author') || '/' || (s.val->>'permlink') = ANY(_ineffective_keys))
+            UNION ALL
+            SELECT s.id, NULL, 19, s.val->>'author', s.val->>'permlink', NULL, NULL,
+                   s.block_num, s.block_date
+            FROM hivemind_app._ops_staging s
+            JOIN hivemind_app._replay_pairs rp
+                ON rp.author = s.val->>'author' AND rp.permlink = s.val->>'permlink'
+               AND s.id >= rp.replay_from
+            WHERE s.op_type_id = 19
             ORDER BY 1
         LOOP
-            IF _rec.op_type_id = 17 THEN
+            IF _rec.op_type_id = 19 THEN
+                _post_id := hivemind_app.find_comment_id(_rec.author::VARCHAR, _rec.permlink::VARCHAR, False);
+                UPDATE hivemind_app.hive_posts hp
+                SET
+                    max_accepted_payout = co.max_accepted_payout,
+                    percent_hbd = co.percent_hbd,
+                    allow_votes = co.allow_votes,
+                    allow_curation_rewards = co.allow_curation_rewards,
+                    beneficiaries = co.beneficiaries
+                FROM hivemind_app._ops_staging s
+                CROSS JOIN LATERAL hivemind_app.comment_options_values(s.val) co
+                WHERE s.id = _rec.staging_id AND hp.id = _post_id;
+            ELSIF _rec.op_type_id = 17 THEN
                 -- delete_hive_post deletes the pair's live row, when there is one
                 _post_id := hivemind_app.find_comment_id(_rec.author::VARCHAR, _rec.permlink::VARCHAR, False);
                 IF _post_id <> 0 THEN
@@ -2754,57 +2800,6 @@ BEGIN
                 WHERE tags.tag_val IS NOT NULL
             )
         );
-    END IF;
-
-    -- Step 7f: Re-apply comment_options for posts created by the replay.
-    -- Step 6 ran before the replay, so comment_options (beneficiaries,
-    -- max_accepted_payout, etc.) were applied to the original post which Step 7
-    -- then deleted, or to no row. The replayed post has fresh defaults. Re-apply
-    -- comment_options ops that came AFTER the last delete for each replayed pair.
-    IF array_length(_delete_create_pairs, 1) > 0 THEN
-        WITH last_delete AS (
-            SELECT rp.author, rp.permlink, COALESCE(max(s.id), 0) AS last_delete_id
-            FROM hivemind_app._replay_pairs rp
-            LEFT JOIN hivemind_app._ops_staging s
-                ON s.op_type_id = 17
-               AND s.val->>'author' = rp.author AND s.val->>'permlink' = rp.permlink
-               AND NOT ((s.val->>'author') || '/' || (s.val->>'permlink') = ANY(_ineffective_keys))
-            WHERE rp.replay_from IS NOT NULL
-            GROUP BY rp.author, rp.permlink
-        ),
-        co_for_recreated AS (
-            SELECT DISTINCT ON (s.val->>'author', s.val->>'permlink')
-                s.val->>'author' AS author,
-                s.val->>'permlink' AS permlink,
-                COALESCE(hivemind_app.legacy_amount(s.val->'max_accepted_payout'), '1000000.000 HBD') AS max_accepted_payout,
-                COALESCE((s.val->>'percent_hbd')::INT, 10000) AS percent_hbd,
-                COALESCE((s.val->>'allow_votes')::BOOLEAN, TRUE) AS allow_votes,
-                COALESCE((s.val->>'allow_curation_rewards')::BOOLEAN, TRUE) AS allow_curation_rewards,
-                COALESCE(
-                    (SELECT elem->'value'->'beneficiaries'
-                     FROM jsonb_array_elements(s.val->'extensions') elem
-                     WHERE elem->>'type' = 'comment_payout_beneficiaries'
-                     LIMIT 1),
-                    '[]'::jsonb
-                ) AS beneficiaries
-            FROM hivemind_app._ops_staging s
-            JOIN last_delete ld
-                ON ld.author = s.val->>'author' AND ld.permlink = s.val->>'permlink'
-            WHERE s.op_type_id = 19
-              AND s.id > ld.last_delete_id
-            ORDER BY s.val->>'author', s.val->>'permlink', s.id DESC
-        )
-        UPDATE hivemind_app.hive_posts hp
-        SET
-            max_accepted_payout = co.max_accepted_payout,
-            percent_hbd = co.percent_hbd,
-            allow_votes = co.allow_votes,
-            allow_curation_rewards = co.allow_curation_rewards,
-            beneficiaries = co.beneficiaries
-        FROM co_for_recreated co
-        JOIN hivemind_app.hive_accounts ha ON ha.name = co.author
-        JOIN hivemind_app.hive_permlink_data hpd ON hpd.permlink = co.permlink
-        WHERE hp.author_id = ha.id AND hp.permlink_id = hpd.id AND hp.counter_deleted = 0;
     END IF;
 
     -- Step 7e: Correct community type muting for posts created BEFORE updateProps.
@@ -3006,7 +3001,9 @@ $function$ LANGUAGE plpgsql VOLATILE;
 -- (prepare_posts_partitions), as the finish would not do what those partitions left to it.
 CREATE OR REPLACE FUNCTION hivemind_app.posts_partitions_version()
 RETURNS INT AS $function$
-    SELECT 2;  -- 2: Steps 5b, 5c and 6 run in the partitions
+    -- 2: Steps 5b, 5c and 6 run in the partitions
+    -- 3: Step 6 leaves the comment_options ops Step 7b replays to the finish
+    SELECT 3;
 $function$ LANGUAGE sql IMMUTABLE;
 
 -- Step 2 of the posts phase in partitions (see stage_posts_partitions), on Stage A's connection
