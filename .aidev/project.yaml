@@ -731,6 +731,8 @@ publish:
       target: instance
       build_args: [PIP_INDEX_URL, PIP_TRUSTED_HOST]
       args:
+        # Stays at slim-1 while CI's CI_IMAGE_TAG is slim-2: moves to python-3.14-slim-2 once CI's
+        # prepare_base_images has pushed that tag (a promote publishes before any CI pipeline runs).
         RUNTIME_IMAGE: registry.gitlab.syncad.com/hive/hivemind/runtime:python-3.14-slim-1
         API_VERSION: v2.0.0dev1
         GIT_CURRENT_BRANCH: ${AIDEV_COMMIT_BRANCH}
