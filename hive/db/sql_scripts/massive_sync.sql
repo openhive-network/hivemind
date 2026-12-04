@@ -2189,19 +2189,26 @@ BEGIN
 END
 $function$ LANGUAGE plpgsql VOLATILE;
 
--- Step 3's categories: the root posts' parent permlinks. An INSERT ... ON CONFLICT DO NOTHING
--- draws an id for every row it is given, in the order given, so the order is fixed.
-CREATE OR REPLACE FUNCTION hivemind_app.insert_batch_categories()
+-- Step 3: inserts the permlinks of the batch's comment ops and of their parents, and the root
+-- posts' categories. An INSERT ... ON CONFLICT DO NOTHING draws an id for every row it is
+-- given, existing or not, in the order its plan gives them: both posts phase paths run this
+-- one statement on the same _comment_staging, so they draw the same ids.
+DROP FUNCTION IF EXISTS hivemind_app.insert_batch_categories();
+CREATE OR REPLACE FUNCTION hivemind_app.insert_batch_permlinks_and_categories()
 RETURNS VOID AS $function$
 BEGIN
+    INSERT INTO hivemind_app.hive_permlink_data (permlink)
+    SELECT DISTINCT p FROM (
+        SELECT permlink AS p FROM hivemind_app._comment_staging
+        UNION
+        SELECT parent_permlink AS p FROM hivemind_app._comment_staging WHERE parent_author != ''
+    ) sub
+    ON CONFLICT DO NOTHING;
+
     INSERT INTO hivemind_app.hive_category_data (category)
-    SELECT c.category
-    FROM (
-        SELECT DISTINCT parent_permlink AS category
-        FROM hivemind_app._comment_staging
-        WHERE parent_author IS NULL OR parent_author = ''
-    ) c
-    ORDER BY c.category COLLATE "C"
+    SELECT DISTINCT parent_permlink
+    FROM hivemind_app._comment_staging
+    WHERE parent_author IS NULL OR parent_author = ''
     ON CONFLICT (category) DO NOTHING;
 END
 $function$ LANGUAGE plpgsql VOLATILE;
@@ -2219,21 +2226,7 @@ BEGIN
     -- and do not depend on how the blocks were batched (reserve_post_ids).
     id_base := hivemind_app.reserve_post_ids(comment_rows);
 
-    -- Step 3: the permlinks of the comment ops and of their parents that do not exist yet,
-    -- one id each, in this order: prepare_posts_partitions inserts the same ones, which
-    -- the post workers found missing, in the same order.
-    INSERT INTO hivemind_app.hive_permlink_data (permlink)
-    SELECT sub.p
-    FROM (
-        SELECT permlink AS p FROM hivemind_app._comment_staging
-        UNION
-        SELECT parent_permlink AS p FROM hivemind_app._comment_staging WHERE parent_author != ''
-    ) sub
-    WHERE NOT EXISTS (SELECT 1 FROM hivemind_app.hive_permlink_data hpd WHERE hpd.permlink = sub.p)
-    ORDER BY sub.p COLLATE "C"
-    ON CONFLICT DO NOTHING;
-
-    PERFORM hivemind_app.insert_batch_categories();
+    PERFORM hivemind_app.insert_batch_permlinks_and_categories();
 END
 $function$ LANGUAGE plpgsql VOLATILE;
 
@@ -2383,6 +2376,9 @@ BEGIN
     -- Malformed json_metadata is silently ignored (matching old Python try/except).
     -- Uses UNION ALL instead of nested ARRAY(SELECT...) inside LATERAL to avoid
     -- potential planner issues with deeply nested correlated subqueries.
+    -- Staged in operation order, each post's tags in their json order and its category last:
+    -- Stage B draws new hive_tag_data ids in this order, whatever order _post_results was
+    -- filled in (wave by wave here, in one statement by finish_posts_partitions).
     PERFORM hivemind_app.stage_post_tags(1::SMALLINT,
         ARRAY(
             SELECT ROW(
@@ -2391,7 +2387,7 @@ BEGIN
                 base.is_new_post
             )::hivemind_app.post_tag_input
             FROM (
-                SELECT pr.post_id, pr.is_new_post, cs.parent_permlink,
+                SELECT cs.seq_id, pr.post_id, pr.is_new_post, cs.parent_permlink,
                        hivemind_app.safe_parse_jsonb_tolerant(cs.op_body->>'json_metadata') AS parsed_md
                 FROM hivemind_app._comment_staging cs
                 JOIN hivemind_app._post_results pr ON pr.seq_id = cs.seq_id
@@ -2403,13 +2399,15 @@ BEGIN
                 OFFSET 0
             ) base,
             LATERAL (
-                SELECT jsonb_array_elements_text(base.parsed_md->'tags') AS tag_val
+                SELECT t.tag_val, t.ord
+                FROM jsonb_array_elements_text(base.parsed_md->'tags') WITH ORDINALITY AS t(tag_val, ord)
                 WHERE base.parsed_md IS NOT NULL
                   AND base.parsed_md->'tags' IS NOT NULL
                   AND jsonb_typeof(base.parsed_md->'tags') = 'array'
                 UNION ALL
-                SELECT base.parent_permlink
+                SELECT base.parent_permlink, NULL
             ) tags
+            ORDER BY base.seq_id, tags.ord NULLS LAST
         )
     );
 
@@ -2427,7 +2425,7 @@ BEGIN
                 false  -- is_new_post = false so deleted_tags CTE removes stale tags
             )::hivemind_app.post_tag_input
             FROM (
-                SELECT pr.post_id,
+                SELECT cs_first.seq_id, pr.post_id,
                        cs_first.parent_permlink,
                        hivemind_app.safe_parse_jsonb_tolerant(cs_last.op_body->>'json_metadata') AS parsed_md
                 FROM hivemind_app._comment_staging cs_first
@@ -2446,13 +2444,15 @@ BEGIN
                 OFFSET 0  -- parse once per post, as in Step 5d
             ) base,
             LATERAL (
-                SELECT jsonb_array_elements_text(base.parsed_md->'tags') AS tag_val
+                SELECT t.tag_val, t.ord
+                FROM jsonb_array_elements_text(base.parsed_md->'tags') WITH ORDINALITY AS t(tag_val, ord)
                 WHERE base.parsed_md IS NOT NULL
                   AND base.parsed_md->'tags' IS NOT NULL
                   AND jsonb_typeof(base.parsed_md->'tags') = 'array'
                 UNION ALL
-                SELECT base.parent_permlink
+                SELECT base.parent_permlink, NULL
             ) tags
+            ORDER BY base.seq_id, tags.ord NULLS LAST
         )
     );
 
@@ -2818,10 +2818,10 @@ $function$ LANGUAGE plpgsql VOLATILE;
 --   2. resolve_post_keys_partition, one call per share of the batch's author/permlink pairs,
 --      all at once on the post workers' connections: the pairs' account and permlink ids and
 --      their live hive_posts rows from before the batch, into _post_keys.
---   3. prepare_posts_partitions, on Stage A's connection: the post id reservation and Step 3,
---      which inserts the permlinks step 2 found missing as process_posts_from_staging inserts
---      them (stage_comment_ops), so both draw the same ids, then the rows Steps 4 and 5 apply,
---      resolved into _post_rows in one statement. A post's id is its op's (_id_base + seq_id),
+--   3. prepare_posts_partitions, on Stage A's connection: the post id reservation and Step 3
+--      (insert_batch_permlinks_and_categories, as stage_comment_ops runs it), so both draw
+--      the same ids, then the rows Steps 4 and 5 apply, resolved into _post_rows in one
+--      statement. A post's id is its op's (_id_base + seq_id),
 --      so a reply to a post of the batch resolves its parent from the parent's resolved row,
 --      and no post needs another's committed.
 --   4. apply_posts_partition, one call per partition, all at once on the post workers'
@@ -2852,7 +2852,7 @@ $function$ LANGUAGE plpgsql VOLATILE;
 -- _parts of the author/permlink pairs the batch's comment, delete and comment_options ops name,
 -- and of the comment ops' parents, into _post_keys, replacing the share's rows a retry of the
 -- step finds; returns the number of pairs. The index probes of hive_accounts,
--- hive_permlink_data and hive_posts that Steps 0 and 3-5 make by name run here, beside the
+-- hive_permlink_data and hive_posts that Steps 0, 4 and 5 make by name run here, beside the
 -- other shares.
 CREATE OR REPLACE FUNCTION hivemind_app.resolve_post_keys_partition(_first_block INT, _part INT, _parts INT)
 RETURNS INT AS $function$
@@ -2945,19 +2945,7 @@ BEGIN
            OR NOT EXISTS (SELECT 1 FROM hivemind_app._batch_queue bq WHERE bq.first_block = bpp.first_block);
 
         _id_base := hivemind_app.reserve_post_ids(_comment_rows);
-        -- Step 3 as stage_comment_ops runs it: the same missing permlinks, in the same order.
-        -- No other session inserts permlinks while the posts phase runs, so those the post
-        -- workers found missing still are.
-        INSERT INTO hivemind_app.hive_permlink_data (permlink)
-        SELECT m.permlink
-        FROM (
-            SELECT DISTINCT k.permlink
-            FROM hivemind_app._post_keys k
-            WHERE (k.of_comment OR k.of_parent) AND k.permlink_id IS NULL
-        ) m
-        ORDER BY m.permlink COLLATE "C"
-        ON CONFLICT DO NOTHING;
-        PERFORM hivemind_app.insert_batch_categories();
+        PERFORM hivemind_app.insert_batch_permlinks_and_categories();
     END IF;
     UPDATE hivemind_app._batch_queue
     SET post_id_base = _id_base, post_parts = _parts

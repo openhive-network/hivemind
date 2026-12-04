@@ -904,11 +904,11 @@ next:
 2. `resolve_post_keys_partition(first_block, part, parts)`, one per post worker, at once: every author/permlink
    pair the batch's comment, delete and comment_options ops name, and every comment's parent, hashed into
    `parts` shares. Each share looks up its account ids, permlink ids and live `hive_posts` row from before the batch
-   into `_post_keys`. These are the index probes of the big tables that the waves, Step 3's existence checks and
-   Step 0's lock made by name on one session.
+   into `_post_keys`. These are the index probes of the big tables that the waves and Step 0's lock made by name on
+   one session.
 3. `prepare_posts_partitions(start, parts, first_block)`, on Stage A's connection: the post id reservation, then
-   Step 3, which inserts only the permlinks step 2 found missing, sorted bytewise (`COLLATE "C"`, the index's own
-   order), and the categories, sorted the same way. It then resolves `_post_rows` in one recursive statement over
+   Step 3 (`insert_batch_permlinks_and_categories`, the statements `stage_comment_ops` runs). It then resolves
+   `_post_rows` in one recursive statement over
    the batch's comment trees instead of a statement, an insert and an ANALYZE per depth. A tree hangs from a root
    post of the batch or from a post live before it (`_post_keys`), and a reply finds its parent by name among those
    rows, with no `hive_posts` read.
@@ -917,12 +917,14 @@ next:
    order), then Steps 5b–8 as before. Only the rows live before the batch are locked: the partitions inserted the
    others, and no op of an earlier batch, which Stage B may still run, names them.
 
-The one-worker path (`process_posts_from_staging`) is unchanged but for Step 3's order: its permlink insert now
-skips the permlinks that exist (`NOT EXISTS`) and inserts the others sorted bytewise, and its category insert sorts
-the same way. The same ids are drawn whatever the number of post workers. Before, both paths inserted every
-candidate with `ON CONFLICT DO NOTHING`, which draws a sequence value even for a permlink that exists, in the order
-the `DISTINCT`'s plan gave; step 3 could not reproduce that order from step 2's lookups. Ids differ from those the
-earlier code drew, and that code's ids had gaps.
+Step 3's permlink and category inserts stay as they were, one statement on one session in both paths. An
+`INSERT ... ON CONFLICT DO NOTHING` draws a sequence value for every candidate, existing or not, in the order its
+plan gives, and API output reads that order: `database_api.list_votes` `by_voter_comment` sorts by `permlink_id`.
+Inserting only the missing permlinks in a sorted order, as a first version of this change did, gave other ids and
+changed those pages. The one-worker path (`process_posts_from_staging`) changes in one place: Step 5d stages the
+root posts' tags in operation order, each post's tags in their json order and its category last. Before, the order
+followed the order of `_post_results`, which the waves and the one-statement resolution fill differently, so Stage B
+would draw new `hive_tag_data` ids in another order.
 
 Steps 1 and 2 write staging tables only. A replay whose step 3 had not committed starts over, and a replay whose
 step 3 had committed runs steps 1–3 again on the saved ids, as #576's replay ran its step 1. The lookups skip the
@@ -932,17 +934,16 @@ batch's reserved ids. `--test-pipeline-kill=post_keys_resolved:F` exits after st
 
 `tests/sql/posts_partitions_equal.sql` now runs steps 1–3 through the new functions, with the pairs in three shares,
 and in two for the replay. A further run starts over after the lookups in three shares, before step 3, and then runs
-in two. Every run must leave the tables of the one-transaction phase, ids and sequences included. Reversing step 3's
-permlink order was caught. On shape 9381e39f59cb:
+in two. Every run must leave the tables of the one-transaction phase, ids, sequences and staged
+tags included. On shape 9381e39f59cb:
 - the lookups plan as index probes per pair (`hive_accounts_ux1` 1.74, `hive_permlink_data_permlink` 2.72,
   `hive_posts_ux1` 1.72);
-- the one-worker permlink insert's `NOT EXISTS` stays an index-only anti nested loop up to 400,000 candidates;
 - the lock is one `hive_posts_pkey` probe per id (2.61), against three probes by name per pair before.
 
 ### Not measured here
 
 The serial time per batch, the whole-sync equality and the kill-and-resume runs on the 5 M fixture were not run in
 this change. The steem-20 lockstep run is the operator's check after the promote. Still serial: the `_comment_staging`
-fill and Step 2b, the sorted insert of the new permlinks, the recursive resolution (its probes of
+fill and Step 2b, Step 3's permlink insert (343 ms on steem-20), the recursive resolution (its probes of
 `hive_category_data`, `hive_communities` and `hive_roles` and of the permlinks step 3 has just inserted),
 `_post_results` and Steps 5b–8 (`finish_posts_from_staging`, 271 ms, shared with the one-worker path).
