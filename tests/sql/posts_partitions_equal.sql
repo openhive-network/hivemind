@@ -12,7 +12,9 @@
 -- one partition committed: the batch is staged and its pairs looked up again, in another
 -- number of shares, and prepare_posts_partitions runs again on the ids it reserved; the
 -- committed partition is not applied again; and finish_posts_partitions refuses to run
--- before every partition has committed. So must a replay that starts over after the pairs
+-- before every partition has committed. So must a replay that finds partitions committed by
+-- another posts_partitions_version(), which left Steps 5c and 6 to the finish: it applies every
+-- partition again; with the same version they stay as committed. So must a replay that starts over after the pairs
 -- were looked up, in another number of shares, and before its ids were drawn; and a replay
 -- that starts over after its ids were drawn, before the batch was prepared. The
 -- partitions run as massive sync runs them, hive_posts' foreign keys dropped; with its
@@ -191,6 +193,20 @@ BEGIN
 END
 $$ LANGUAGE plpgsql;
 
+-- What a partition committed under the version before Steps 5c and 6 moved into the partitions
+-- leaves: its rows at their first op's dates and block, and no comment_options applied
+CREATE FUNCTION pg_temp.pp_as_older_version() RETURNS VOID AS $$
+  UPDATE hivemind_app.hive_posts hp
+  SET updated_at = r.date, active = r.date, block_num = r.block_num
+  FROM hivemind_app._post_rows r
+  WHERE hp.id = r.id;
+  UPDATE hivemind_app.hive_posts hp
+  SET percent_hbd = 10000, max_accepted_payout = '1000000.000 HBD', allow_votes = TRUE,
+      allow_curation_rewards = TRUE, beneficiaries = '[]'
+  FROM hivemind_app.hive_accounts ha
+  WHERE ha.id = hp.author_id AND ha.name LIKE 'pp-_';
+$$ LANGUAGE sql;
+
 -- as massive sync drops them (DbState.ensure_fk_are_disabled); rolled back with the run
 CREATE FUNCTION pg_temp.pp_drop_foreign_keys() RETURNS VOID AS $$
 DECLARE
@@ -273,6 +289,45 @@ SELECT pg_temp.pp_state() AS replayed \gset
 ROLLBACK TO SAVEPOINT batch2;
 SELECT pg_temp.pp_reset_sequences(:'sequences');
 
+-- in partitions, replayed after partitions 0 and 1 committed under an older version
+SELECT pg_temp.pp_drop_foreign_keys();
+SELECT pg_temp.pp_load(2);
+INSERT INTO hivemind_app._batch_queue (first_block, last_block) VALUES (2000000020, 2000000029);
+SELECT pg_temp.pp_prepare(3, 3);
+SELECT hivemind_app.apply_posts_partition(2000000020, p) FROM generate_series(0, 1) p;
+SELECT pg_temp.pp_as_older_version();
+UPDATE hivemind_app._batch_queue SET post_parts_version = hivemind_app.posts_partitions_version() - 1
+WHERE first_block = 2000000020;
+SELECT pg_temp.pp_load(2);
+SELECT pg_temp.pp_prepare(2, 2) AS stale_parts \gset
+SELECT array_agg(hivemind_app.apply_posts_partition(2000000020, p) ORDER BY p) AS stale_applied
+FROM generate_series(0, 2) p \gset
+SELECT pg_temp.pp_finish();
+SELECT pg_temp.pp_state() AS stale \gset
+SELECT bq.post_parts_version = hivemind_app.posts_partitions_version() AS stale_restamped
+FROM hivemind_app._batch_queue bq WHERE bq.first_block = 2000000020 \gset
+
+ROLLBACK TO SAVEPOINT batch2;
+SELECT pg_temp.pp_reset_sequences(:'sequences');
+
+-- in partitions, every partition committed, replayed by the same version: none applied again,
+-- so what they committed stays, here as an older version would have left it
+SELECT pg_temp.pp_drop_foreign_keys();
+SELECT pg_temp.pp_load(2);
+INSERT INTO hivemind_app._batch_queue (first_block, last_block) VALUES (2000000020, 2000000029);
+SELECT pg_temp.pp_prepare(3, 3);
+SELECT hivemind_app.apply_posts_partition(2000000020, p) FROM generate_series(0, 2) p;
+SELECT pg_temp.pp_as_older_version();
+SELECT pg_temp.pp_load(2);
+SELECT pg_temp.pp_prepare(2, 2);
+SELECT array_agg(hivemind_app.apply_posts_partition(2000000020, p) ORDER BY p) AS kept_applied
+FROM generate_series(0, 2) p \gset
+SELECT pg_temp.pp_finish();
+SELECT pg_temp.pp_state() AS kept \gset
+
+ROLLBACK TO SAVEPOINT batch2;
+SELECT pg_temp.pp_reset_sequences(:'sequences');
+
 -- in partitions, replayed after its pairs were looked up and before it was prepared
 SELECT pg_temp.pp_drop_foreign_keys();
 SELECT pg_temp.pp_load(2);
@@ -312,7 +367,10 @@ SELECT set_config('pp.single', :'single', true), set_config('pp.partitioned', :'
   set_config('pp.first_applied', :'first_applied', true), set_config('pp.replay_parts', :'replay_parts', true),
   set_config('pp.replay_applied', :'replay_applied', true),
   set_config('pp.restarted', :'restarted', true), set_config('pp.restarted_parts', :'restarted_parts', true),
-  set_config('pp.drawn', :'drawn', true), set_config('pp.drawn_parts', :'drawn_parts', true) \gset ignored_
+  set_config('pp.drawn', :'drawn', true), set_config('pp.drawn_parts', :'drawn_parts', true),
+  set_config('pp.stale', :'stale', true), set_config('pp.stale_parts', :'stale_parts', true),
+  set_config('pp.stale_applied', :'stale_applied', true), set_config('pp.stale_restamped', :'stale_restamped', true),
+  set_config('pp.kept', :'kept', true), set_config('pp.kept_applied', :'kept_applied', true) \gset ignored_
 
 DO $$
 DECLARE
@@ -324,6 +382,9 @@ DECLARE
   _drawn JSONB := current_setting('pp.drawn')::JSONB;
   _applied INT[] := current_setting('pp.applied')::INT[];
   _replay_applied INT[] := current_setting('pp.replay_applied')::INT[];
+  _stale JSONB := current_setting('pp.stale')::JSONB;
+  _stale_applied INT[] := current_setting('pp.stale_applied')::INT[];
+  _kept JSONB := current_setting('pp.kept')::JSONB;
   _posts JSONB;
 BEGIN
   ASSERT current_setting('pp.parts')::INT = 3, format('prepare_posts_partitions returned %s', current_setting('pp.parts'));
@@ -377,6 +438,22 @@ BEGIN
   IF _replayed IS DISTINCT FROM _single THEN
     RAISE EXCEPTION E'the replayed posts phase in partitions differs from process_posts_from_staging:\n%', pg_temp.pp_diff(_replayed, _single);
   END IF;
+
+  -- partitions committed under an older version applied again, every post inserted once more
+  ASSERT current_setting('pp.stale_parts')::INT = 3,
+    format('a replay by another version keeps the partitions the batch was prepared with, got %s', current_setting('pp.stale_parts'));
+  ASSERT (SELECT sum(a) FROM unnest(_stale_applied) a) = (SELECT sum(a) FROM unnest(_applied) a),
+    format('the replay by another version applied %s, a first run %s', _stale_applied, _applied);
+  ASSERT current_setting('pp.stale_restamped')::BOOLEAN, 'the replay by another version left the batch''s version';
+  IF _stale IS DISTINCT FROM _single THEN
+    RAISE EXCEPTION E'the posts phase in partitions, replayed after partitions committed under an older version, differs from process_posts_from_staging:\n%', pg_temp.pp_diff(_stale, _single);
+  END IF;
+
+  -- with the same version the committed partitions are not applied again: what they left stays
+  ASSERT current_setting('pp.kept_applied')::INT[] = ARRAY[0, 0, 0],
+    format('the replay by the same version applied %s after every partition had committed', current_setting('pp.kept_applied'));
+  ASSERT _kept->'posts' IS DISTINCT FROM _single->'posts',
+    'the replay by the same version applied committed partitions again';
 
   ASSERT current_setting('pp.restarted_parts')::INT = 2,
     format('a batch whose ids were not drawn yet takes the partitions of the replay, got %s', current_setting('pp.restarted_parts'));
