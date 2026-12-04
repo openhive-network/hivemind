@@ -84,3 +84,41 @@ connection would have to receive it and send it back.
   `max_parallel_maintenance_workers = 0` removes them, but makes B 4% slower (151–156 ms on the
   2,000-block range). `maintenance_work_mem` 64 MB against 256 MB made no difference: a
   batch's index sort fits in either. The prefetch keeps the server's values for both.
+
+## Which source each prefetch read
+
+`prefetch_ops_staging_with_source` reads HAF's shared operation stage (haf#561) when it covers
+the batch, else `hafd.operations`. Each load logs one line, and `OpsPrefetch` logs a running
+tally every 100 loads and when it closes:
+
+```
+[PREFETCH-SOURCE] blocks=4510001-4511000 loaded=1000 source=operations reason=chunk_not_loaded rows=41000 insert=0.181s per_block=0.181ms detail=chunk 4510001..4520000; staged 4490001..4510000 in 2 chunks, consistent block 93000000
+[PREFETCH-SOURCE] summary loads=1200 operations=1100/1200 blocks=1100000 per_block=0.181ms stage=100/1200 blocks=100000 per_block=1.102ms reasons=chunk_not_loaded:900,past_head:200
+```
+
+`insert` times only the `INSERT` into `_ops_staging_next`, the statement whose
+`pg_stat_statements` row splits by source, not the index builds and `ANALYZE` after it.
+`per_block` divides it by the blocks loaded, so batches of different sizes compare. The
+numbers above only show the format. They are not measured.
+
+`reason` is why the stage was not read, as HAF's chunk registry shows it once the fallback's
+rows are loaded and indexed (`operation_stage_miss`, whose comment lists the reasons; a chunk
+loaded or dropped since the attach shows as the registry's new state). `miss_unknown` means
+the classification itself failed, its error in `detail`; the prefetch is not affected. For a
+stage read, `detail` names the chunks the stage's view scans and their rows. A chunk has no
+index, so a 1,000-block batch scans its whole 10,000-block chunk, every staged type included.
+Comparing `rows` with the chunks' rows gives that scan's overhead.
+
+What HAF's stager (haf `src/sql_serializer/operation_stage.cpp`, `operation_stage.sql`)
+predicts the log will show:
+
+- `chunk_not_loaded`: the stager stages only during hived's own massive sync, up to 20,000
+  blocks past its fastest consumer, and only while its chunks fit 3% of `shared_buffers`
+  (or `psql-operation-stage-cap-mb`). When hived is live, or a consumer needs more than the
+  cap, nothing is staged ahead.
+- `past_head`: a chunk is staged only once all of its 10,000 blocks are at or below HAF's
+  consistent block, so a batch near the head always falls back.
+- A stage read costs more per block than a fallback read while `detail`'s chunk rows run about
+  10 times `rows`. The next change would then be to read a chunk once for all of its batches,
+  or to give the chunks a block index in HAF. That is not decided until a real run's lines
+  show it.

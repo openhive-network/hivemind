@@ -10,10 +10,10 @@ import pytest
 
 from hive.indexer.blocks import Blocks
 from hive.indexer.db_adapter_holder import DbLiveContextHolder
-from hive.indexer.ops_prefetch import OpsPrefetch, join_operation_stage
+from hive.indexer.ops_prefetch import OpsPrefetch, join_operation_stage, prefetch_ops
 from hive.indexer.sync import SyncHiveDb
 
-_PREFETCH = 'SELECT hivemind_app.prefetch_ops_staging('
+_PREFETCH = 'SELECT * FROM hivemind_app.prefetch_ops_staging_with_source('
 _WORK_MEM = '256MB'
 _SERVER_WORK_MEM = '64MB'
 
@@ -24,7 +24,7 @@ def _db(
     release: threading.Event | None = None,
     error: Exception | None = None,
 ) -> MagicMock:
-    """A connection whose prefetch_ops_staging returns `loaded_last` (after `release` is set when given) or raises `error`.
+    """A connection whose prefetch loads up to `loaded_last` (after `release` is set when given) or raises `error`.
 
     Its work_mem is the server's until a transaction-local set_config raises it.
     """
@@ -40,16 +40,21 @@ def _db(
 
     def query_one(sql: str) -> Any:
         statements.append(sql)
-        if sql == "SELECT current_setting('work_mem')":
-            return work_mem[0]
+        return work_mem[0]
+
+    def query_all(sql: str) -> list[tuple[Any, ...]]:
+        statements.append(sql)
         if error is not None:
             raise error
         if release is not None:
             assert release.wait(5)
-        return loaded_last
+        if loaded_last is None:
+            return [(None, None, None, None, None, None)]
+        return [(loaded_last, 'operations', 'no_stage', None, 59, 0.25)]
 
     db.query_no_return.side_effect = query_no_return
     db.query_one.side_effect = query_one
+    db.query_all.side_effect = query_all
     return db
 
 
@@ -227,6 +232,58 @@ def test_the_prefetched_range_is_the_one_haf_hands_out_next(
     sync: SyncHiveDb, stage: str, expected: tuple[int, int] | None
 ) -> None:
     assert sync._expected_next_range(20_000, stage) == expected
+
+
+def test_each_load_logs_its_source_and_the_prefetch_sums_them_up_at_its_close(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    rows = iter(
+        [
+            (2000, 'stage', None, 'chunks 1..10000, 500000 rows', 40000, 1.0),
+            (3000, 'operations', 'chunk_not_loaded', 'chunk 1..10000; none staged, consistent block 9000', 41000, 0.25),
+            (3500, 'operations', 'past_head', 'chunk 1..10000; none staged, consistent block 3500', 20000, 0.1),
+            (None, None, None, None, None, None),
+        ]
+    )
+    db = _db(0, [])
+    db.query_all.side_effect = lambda sql: [next(rows)]
+
+    with caplog.at_level(logging.INFO, logger='hive.indexer.ops_prefetch'):
+        prefetch = OpsPrefetch(db, _WORK_MEM)
+        for first, last in [(1001, 2000), (2001, 3000), (3001, 4000), (4001, 5000)]:
+            prefetch.start(first, last)
+            prefetch.take(first, last)
+        prefetch.close()
+
+    logged = [r.getMessage() for r in caplog.records if r.getMessage().startswith('[PREFETCH-SOURCE]')]
+    assert logged == [
+        '[PREFETCH-SOURCE] blocks=1001-2000 loaded=1000 source=stage reason=- rows=40000 insert=1.000s'
+        ' per_block=1.000ms detail=chunks 1..10000, 500000 rows',
+        '[PREFETCH-SOURCE] blocks=2001-3000 loaded=1000 source=operations reason=chunk_not_loaded rows=41000'
+        ' insert=0.250s per_block=0.250ms detail=chunk 1..10000; none staged, consistent block 9000',
+        '[PREFETCH-SOURCE] blocks=3001-4000 loaded=500 source=operations reason=past_head rows=20000'
+        ' insert=0.100s per_block=0.200ms detail=chunk 1..10000; none staged, consistent block 3500',
+        '[PREFETCH-SOURCE] blocks=4001-5000 loaded=0 source=- reason=- rows=0 insert=0.000s per_block=0.000ms detail=-',
+        # the load that found no block counts for no source
+        '[PREFETCH-SOURCE] summary loads=3 operations=2/3 blocks=1500 per_block=0.233ms'
+        ' stage=1/3 blocks=1000 per_block=1.000ms reasons=chunk_not_loaded:1,past_head:1',
+    ]
+
+
+def test_prefetch_ops_returns_and_logs_the_source_of_its_load(caplog: pytest.LogCaptureFixture) -> None:
+    db = MagicMock()
+    db.query_all.return_value = [(4510000, 'operations', 'chunk_released', 'chunk 4500001..4510000', 7, 0.5)]
+
+    with caplog.at_level(logging.INFO, logger='hive.indexer.ops_prefetch'):
+        loaded = prefetch_ops(db, 4500001, 4510000)
+
+    assert loaded.loaded_last == 4510000
+    assert loaded.blocks == 10000
+    db.query_all.assert_called_once_with(f'{_PREFETCH}4500001, 4510000)')
+    assert [r.getMessage() for r in caplog.records] == [
+        '[PREFETCH-SOURCE] blocks=4500001-4510000 loaded=10000 source=operations reason=chunk_released rows=7'
+        ' insert=0.500s per_block=0.050ms detail=chunk 4500001..4510000'
+    ]
 
 
 @pytest.mark.parametrize('has_stage', [True, False])
