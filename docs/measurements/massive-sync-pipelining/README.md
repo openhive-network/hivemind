@@ -947,3 +947,52 @@ this change. The steem-20 lockstep run is the operator's check after the promote
 fill and Step 2b, Step 3's permlink insert (343 ms on steem-20), the recursive resolution (its probes of
 `hive_category_data`, `hive_communities` and `hive_roles` and of the permlinks step 3 has just inserted),
 `_post_results` and Steps 5b–8 (`finish_posts_from_staging`, 271 ms, shared with the one-worker path).
+
+
+## The permlink insert beside the lookups (#584)
+
+After #583, Stage A still ran two serial steps of the posts phase in partitions on its own session: Step 3's
+`hive_permlink_data` insert (343 ms per batch on steem-20, 2026-12-04) and `finish_posts_from_staging` (Steps 5b–8,
+271 ms).
+
+### What changed
+
+The post id reservation and Step 3 (`insert_batch_permlinks_and_categories`) moved out of `prepare_posts_partitions`
+into `draw_posts_partitions_ids(parts, first_block)`. It runs on Stage A's connection in the same parallel step as
+the post workers' `resolve_post_keys_partition` shares, each in its own transaction. `prepare_posts_partitions(start,
+first_block)` then reads the saved `post_id_base` and `post_parts` and only resolves `_post_rows`. The insert's
+time now overlaps the lookups instead of following them.
+
+The permlink and category inserts are the same statements, on the same `_comment_staging` and its statistics, as
+the one-worker path's `stage_comment_ops` runs. They draw a sequence value for every candidate in their plan's order,
+so the ids are unchanged; neither the candidate set nor its statistics depend on the lookups. Splitting the insert,
+or inserting only the permlinks the lookups found missing, would change that order, and with it
+`database_api.list_votes` `by_voter_comment`. That stays out of scope.
+
+What the lookups may see of the concurrent insert does not change what step 3 resolves. A permlink the insert adds
+names no `hive_posts` row, so the lookups find the same live rows either way. A permlink id the lookups missed is
+found by `prepare_posts_partitions`, as before. Whether the lookups see the batch's `post_id_base` only changes
+whether they skip the reserved ids, which no row has before step 4.
+
+### Restart and deadlock retry
+
+The ids are drawn once per batch: `draw_posts_partitions_ids` does nothing for a batch whose `post_id_base` is set,
+so a deadlock retry of the parallel step, which runs every task again, draws nothing twice. A replay after the draw
+committed takes the prepared path (`posts_prepared`), as a replay after `prepare_posts_partitions` did before. It
+reruns the staging and lookups, skips the reserved ids, and keeps the saved number of partitions.
+`--test-pipeline-kill=post_keys_resolved:F` now exits after the lookups and the draw have committed, before the
+resolution.
+
+### Checked
+
+`tests/sql/posts_partitions_equal.sql` draws the ids before the lookups in one run and after them in the others, and
+draws again after a repeated share, as a retry does. A further run restarts after the draw and the lookups have
+committed, before the resolution, with fewer shares. It must keep the three partitions the draw saved. Every run
+must leave the tables of the one-transaction phase, ids, sequences and staged tags included.
+
+### Not done
+
+`finish_posts_from_staging` (Steps 5b–8) stays serial and shared with the one-worker path. Its steps update the rows
+the partitions wrote, and its staged tag and notification orders follow its own statements. The serial time this
+change saves is at most the shorter of the permlink insert and the lookups. The steem-20 lockstep run is the
+operator's check.
