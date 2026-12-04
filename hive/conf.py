@@ -199,9 +199,10 @@ class Conf:
             env_var='TEST_PIPELINE_KILL',
             help='(debug) POINT:BLOCK exits the sync at once at POINT of the massive batch starting at BLOCK, '
             'for crash replay tests: stage_a_committed (the next batch\'s Stage A has committed and this '
-            'batch\'s Stage B has not started; refused with --massive-sync-pipelined=false), posts_prepared '
-            '(this batch\'s posts phase in partitions has reserved its post ids and resolved its posts, and '
-            'applied none), posts_partitioned (its partitions have committed, its last step not; both refused '
+            'batch\'s Stage B has not started; refused with --massive-sync-pipelined=false), post_keys_resolved '
+            '(this batch\'s posts phase in partitions has looked up its authors and permlinks, before reserving its '
+            'post ids), posts_prepared (it has reserved its post ids and resolved its posts, and applied none), '
+            'posts_partitioned (its partitions have committed, its last step not; all three refused '
             'with --massive-post-workers=1), payouts_committed '
             '(this batch\'s payout partitions have committed, its reblogs and follows maybe not), tags_committed '
             '(this batch\'s post tags have committed, its other Phase 4 lanes maybe not) or flush_committed '

@@ -564,7 +564,7 @@ def test_the_stage_a_committed_kill_point_needs_pipelining(monkeypatch: pytest.M
         Blocks.setup(conf)
 
 
-@pytest.mark.parametrize('point', ['posts_prepared', 'posts_partitioned'])
+@pytest.mark.parametrize('point', ['post_keys_resolved', 'posts_prepared', 'posts_partitioned'])
 def test_the_posts_kill_points_need_the_posts_phase_in_partitions(monkeypatch: pytest.MonkeyPatch, point: str) -> None:
     for name in ('_conf', '_vote_workers', '_payout_workers', '_post_workers', '_pipelined', '_kill_point'):
         monkeypatch.setattr(Blocks, name, getattr(Blocks, name))

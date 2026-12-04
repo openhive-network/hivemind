@@ -576,8 +576,9 @@ During massive sync, each batch's voted posts are resolved, and its votes writte
 database connections at once, 4 by default. `--massive-vote-workers` (env `MASSIVE_VOTE_WORKERS`) sets how many;
 with `1` a single connection does both, as in live sync. The result is the same for any number of workers, ids
 included. Likewise each batch's new and edited posts are written into `hive_posts` by `--massive-post-workers` (env
-`MASSIVE_POST_WORKERS`, 4 by default) connections at once, after one connection has reserved their ids and resolved
-their parents; with `1` the whole posts phase runs in one transaction, as in live sync.
+`MASSIVE_POST_WORKERS`, 4 by default) connections at once, after the same connections have looked up their authors
+and permlinks and one connection has reserved their ids and resolved their parents; with `1` the whole posts phase
+runs in one transaction, as in live sync.
 
 Additional options for the syncing process are available. You can view them with:
 ```bash

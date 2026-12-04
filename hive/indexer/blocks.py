@@ -60,6 +60,7 @@ def _format_times(times: dict[str, float]) -> str:
 
 _KILL_POINTS = (
     'stage_a_committed',
+    'post_keys_resolved',
     'posts_prepared',
     'posts_partitioned',
     'payouts_committed',
@@ -67,7 +68,7 @@ _KILL_POINTS = (
     'flush_committed',
 )
 # The kill points between the commits of the posts phase in partitions (more than one post worker).
-_POSTS_KILL_POINTS = ('posts_prepared', 'posts_partitioned')
+_POSTS_KILL_POINTS = ('post_keys_resolved', 'posts_prepared', 'posts_partitioned')
 
 
 def _parse_kill_point(value: str | None) -> tuple[str, int] | None:
@@ -902,7 +903,7 @@ class Blocks:
         committed redoes only what did not; so does a replay of a batch prepared in
         partitions, whatever the number of post workers now.
         """
-        parts = None
+        in_partitions = False
         db.query_no_return("START TRANSACTION")
         try:
             applied = db.query_all(
@@ -917,12 +918,8 @@ class Blocks:
                 log.info("Replay: reusing the results of the batch's committed posts phase")
                 post_results = db.query_all(f"SELECT * FROM {SCHEMA_NAME}.restore_batch_post_results({first_block:d})")
             elif cls._post_workers > 1 or posts_prepared:
-                parts = int(
-                    db.query_one(
-                        f"SELECT {SCHEMA_NAME}.prepare_posts_partitions"
-                        f"({Community.start_block}, {cls._post_workers:d}, {first_block:d})"
-                    )
-                )
+                db.query_no_return(f"SELECT {SCHEMA_NAME}.stage_posts_partitions({first_block:d})")
+                in_partitions = True
             else:
                 post_results = db.query_all(
                     f"SELECT * FROM {SCHEMA_NAME}.process_posts_from_staging({Community.start_block})"
@@ -933,30 +930,48 @@ class Blocks:
             with contextlib.suppress(Exception):
                 db.query_no_return("ROLLBACK")
             raise
-        if parts is not None:
-            post_results = cls._process_batch_posts_in_partitions(db, first_block, parts)
+        if in_partitions:
+            post_results = cls._process_batch_posts_in_partitions(db, first_block)
         return post_results, post_data_applied
 
     @classmethod
-    def _process_batch_posts_in_partitions(cls, db: Db, first_block: int, parts: int) -> list[Row]:
-        """Apply the `parts` partitions of the batch's prepared posts phase, then finish it on `db`; return its rows.
+    def _process_batch_posts_in_partitions(cls, db: Db, first_block: int) -> list[Row]:
+        """Run the posts phase of the batch whose comment ops stage_posts_partitions has committed; return its rows.
 
-        prepare_posts_partitions has committed the batch's comment ops, ids and resolved
-        rows. The partitions run at once, one per post worker connection (in rounds when
-        a replay finds more partitions than connections), each in its own transaction, and
-        apply_posts_partition skips one already committed, so a deadlock retry or a replay
-        runs them all again. The last step commits with save_batch_post_results.
+        The post workers look up the batch's author/permlink pairs, one share each
+        (resolve_post_keys_partition); prepare_posts_partitions then commits the batch's
+        ids and resolved rows on `db`. The partitions run at once, one per post worker
+        connection (in rounds when a replay finds more partitions than connections), each
+        in its own transaction, and apply_posts_partition skips one already committed, so
+        a deadlock retry or a replay runs them all again. The last step commits with
+        save_batch_post_results.
         """
-        cls._kill_if_at('posts_prepared', first_block)
-        dbs = PostPartitions.partition_dbs()
-        for start in range(0, parts, len(dbs)):
-            cls._run_parallel_sql(
-                [
-                    (dbs[part - start], f"SELECT {SCHEMA_NAME}.apply_posts_partition({first_block:d}, {part})")
-                    for part in range(start, min(parts, start + len(dbs)))
-                ],
-                stage='A',
+        workers = cls._post_workers
+        cls._run_post_partitions(
+            lambda part: f"SELECT {SCHEMA_NAME}.resolve_post_keys_partition({first_block:d}, {part}, {workers:d})",
+            workers,
+        )
+        cls._kill_if_at('post_keys_resolved', first_block)
+
+        db.query_no_return("START TRANSACTION")
+        try:
+            parts = int(
+                db.query_one(
+                    f"SELECT {SCHEMA_NAME}.prepare_posts_partitions"
+                    f"({Community.start_block}, {workers:d}, {first_block:d})"
+                )
             )
+            db.query_no_return("COMMIT")
+        except Exception:
+            with contextlib.suppress(Exception):
+                db.query_no_return("ROLLBACK")
+            raise
+        cls._kill_if_at('posts_prepared', first_block)
+
+        cls._run_post_partitions(
+            lambda part: f"SELECT {SCHEMA_NAME}.apply_posts_partition({first_block:d}, {part})",
+            parts,
+        )
         cls._kill_if_at('posts_partitioned', first_block)
 
         db.query_no_return("START TRANSACTION")
@@ -971,6 +986,16 @@ class Blocks:
                 db.query_no_return("ROLLBACK")
             raise
         return post_results
+
+    @classmethod
+    def _run_post_partitions(cls, sql_of_part: Callable[[int], str], parts: int) -> None:
+        """Run sql_of_part(part) for each of `parts` partitions on the post workers' connections, in rounds of one per connection."""
+        dbs = PostPartitions.partition_dbs()
+        for start in range(0, parts, len(dbs)):
+            cls._run_parallel_sql(
+                [(dbs[part - start], sql_of_part(part)) for part in range(start, min(parts, start + len(dbs)))],
+                stage='A',
+            )
 
     @classmethod
     def process_live_block_sql(cls, first_block: int, last_block: int) -> None:

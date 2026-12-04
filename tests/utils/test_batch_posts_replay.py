@@ -60,12 +60,17 @@ def test_a_replay_after_the_posts_phase_committed_reuses_its_results(post_data_a
 
 
 _START_BLOCK = 37500000
+_STAGE = f'SELECT hivemind_app.stage_posts_partitions({_FIRST_BLOCK})'
 _PREPARE = f'SELECT hivemind_app.prepare_posts_partitions({_START_BLOCK}, {{workers}}, {_FIRST_BLOCK})'
 _FINISH = f'SELECT * FROM hivemind_app.finish_posts_partitions({_START_BLOCK}, {_FIRST_BLOCK})'
 
 
 def _apply(part: int) -> str:
     return f'SELECT hivemind_app.apply_posts_partition({_FIRST_BLOCK}, {part})'
+
+
+def _resolve(part: int, parts: int) -> str:
+    return f'SELECT hivemind_app.resolve_post_keys_partition({_FIRST_BLOCK}, {part}, {parts})'
 
 
 class _Conn:
@@ -136,7 +141,7 @@ def _ran(log: list[tuple[str, str]], conn: str) -> list[str]:
     return [sql for name, sql in log if name == conn]
 
 
-def test_with_several_post_workers_the_partitions_run_between_the_prepare_and_the_last_commit(
+def test_with_several_post_workers_the_lookups_and_the_partitions_run_between_the_serial_steps(
     partitions: Any,
 ) -> None:
     log = partitions(3)
@@ -146,11 +151,25 @@ def test_with_several_post_workers_the_partitions_run_between_the_prepare_and_th
 
     stage_a = _ran(log, 'stage_a')
     assert stage_a[0] == 'START TRANSACTION'
-    assert stage_a[2:4] == [_PREPARE.format(workers=3), 'COMMIT'], 'the prepared batch commits before any partition'
-    assert stage_a[4:] == ['START TRANSACTION', _FINISH, _SAVE, 'COMMIT']
+    assert stage_a[2:4] == [_STAGE, 'COMMIT'], 'the staged comment ops commit before any lookup'
+    assert stage_a[4:7] == ['START TRANSACTION', _PREPARE.format(workers=3), 'COMMIT'], (
+        'the prepared batch commits before any partition'
+    )
+    assert stage_a[7:] == ['START TRANSACTION', _FINISH, _SAVE, 'COMMIT']
     assert not any(_PROCESS in sql for sql in stage_a), 'process_posts_from_staging is the one-worker path'
     for part in range(3):
-        assert _ran(log, f'part{part}') == ['START TRANSACTION', _apply(part), 'COMMIT']
+        assert _ran(log, f'part{part}') == [
+            'START TRANSACTION',
+            _resolve(part, 3),
+            'COMMIT',
+            'START TRANSACTION',
+            _apply(part),
+            'COMMIT',
+        ]
+        assert log.index(('stage_a', _STAGE)) < log.index((f'part{part}', _resolve(part, 3)))
+        assert log.index((f'part{part}', _resolve(part, 3))) < log.index(('stage_a', _PREPARE.format(workers=3))), (
+            'the prepare reads every share of the lookups'
+        )
         assert log.index((f'part{part}', 'COMMIT')) < log.index(('stage_a', _FINISH)), 'the last step reads them all'
 
 
@@ -178,9 +197,16 @@ def test_a_deadlocked_partition_runs_every_partition_again_counted_for_stage_a(p
     assert Blocks._deadlocks == {'A': 1, 'B': 0}
 
 
-@pytest.mark.parametrize(('point', 'applied'), [('posts_prepared', []), ('posts_partitioned', [_apply(0), _apply(1)])])
+@pytest.mark.parametrize(
+    ('point', 'applied', 'prepared'),
+    [
+        ('post_keys_resolved', [], False),
+        ('posts_prepared', [], True),
+        ('posts_partitioned', [_apply(0), _apply(1)], True),
+    ],
+)
 def test_the_posts_kill_points_exit_between_the_commits_of_the_partitions(
-    monkeypatch: pytest.MonkeyPatch, partitions: Any, point: str, applied: list[str]
+    monkeypatch: pytest.MonkeyPatch, partitions: Any, point: str, applied: list[str], prepared: bool
 ) -> None:
     class _Exited(Exception):
         pass
@@ -197,8 +223,10 @@ def test_the_posts_kill_points_exit_between_the_commits_of_the_partitions(
         Blocks._process_batch_posts(db, _FIRST_BLOCK)
 
     assert sorted(sql for _, sql in log if 'apply' in sql) == applied
+    assert sorted(sql for _, sql in log if 'resolve_post_keys' in sql) == [_resolve(0, 2), _resolve(1, 2)]
     assert _FINISH not in _ran(log, 'stage_a')
-    assert _ran(log, 'stage_a')[-1] == 'COMMIT', 'the prepare committed'
+    assert (_PREPARE.format(workers=2) in _ran(log, 'stage_a')) is prepared
+    assert _ran(log, 'stage_a')[-1] == 'COMMIT', 'the last serial step committed'
 
 
 def test_a_batch_prepared_in_partitions_is_finished_in_them_after_a_restart_with_one_post_worker(
@@ -210,7 +238,9 @@ def test_a_batch_prepared_in_partitions_is_finished_in_them_after_a_restart_with
     assert Blocks._process_batch_posts(db, _FIRST_BLOCK) == (rows, False)
 
     stage_a = _ran(log, 'stage_a')
-    assert stage_a[2] == _PREPARE.format(workers=1), 'prepare_posts_partitions keeps the partitions it saved'
+    assert stage_a[2] == _STAGE
+    assert stage_a[5] == _PREPARE.format(workers=1), 'prepare_posts_partitions keeps the partitions it saved'
     assert not any(_PROCESS in sql for sql in stage_a), 'process_posts_from_staging would reserve other post ids'
+    assert [sql for sql in _ran(log, 'part0') if 'resolve_post_keys' in sql] == [_resolve(0, 1)]
     assert [sql for sql in _ran(log, 'part0') if 'apply' in sql] == [_apply(0), _apply(1), _apply(2)]
     assert stage_a[-3:] == [_FINISH, _SAVE, 'COMMIT']

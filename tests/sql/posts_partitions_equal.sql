@@ -1,4 +1,5 @@
--- The posts phase in partitions (prepare_posts_partitions, apply_posts_partition per
+-- The posts phase in partitions (stage_posts_partitions, resolve_post_keys_partition per share
+-- of the batch's author/permlink pairs, prepare_posts_partitions, apply_posts_partition per
 -- partition, finish_posts_partitions) against process_posts_from_staging, on one batch
 -- that edits posts of an earlier batch, replies to them, builds a thread three replies
 -- deep under a new post, replies to a missing post, re-creates a deleted post under which
@@ -6,9 +7,11 @@
 -- parent), and deletes and re-creates a post and its reply. Both must leave the same
 -- hive_posts rows (ids and every column), hive_replies, permlink and category ids, sequences,
 -- staged tags, deleted versions, notifications and result rows. So must a replay that finds
--- one partition committed: prepare_posts_partitions runs again, with another number of
--- workers, on the ids it reserved; the committed partition is not applied again; and
--- finish_posts_partitions refuses to run before every partition has committed. The
+-- one partition committed: the batch is staged and its pairs looked up again, in another
+-- number of shares, and prepare_posts_partitions runs again on the ids it reserved; the
+-- committed partition is not applied again; and finish_posts_partitions refuses to run
+-- before every partition has committed. So must a replay that starts over after the pairs
+-- were looked up, in another number of shares, and before the batch was prepared. The
 -- partitions run as massive sync runs them, hive_posts' foreign keys dropped; with its
 -- references to itself enforced, as installed, the batch is prepared as one partition.
 -- Seeds its own accounts, community and staged operations in a transaction it rolls back,
@@ -158,6 +161,16 @@ CREATE FUNCTION pg_temp.pp_diff(_got JSONB, _want JSONB) RETURNS TEXT AS $$
   WHERE _got->k IS DISTINCT FROM _want->k;
 $$ LANGUAGE sql;
 
+-- Steps 1-3 of the posts phase in partitions for batch 2, its pairs looked up in _key_parts
+-- shares, share 0 twice as a retry of the parallel step does; returns
+-- prepare_posts_partitions' number of partitions
+CREATE FUNCTION pg_temp.pp_prepare(_key_parts INT, _parts INT) RETURNS INT AS $$
+  SELECT hivemind_app.stage_posts_partitions(2000000020);
+  SELECT hivemind_app.resolve_post_keys_partition(2000000020, p, _key_parts) FROM generate_series(0, _key_parts - 1) p;
+  SELECT hivemind_app.resolve_post_keys_partition(2000000020, 0, _key_parts);
+  SELECT hivemind_app.prepare_posts_partitions(0, _parts, 2000000020);
+$$ LANGUAGE sql;
+
 -- as massive sync drops them (DbState.ensure_fk_are_disabled); rolled back with the run
 CREATE FUNCTION pg_temp.pp_drop_foreign_keys() RETURNS VOID AS $$
 DECLARE
@@ -188,7 +201,7 @@ SELECT pg_temp.pp_reset_sequences(:'sequences');
 -- in partitions, hive_posts' foreign keys as installed
 SELECT pg_temp.pp_load(2);
 INSERT INTO hivemind_app._batch_queue (first_block, last_block) VALUES (2000000020, 2000000029);
-SELECT hivemind_app.prepare_posts_partitions(0, 3, 2000000020) AS installed_parts,
+SELECT pg_temp.pp_prepare(3, 3) AS installed_parts,
   EXISTS (SELECT 1 FROM pg_constraint c
           WHERE c.conrelid = 'hivemind_app.hive_posts'::regclass AND c.confrelid = c.conrelid AND c.contype = 'f')
   AS self_references \gset
@@ -204,7 +217,7 @@ SELECT pg_temp.pp_reset_sequences(:'sequences');
 SELECT pg_temp.pp_drop_foreign_keys();
 SELECT pg_temp.pp_load(2);
 INSERT INTO hivemind_app._batch_queue (first_block, last_block) VALUES (2000000020, 2000000029);
-SELECT hivemind_app.prepare_posts_partitions(0, 3, 2000000020) AS parts \gset
+SELECT pg_temp.pp_prepare(3, 3) AS parts \gset
 SELECT count(DISTINCT r.part) AS parts_used FROM hivemind_app._post_rows r \gset
 SELECT array_agg(hivemind_app.apply_posts_partition(2000000020, p) ORDER BY p) AS applied
 FROM generate_series(0, 2) p \gset
@@ -218,7 +231,7 @@ SELECT pg_temp.pp_reset_sequences(:'sequences');
 SELECT pg_temp.pp_drop_foreign_keys();
 SELECT pg_temp.pp_load(2);
 INSERT INTO hivemind_app._batch_queue (first_block, last_block) VALUES (2000000020, 2000000029);
-SELECT hivemind_app.prepare_posts_partitions(0, 3, 2000000020);
+SELECT pg_temp.pp_prepare(3, 3);
 SELECT hivemind_app.apply_posts_partition(2000000020, 1) AS first_applied \gset
 DO $$
 BEGIN
@@ -231,11 +244,26 @@ EXCEPTION WHEN raise_exception THEN
 END
 $$;
 SELECT pg_temp.pp_load(2);  -- the replay reloads the batch's operations
-SELECT hivemind_app.prepare_posts_partitions(0, 2, 2000000020) AS replay_parts \gset
+SELECT pg_temp.pp_prepare(2, 2) AS replay_parts \gset
 SELECT array_agg(hivemind_app.apply_posts_partition(2000000020, p) ORDER BY p) AS replay_applied
 FROM generate_series(0, 2) p \gset
 INSERT INTO pp_results SELECT * FROM hivemind_app.finish_posts_partitions(0, 2000000020);
 SELECT pg_temp.pp_state() AS replayed \gset
+
+ROLLBACK TO SAVEPOINT batch2;
+SELECT pg_temp.pp_reset_sequences(:'sequences');
+
+-- in partitions, replayed after its pairs were looked up and before it was prepared
+SELECT pg_temp.pp_drop_foreign_keys();
+SELECT pg_temp.pp_load(2);
+INSERT INTO hivemind_app._batch_queue (first_block, last_block) VALUES (2000000020, 2000000029);
+SELECT hivemind_app.stage_posts_partitions(2000000020);
+SELECT hivemind_app.resolve_post_keys_partition(2000000020, p, 3) FROM generate_series(0, 2) p;
+SELECT pg_temp.pp_load(2);
+SELECT pg_temp.pp_prepare(2, 2) AS restarted_parts \gset
+SELECT hivemind_app.apply_posts_partition(2000000020, p) FROM generate_series(0, :restarted_parts - 1) p;
+INSERT INTO pp_results SELECT * FROM hivemind_app.finish_posts_partitions(0, 2000000020);
+SELECT pg_temp.pp_state() AS restarted \gset
 
 ROLLBACK TO SAVEPOINT batch2;
 
@@ -246,7 +274,8 @@ SELECT set_config('pp.single', :'single', true), set_config('pp.partitioned', :'
   set_config('pp.replayed', :'replayed', true), set_config('pp.parts', :'parts', true),
   set_config('pp.parts_used', :'parts_used', true), set_config('pp.applied', :'applied', true),
   set_config('pp.first_applied', :'first_applied', true), set_config('pp.replay_parts', :'replay_parts', true),
-  set_config('pp.replay_applied', :'replay_applied', true) \gset ignored_
+  set_config('pp.replay_applied', :'replay_applied', true),
+  set_config('pp.restarted', :'restarted', true), set_config('pp.restarted_parts', :'restarted_parts', true) \gset ignored_
 
 DO $$
 DECLARE
@@ -254,6 +283,7 @@ DECLARE
   _partitioned JSONB := current_setting('pp.partitioned')::JSONB;
   _replayed JSONB := current_setting('pp.replayed')::JSONB;
   _installed JSONB := current_setting('pp.installed')::JSONB;
+  _restarted JSONB := current_setting('pp.restarted')::JSONB;
   _applied INT[] := current_setting('pp.applied')::INT[];
   _replay_applied INT[] := current_setting('pp.replay_applied')::INT[];
   _posts JSONB;
@@ -307,6 +337,12 @@ BEGIN
     format('the replay applied %s after partition 1 had applied %s', _replay_applied, current_setting('pp.first_applied'));
   IF _replayed IS DISTINCT FROM _single THEN
     RAISE EXCEPTION E'the replayed posts phase in partitions differs from process_posts_from_staging:\n%', pg_temp.pp_diff(_replayed, _single);
+  END IF;
+
+  ASSERT current_setting('pp.restarted_parts')::INT = 2,
+    format('a batch not prepared yet takes the partitions of the replay, got %s', current_setting('pp.restarted_parts'));
+  IF _restarted IS DISTINCT FROM _single THEN
+    RAISE EXCEPTION E'the posts phase in partitions, started over after its pairs were looked up, differs from process_posts_from_staging:\n%', pg_temp.pp_diff(_restarted, _single);
   END IF;
 END
 $$;

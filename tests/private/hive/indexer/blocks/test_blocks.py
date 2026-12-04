@@ -13,6 +13,7 @@ from hive.indexer.blocks import _parse_kill_point
         ('flush_committed:4500001', ('flush_committed', 4500001)),
         ('payouts_committed:4500001', ('payouts_committed', 4500001)),
         ('tags_committed:4500001', ('tags_committed', 4500001)),
+        ('post_keys_resolved:4500001', ('post_keys_resolved', 4500001)),
         ('posts_prepared:4500001', ('posts_prepared', 4500001)),
         ('posts_partitioned:4500001', ('posts_partitioned', 4500001)),
     ],
