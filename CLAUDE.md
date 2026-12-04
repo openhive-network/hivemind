@@ -362,6 +362,15 @@ versions its `docker-bake.hcl` defines, and the aidev test runtime follows `pyth
 
 Uses NFS cache at `/nfs/ci-cache` for sharing sync data across builders.
 
+**Images published by AIDEV:** every promote to `aidev/integration` publishes `hive/hivemind:<sha8>` and
+`hive/hivemind/postgrest-rewriter:<sha8>` (`publish:` in `.aidev/project.yaml`), beside CI's own image jobs.
+It builds from a `git archive` export with no `.git`, so `scripts/ci/build.sh` and the versioningit step
+(`scripts/versioningit_vcs.py`) must keep working without one. An image is rebuilt only when a promote changes
+one of its `inputs`; otherwise the previous digest is re-tagged. A file the image copies therefore needs an
+`inputs` entry (`tests/ci/test_publish_inputs.py` checks this), and a path no image uses belongs in `.dockerignore`.
+The published commit reaches the instance image as `HIVEMIND_GIT_REVISION` / `HIVEMIND_GIT_DATE` (`stamp_env`),
+which `hive/version.py` prefers over `_version.py`.
+
 ## CI sync decision
 
 A full hivemind sync costs CI 14–18 minutes. `detect_changes` decides by path whether a pipeline needs one, and paths can't tell a change that alters synced data from one that doesn't. So whoever writes a commit (the implementing agent or a human) can declare it with a commit trailer:

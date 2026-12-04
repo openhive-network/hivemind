@@ -8,9 +8,12 @@ requires = [
 
 
 [tool.versioningit.vcs]
-method = "git"
+# "git" in a checkout; in an export without .git (AIDEV's publish), `archive-tag`, the tag
+# scripts/ci/fix_ci_tag.sh gives a CI build. See scripts/versioningit_vcs.py.
+method = { module = "versioningit_vcs", value = "describe", module-dir = "scripts" }
 match = ["v*", "[0-9]*"]
 default-tag = "0.0.0"
+archive-tag = "v2.0.0dev1"
 
 [tool.versioningit.tag2version]
 rmprefix = "v"

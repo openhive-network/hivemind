@@ -54,3 +54,10 @@ local.db
 *.db
 envfile
 /deploy
+
+# In no image: .aidev/project.yaml's publish.images[].inputs leave them out, so an image AIDEV reuses
+# across commits that change only these is the image a build would give.
+/.aidev/
+/docs/
+/tests/
+/.gitlab-ci.yml
