@@ -351,9 +351,8 @@ def test_a_deadlocked_phase_4_task_runs_again_alone(stage_b: Any) -> None:
         'a committed post tags task would draw hive_tag_data ids again'
     )
     assert _ran(log, 'votes0') == [
-        'SELECT hivemind_app.prepare_votes_from_staging(2)',
-        'SELECT hivemind_app.resolve_votes_partition(0, 2)',
-        'SELECT hivemind_app.draw_vote_ids()',
+        'SELECT hivemind_app.prepare_votes_partition(0, 2)',
+        'SELECT hivemind_app.draw_vote_ids(2)',
         'SELECT hivemind_app.upsert_votes_partition(0, 2)',
     ]
     assert len(_ran(log, 'payouts0')) == 1
@@ -364,7 +363,7 @@ def test_the_payouts_run_in_partitions_after_the_votes_and_beside_reblogs_follow
     votes_started = threading.Event()
 
     def on_sql(name: str, sql: str) -> None:
-        if 'prepare_votes_from_staging' in sql:
+        if 'prepare_votes_partition' in sql:
             votes_started.set()
         if name in ('reblogs', 'follows', 'tags') and not votes_started.wait(5):
             raise RuntimeError(f'{name} ran only after the votes lane had ended')
@@ -385,6 +384,7 @@ def test_the_payouts_run_in_partitions_after_the_votes_and_beside_reblogs_follow
     assert set(lane_times) == {
         'votes_prepare',
         'votes_resolve',
+        'votes_draw',
         'votes_upsert',
         'payouts',
         'votes_payouts',
@@ -500,7 +500,7 @@ def test_the_post_data_flush_and_the_notifications_run_beside_the_votes_lane(
     notified = threading.Event()
 
     def on_sql(name: str, sql: str) -> None:
-        if 'prepare_votes_from_staging' in sql and not (flushed.wait(5) and notified.wait(5)):
+        if 'prepare_votes_partition' in sql and not (flushed.wait(5) and notified.wait(5)):
             raise RuntimeError('the flush or the notifications waited for the votes lane')
         if name.endswith('_notifications'):
             ran = {conn for conn, _ in log}

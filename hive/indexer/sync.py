@@ -598,7 +598,7 @@ class SyncHiveDb:
             '_comment_staging',
             '_post_results',
             '_deleted_posts',
-            '_vote_batch',
+            '_vote_folded',
             '_reblog_ops',
             '_reblog_final',
             '_follow_notification_events',

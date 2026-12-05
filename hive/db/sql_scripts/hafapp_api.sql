@@ -133,19 +133,6 @@ CREATE OR REPLACE FUNCTION hivemind_app.process_follows_for_blocks(
 AS $function$
 DECLARE
     rec RECORD;
-    _val JSONB;
-    _inner_json JSONB;
-    _data JSONB;
-    _auth_account TEXT;
-    _follower_name TEXT;
-    _following_raw JSONB;
-    _what_action TEXT;
-    _follower_id INT;
-    _following_name TEXT;
-    _following_id INT;
-    _following_arr TEXT[];
-    _i INT;
-    _op_seq BIGINT := 0;
     -- A replay of a batch whose follows phase committed keeps the mute changes it
     -- recorded: the lists now hold the state after them.
     _record_mutes BOOLEAN := NOT EXISTS (SELECT 1 FROM hivemind_app._batch_queue
@@ -187,6 +174,22 @@ BEGIN
     ) ON COMMIT DROP;
     TRUNCATE _mute_actions;
 
+    -- One row per follow op that takes effect, in op order (Phase 1 output): the list actions
+    -- with the accounts they name, and the resets of an account that exists by their block.
+    -- seq_before is the op_seq the ops before it used: each account a list action names takes
+    -- the next one, and so does a reset of a mute list.
+    CREATE TEMP TABLE IF NOT EXISTS _follow_ops (
+        op_id BIGINT NOT NULL,
+        block_num INT NOT NULL,
+        accounts_until TIMESTAMP NOT NULL,
+        follower_name TEXT NOT NULL,
+        action TEXT NOT NULL,
+        follower_id INT,       -- a reset's
+        following TEXT[],      -- a list action's, in the op's order
+        seq_before BIGINT NOT NULL
+    ) ON COMMIT DROP;
+    TRUNCATE _follow_ops;
+
     -- ========== PHASE 1: Parse JSON and collect actions ==========
     -- The batch's operations as Stage B reads them (_ops_staging_b), not the context's
     -- operations_view, which the next batch's iteration recreates while pipelined massive
@@ -196,184 +199,164 @@ BEGIN
     -- block b - 1 (load_ops_staging), which is hive_accounts.created_at of an account created
     -- in b, and blocks are dated strictly in order. Pipelined massive sync runs this after
     -- the next batch's Stage A has registered that batch's accounts.
-    FOR rec IN
+    -- One statement for all ops: an op is skipped where a check below is not true, as the
+    -- op-by-op loop this replaces skipped it (a NULL check, e.g. a JSON null first element,
+    -- does not skip). pg_input_is_valid skips an op whose 'json' is not JSON without the
+    -- subtransaction an exception handler opens per op.
+    INSERT INTO _follow_ops (op_id, block_num, accounts_until, follower_name, action, follower_id, following, seq_before)
+    WITH ops AS (
         SELECT
-            s.id AS op_id,
+            s.id,
             s.block_num,
-            s.block_date AS accounts_until,
-            s.val
+            s.block_date,
+            -- required_auths empty, exactly one required_posting_auths, which the follower must be
+            s.val->'required_posting_auths'->>0 AS auth_account,
+            CASE WHEN pg_input_is_valid(s.val->>'json', 'jsonb') THEN (s.val->>'json')::jsonb END AS inner_json
         FROM hivemind_app._ops_staging_b s
         WHERE s.block_num BETWEEN _first_block AND _last_block
           AND s.op_type_id = 18
           AND s.val->>'id' = 'follow'
-        ORDER BY s.id
+          AND jsonb_array_length(COALESCE(s.val->'required_auths', '[]'::jsonb)) = 0
+          AND jsonb_array_length(COALESCE(s.val->'required_posting_auths', '[]'::jsonb)) = 1
+    ),
+    arrays AS (
+        -- Legacy compat: a non-array before block 6M is ['follow', data]
+        SELECT
+            o.id, o.block_num, o.block_date, o.auth_account,
+            CASE WHEN jsonb_typeof(o.inner_json) = 'array' THEN o.inner_json
+                 WHEN o.block_num < 6000000 THEN jsonb_build_array('follow', o.inner_json)
+            END AS arr
+        FROM ops o
+        WHERE o.inner_json IS NOT NULL
+    ),
+    data AS (
+        -- ['follow', data]; a 'reblog' is not a follow action
+        SELECT a.id, a.block_num, a.block_date, a.auth_account, a.arr->1 AS d
+        FROM arrays a
+        WHERE jsonb_array_length(a.arr) = 2
+          AND (a.arr->>0 <> 'follow') IS NOT TRUE
+    ),
+    actions AS (
+        SELECT
+            dt.id, dt.block_num, dt.block_date,
+            dt.d->>'follower' AS follower_name,
+            -- ->> gives JSON true/false as text; Python's `False or ''` made them '' (unfollow/unmute)
+            CASE WHEN COALESCE(dt.d->'what'->>0, '') IN ('false', 'true') THEN ''
+                 ELSE COALESCE(dt.d->'what'->>0, '')
+            END AS action,
+            dt.d->'following' AS following_raw
+        FROM data dt
+        WHERE jsonb_typeof(dt.d) = 'object'
+          AND dt.d ? 'follower' AND dt.d ? 'following' AND dt.d ? 'what'
+          AND jsonb_typeof(dt.d->'what') = 'array'
+          AND dt.d->>'follower' <> ''
+          AND (dt.d->>'follower' <> dt.auth_account) IS NOT TRUE
+    ),
+    effective AS (
+        SELECT
+            a.id, a.block_num, a.block_date, a.follower_name, a.action,
+            -- looked up for a reset only, not once per op
+            CASE WHEN a.action IN ('reset_blacklist', 'reset_following_list', 'reset_muted_list',
+                                   'reset_follow_blacklist', 'reset_follow_muted_list', 'reset_all_lists') THEN (
+                SELECT fr.id FROM hivemind_app.hive_accounts fr
+                WHERE fr.name = a.follower_name AND fr.created_at <= a.block_date
+            ) END AS follower_id,
+            CASE WHEN a.action IN ('blog', 'follow', 'ignore', '', 'blacklist', 'unblacklist',
+                                   'follow_blacklist', 'unfollow_blacklist', 'follow_muted', 'unfollow_muted') THEN
+                -- 'following' as the accounts it names, the follower and empty names left out;
+                -- neither an array nor a string skips the op
+                CASE jsonb_typeof(a.following_raw)
+                    WHEN 'array' THEN (
+                        SELECT COALESCE(array_agg(e.name ORDER BY e.n), '{}')
+                        FROM jsonb_array_elements_text(a.following_raw) WITH ORDINALITY e(name, n)
+                        WHERE e.name IS NOT NULL AND e.name <> '' AND e.name <> a.follower_name
+                    )
+                    WHEN 'string' THEN
+                        CASE WHEN a.following_raw #>> '{}' NOT IN ('', a.follower_name)
+                             THEN ARRAY[a.following_raw #>> '{}'] ELSE '{}' END
+                END
+            END AS following
+        FROM actions a
+    )
+    SELECT
+        e.id, e.block_num, e.block_date, e.follower_name, e.action, e.follower_id, e.following,
+        COALESCE(sum(CASE WHEN e.following IS NOT NULL THEN cardinality(e.following)
+                          WHEN e.action IN ('reset_muted_list', 'reset_follow_muted_list', 'reset_all_lists') THEN 1
+                          ELSE 0 END)
+                 OVER (ORDER BY e.id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0)
+    FROM effective e
+    WHERE e.following IS NOT NULL OR e.follower_id IS NOT NULL;
+
+    INSERT INTO _follow_actions (follower_name, following_name, action, block_num, op_seq, accounts_until)
+    SELECT o.follower_name, f.name, o.action, o.block_num, o.seq_before + f.n, o.accounts_until
+    FROM _follow_ops o
+    CROSS JOIN LATERAL unnest(o.following) WITH ORDINALITY f(name, n);
+
+    -- ignore mutes; follow, blog and '' unmute (Phase 2 deletes their muted row)
+    INSERT INTO _mute_actions (list, follower_name, following_name, block_num, op_seq, is_set, accounts_until)
+    SELECT CASE WHEN fa.action LIKE '%follow_muted' THEN 2 ELSE 1 END,
+           fa.follower_name, fa.following_name, fa.block_num, fa.op_seq,
+           fa.action IN ('ignore', 'follow_muted'), fa.accounts_until
+    FROM _follow_actions fa
+    WHERE fa.action IN ('ignore', 'blog', 'follow', '', 'follow_muted', 'unfollow_muted');
+
+    -- Every follow/blog action of an op notifies, before the dedup, as the old Python path
+    -- did per operation: the notification counters depend on it.
+    INSERT INTO _follow_notifications (follower_name, following_name, block_num, op_seq)
+    SELECT fa.follower_name, fa.following_name, fa.block_num, fa.op_seq
+    FROM _follow_actions fa
+    WHERE fa.action IN ('blog', 'follow');
+
+    -- The resets (rare), in op order: each applies at once to the lists and drops the list
+    -- actions of the follower's earlier ops (op_seq up to its seq_before), not its later ones.
+    FOR rec IN
+        SELECT o.follower_name, o.follower_id, o.action, o.block_num, o.accounts_until, o.seq_before
+        FROM _follow_ops o
+        WHERE o.following IS NULL
+        ORDER BY o.op_id
     LOOP
-        _val := rec.val;
-
-        -- Auth validation: required_auths must be empty, required_posting_auths must have exactly 1
-        IF jsonb_array_length(COALESCE(_val->'required_auths', '[]'::jsonb)) != 0 THEN
-            CONTINUE;
-        END IF;
-        IF jsonb_array_length(COALESCE(_val->'required_posting_auths', '[]'::jsonb)) != 1 THEN
-            CONTINUE;
-        END IF;
-        _auth_account := _val->'required_posting_auths'->>0;
-
-        -- Parse inner JSON (double-encoded: the 'json' field is a JSON string)
-        BEGIN
-            _inner_json := (_val->>'json')::jsonb;
-        EXCEPTION WHEN OTHERS THEN
-            CONTINUE;  -- Invalid JSON, skip
-        END;
-
-        -- Legacy compat: if not array and block < 6M, wrap as ['follow', data]
-        IF jsonb_typeof(_inner_json) != 'array' THEN
-            IF rec.block_num < 6000000 THEN
-                _inner_json := jsonb_build_array('follow', _inner_json);
-            ELSE
-                CONTINUE;
-            END IF;
-        END IF;
-
-        -- Must be array of length 2
-        IF jsonb_array_length(_inner_json) != 2 THEN
-            CONTINUE;
-        END IF;
-
-        -- First element must be 'follow' (skip 'reblog' — handled by Python)
-        IF _inner_json->>0 != 'follow' THEN
-            CONTINUE;
-        END IF;
-
-        -- Second element must be an object
-        _data := _inner_json->1;
-        IF jsonb_typeof(_data) != 'object' THEN
-            CONTINUE;
-        END IF;
-
-        -- Must have 'follower', 'following', 'what' keys; 'what' must be array
-        IF NOT (_data ? 'follower' AND _data ? 'following' AND _data ? 'what') THEN
-            CONTINUE;
-        END IF;
-        IF jsonb_typeof(_data->'what') != 'array' THEN
-            CONTINUE;
-        END IF;
-
-        _what_action := COALESCE(_data->'what'->>0, '');
-        -- PostgreSQL ->> converts boolean false/true to text 'false'/'true';
-        -- normalize to '' (= unfollow/unmute) to match Python's `False or '' → ''`.
-        IF _what_action IN ('false', 'true') THEN
-            _what_action := '';
-        END IF;
-        _follower_name := _data->>'follower';
-
-        -- Follower must match auth account
-        IF _follower_name IS NULL OR _follower_name = '' OR _follower_name != _auth_account THEN
-            CONTINUE;
-        END IF;
-
-        -- Handle reset actions immediately (they're rare and affect all rows for a follower)
-        -- These need follower_id resolved upfront; non-reset actions defer to Phase 2 bulk JOIN
-        IF _what_action LIKE 'reset_%' THEN
-            SELECT id INTO _follower_id FROM hivemind_app.hive_accounts
-            WHERE name = _follower_name AND created_at <= rec.accounts_until;
-            IF _follower_id IS NULL THEN
-                CONTINUE;
-            END IF;
-        END IF;
-
-        IF _what_action = 'reset_blacklist' THEN
+        IF rec.action = 'reset_blacklist' THEN
             PERFORM hivemind_app.reset_blacklisted(
-                ARRAY[ROW(_follower_id, NULL, rec.block_num)::hivemind_app.blacklist_ids]);
-            DELETE FROM _follow_actions WHERE follower_name = _follower_name
+                ARRAY[ROW(rec.follower_id, NULL, rec.block_num)::hivemind_app.blacklist_ids]);
+            DELETE FROM _follow_actions WHERE follower_name = rec.follower_name AND op_seq <= rec.seq_before
                 AND action IN ('blacklist', 'unblacklist');
-            CONTINUE;
-        ELSIF _what_action = 'reset_following_list' THEN
+        ELSIF rec.action = 'reset_following_list' THEN
             PERFORM hivemind_app.reset_follows(
-                ARRAY[ROW(_follower_id, NULL, rec.block_num)::hivemind_app.follow_ids]);
-            DELETE FROM _follow_actions WHERE follower_name = _follower_name
+                ARRAY[ROW(rec.follower_id, NULL, rec.block_num)::hivemind_app.follow_ids]);
+            DELETE FROM _follow_actions WHERE follower_name = rec.follower_name AND op_seq <= rec.seq_before
                 AND action IN ('blog', 'follow');
-            CONTINUE;
-        ELSIF _what_action = 'reset_muted_list' THEN
-            _op_seq := _op_seq + 1;
-            PERFORM hivemind_app.record_mute_reset(1::SMALLINT, _follower_name, _follower_id, rec.block_num, _op_seq, rec.accounts_until);
+        ELSIF rec.action = 'reset_muted_list' THEN
+            PERFORM hivemind_app.record_mute_reset(1::SMALLINT, rec.follower_name, rec.follower_id, rec.block_num, rec.seq_before + 1, rec.accounts_until);
             PERFORM hivemind_app.reset_muted(
-                ARRAY[ROW(_follower_id, NULL, rec.block_num)::hivemind_app.mute_ids]);
-            DELETE FROM _follow_actions WHERE follower_name = _follower_name
+                ARRAY[ROW(rec.follower_id, NULL, rec.block_num)::hivemind_app.mute_ids]);
+            DELETE FROM _follow_actions WHERE follower_name = rec.follower_name AND op_seq <= rec.seq_before
                 AND action = 'ignore';
-            CONTINUE;
-        ELSIF _what_action = 'reset_follow_blacklist' THEN
+        ELSIF rec.action = 'reset_follow_blacklist' THEN
             PERFORM hivemind_app.reset_follow_blacklisted(
-                ARRAY[ROW(_follower_id, NULL, rec.block_num)::hivemind_app.follow_blacklist_ids]);
-            DELETE FROM _follow_actions WHERE follower_name = _follower_name
+                ARRAY[ROW(rec.follower_id, NULL, rec.block_num)::hivemind_app.follow_blacklist_ids]);
+            DELETE FROM _follow_actions WHERE follower_name = rec.follower_name AND op_seq <= rec.seq_before
                 AND action IN ('follow_blacklist', 'unfollow_blacklist');
-            CONTINUE;
-        ELSIF _what_action = 'reset_follow_muted_list' THEN
-            _op_seq := _op_seq + 1;
-            PERFORM hivemind_app.record_mute_reset(2::SMALLINT, _follower_name, _follower_id, rec.block_num, _op_seq, rec.accounts_until);
+        ELSIF rec.action = 'reset_follow_muted_list' THEN
+            PERFORM hivemind_app.record_mute_reset(2::SMALLINT, rec.follower_name, rec.follower_id, rec.block_num, rec.seq_before + 1, rec.accounts_until);
             PERFORM hivemind_app.reset_follow_muted(
-                ARRAY[ROW(_follower_id, NULL, rec.block_num)::hivemind_app.follow_mute_ids]);
-            DELETE FROM _follow_actions WHERE follower_name = _follower_name
+                ARRAY[ROW(rec.follower_id, NULL, rec.block_num)::hivemind_app.follow_mute_ids]);
+            DELETE FROM _follow_actions WHERE follower_name = rec.follower_name AND op_seq <= rec.seq_before
                 AND action IN ('follow_muted', 'unfollow_muted');
-            CONTINUE;
-        ELSIF _what_action = 'reset_all_lists' THEN
-            _op_seq := _op_seq + 1;
-            PERFORM hivemind_app.record_mute_reset(1::SMALLINT, _follower_name, _follower_id, rec.block_num, _op_seq, rec.accounts_until);
-            PERFORM hivemind_app.record_mute_reset(2::SMALLINT, _follower_name, _follower_id, rec.block_num, _op_seq, rec.accounts_until);
+        ELSIF rec.action = 'reset_all_lists' THEN
+            PERFORM hivemind_app.record_mute_reset(1::SMALLINT, rec.follower_name, rec.follower_id, rec.block_num, rec.seq_before + 1, rec.accounts_until);
+            PERFORM hivemind_app.record_mute_reset(2::SMALLINT, rec.follower_name, rec.follower_id, rec.block_num, rec.seq_before + 1, rec.accounts_until);
             PERFORM hivemind_app.reset_follows(
-                ARRAY[ROW(_follower_id, NULL, rec.block_num)::hivemind_app.follow_ids]);
+                ARRAY[ROW(rec.follower_id, NULL, rec.block_num)::hivemind_app.follow_ids]);
             PERFORM hivemind_app.reset_muted(
-                ARRAY[ROW(_follower_id, NULL, rec.block_num)::hivemind_app.mute_ids]);
+                ARRAY[ROW(rec.follower_id, NULL, rec.block_num)::hivemind_app.mute_ids]);
             PERFORM hivemind_app.reset_blacklisted(
-                ARRAY[ROW(_follower_id, NULL, rec.block_num)::hivemind_app.blacklist_ids]);
+                ARRAY[ROW(rec.follower_id, NULL, rec.block_num)::hivemind_app.blacklist_ids]);
             PERFORM hivemind_app.reset_follow_blacklisted(
-                ARRAY[ROW(_follower_id, NULL, rec.block_num)::hivemind_app.follow_blacklist_ids]);
+                ARRAY[ROW(rec.follower_id, NULL, rec.block_num)::hivemind_app.follow_blacklist_ids]);
             PERFORM hivemind_app.reset_follow_muted(
-                ARRAY[ROW(_follower_id, NULL, rec.block_num)::hivemind_app.follow_mute_ids]);
-            DELETE FROM _follow_actions WHERE follower_name = _follower_name;
-            CONTINUE;
+                ARRAY[ROW(rec.follower_id, NULL, rec.block_num)::hivemind_app.follow_mute_ids]);
+            DELETE FROM _follow_actions WHERE follower_name = rec.follower_name AND op_seq <= rec.seq_before;
         END IF;
-
-        -- Normalize 'following' to array of names (required for non-reset actions)
-        _following_raw := _data->'following';
-        IF jsonb_typeof(_following_raw) = 'array' THEN
-            SELECT array_agg(elem) INTO _following_arr
-            FROM jsonb_array_elements_text(_following_raw) AS elem
-            WHERE elem IS NOT NULL AND elem != '' AND elem != _follower_name;
-        ELSIF jsonb_typeof(_following_raw) = 'string' THEN
-            _following_name := _following_raw #>> '{}';
-            IF _following_name IS NOT NULL AND _following_name != '' AND _following_name != _follower_name THEN
-                _following_arr := ARRAY[_following_name];
-            ELSE
-                _following_arr := '{}';
-            END IF;
-        ELSE
-            CONTINUE;
-        END IF;
-
-        -- Collect actions into temp table instead of executing DML per-row
-        IF _what_action IN ('blog', 'follow', 'ignore', '', 'blacklist', 'unblacklist',
-                            'follow_blacklist', 'unfollow_blacklist', 'follow_muted', 'unfollow_muted') THEN
-            FOREACH _following_name IN ARRAY COALESCE(_following_arr, '{}') LOOP
-                _op_seq := _op_seq + 1;
-                INSERT INTO _follow_actions (follower_name, following_name, action, block_num, op_seq, accounts_until)
-                VALUES (_follower_name, _following_name, _what_action, rec.block_num, _op_seq, rec.accounts_until);
-                -- ignore mutes; follow, blog and '' unmute (Phase 2 deletes their muted row)
-                IF _what_action IN ('ignore', 'blog', 'follow', '', 'follow_muted', 'unfollow_muted') THEN
-                    INSERT INTO _mute_actions (list, follower_name, following_name, block_num, op_seq, is_set, accounts_until)
-                    VALUES (CASE WHEN _what_action LIKE '%follow_muted' THEN 2 ELSE 1 END,
-                            _follower_name, _following_name, rec.block_num, _op_seq,
-                            _what_action IN ('ignore', 'follow_muted'), rec.accounts_until);
-                END IF;
-                -- Collect follow notifications inline (Phase 1) to match old Python path where
-                -- every follow/blog op generates a notification before dedup, preserving counter values
-                IF _what_action IN ('blog', 'follow') THEN
-                    INSERT INTO _follow_notifications (follower_name, following_name, block_num, op_seq)
-                    VALUES (_follower_name, _following_name, rec.block_num, _op_seq);
-                END IF;
-            END LOOP;
-        END IF;
-        -- Unknown action types are silently ignored (matching Python behavior)
     END LOOP;
 
     -- Before Phase 2 applies the actions: the lists still hold the state before them,
@@ -381,7 +364,6 @@ BEGIN
     IF _record_mutes THEN
         PERFORM hivemind_app.record_batch_mute_changes();
     END IF;
-    UPDATE hivemind_app._batch_queue SET follows_applied = TRUE WHERE first_block = _first_block;
 
     -- ========== PHASE 2: Bulk DML using set-based operations ==========
 
@@ -390,6 +372,7 @@ BEGIN
         -- Persist follow events for notification flush (survives cross-connection Phase 4→6)
         INSERT INTO hivemind_app._follow_notification_events (follower_name, following_name, block_num, op_seq)
         SELECT fn.follower_name, fn.following_name, fn.block_num, fn.op_seq FROM _follow_notifications fn;
+        UPDATE hivemind_app._batch_queue SET follows_applied = TRUE WHERE first_block = _first_block;
         RETURN QUERY SELECT follower_name, following_name, block_num FROM _follow_notifications ORDER BY block_num, op_seq;
         RETURN;
     END IF;
@@ -403,6 +386,9 @@ BEGIN
     --     Within each group, for each (follower, following) pair keep only the LAST action
     --     of those whose accounts exist by the action's block: one of an account that does
     --     not exist yet never takes effect, nor hides an earlier one.
+    --     Stored in (follower_id, following_id) order, the key order of the lists' unique
+    --     indexes: the statements below then visit their index pages in order, not once per
+    --     name order's random jump.
     DROP TABLE IF EXISTS _final_actions;
     CREATE TEMP TABLE _final_actions AS
     WITH action_groups AS (
@@ -417,31 +403,41 @@ BEGIN
         FROM _follow_actions fa
         JOIN hivemind_app.hive_accounts fr ON fr.name = fa.follower_name AND fr.created_at <= fa.accounts_until
         JOIN hivemind_app.hive_accounts fo ON fo.name = fa.following_name AND fo.created_at <= fa.accounts_until
+    ),
+    last_actions AS (
+        SELECT DISTINCT ON (ag.follower_name, ag.following_name, ag.action_group)
+               ag.follower_id, ag.follower_name,
+               ag.following_id, ag.following_name,
+               ag.action, ag.block_num, ag.op_seq
+        FROM action_groups ag
+        ORDER BY ag.follower_name, ag.following_name, ag.action_group, ag.op_seq DESC
     )
-    SELECT DISTINCT ON (ag.follower_name, ag.following_name, ag.action_group)
-           ag.follower_id, ag.follower_name,
-           ag.following_id, ag.following_name,
-           ag.action, ag.block_num, ag.op_seq
-    FROM action_groups ag
-    ORDER BY ag.follower_name, ag.following_name, ag.action_group, ag.op_seq DESC;
+    SELECT la.* FROM last_actions la
+    ORDER BY la.follower_id, la.following_id;
 
     -- Add index for efficient lookups in subsequent operations
     CREATE INDEX ON _final_actions (action);
 
+    -- The follows each statement below inserts (+1) or deletes (-1), for the counters.
+    CREATE TEMP TABLE _follow_count_changes (
+        follower INT NOT NULL,
+        following INT NOT NULL,
+        delta INT NOT NULL
+    );
+
     -- ---- FOLLOW actions ('blog', 'follow') ----
 
-    -- Insert new follows, update block_num for existing ones
-    -- Track which ones are genuinely new (for counter updates)
-    CREATE TEMP TABLE _new_follows AS
+    -- Insert new follows, update block_num for existing ones; only a fresh insert
+    -- (xmax = 0, not an update of an existing row) counts
     WITH ins AS (
         INSERT INTO hivemind_app.follows (follower, following, block_num, follower_name)
         SELECT follower_id, following_id, block_num, follower_name
         FROM _final_actions WHERE action IN ('blog', 'follow')
         ON CONFLICT (follower, following) DO UPDATE SET block_num = EXCLUDED.block_num
-        RETURNING follower, following,
-                  -- xmax = 0 means it was a fresh insert, not an update of existing row
-                  (xmax = 0) AS is_new
-    ) SELECT * FROM ins;
+        RETURNING follower, following, (xmax = 0) AS is_new
+    )
+    INSERT INTO _follow_count_changes (follower, following, delta)
+    SELECT ins.follower, ins.following, 1 FROM ins WHERE ins.is_new;
 
     -- Delete from muted for all new follows (regardless of whether follow was new or existing)
     DELETE FROM hivemind_app.muted m
@@ -449,37 +445,8 @@ BEGIN
     WHERE fa.action IN ('blog', 'follow')
       AND m.follower = fa.follower_id AND m.following = fa.following_id;
 
-    -- Update following counters for genuinely new follows
-    -- The locked CTE pre-locks hive_accounts rows in id order to prevent deadlocks
-    -- when concurrent transactions (e.g. process_account_updates) lock the same rows.
-    -- The UPDATE reads its counts from locked: PostgreSQL never runs an unreferenced SELECT CTE.
-    WITH delta AS (
-        SELECT follower AS account_id, count(*) AS cnt FROM _new_follows WHERE is_new GROUP BY follower
-    ),
-    locked AS (
-        SELECT ha.id, d.cnt FROM hivemind_app.hive_accounts ha
-        JOIN delta d ON ha.id = d.account_id ORDER BY ha.id FOR UPDATE OF ha
-    )
-    UPDATE hivemind_app.hive_accounts ha
-    SET following = following + locked.cnt
-    FROM locked WHERE ha.id = locked.id;
-
-    -- Update followers counters for genuinely new follows
-    WITH delta AS (
-        SELECT following AS account_id, count(*) AS cnt FROM _new_follows WHERE is_new GROUP BY following
-    ),
-    locked AS (
-        SELECT ha.id, d.cnt FROM hivemind_app.hive_accounts ha
-        JOIN delta d ON ha.id = d.account_id ORDER BY ha.id FOR UPDATE OF ha
-    )
-    UPDATE hivemind_app.hive_accounts ha
-    SET followers = followers + locked.cnt
-    FROM locked WHERE ha.id = locked.id;
-
     -- Follow notifications were already collected in Phase 1 (inline with _follow_actions)
     -- to match old Python path's per-operation notification generation before dedup.
-
-    DROP TABLE _new_follows;
 
     -- ---- IGNORE (mute) actions ----
 
@@ -489,79 +456,58 @@ BEGIN
     FROM _final_actions WHERE action = 'ignore'
     ON CONFLICT (follower, following) DO UPDATE SET block_num = EXCLUDED.block_num;
 
-    -- Delete from follows + track which were actually deleted (for counter updates)
-    CREATE TEMP TABLE _deleted_follows_ignore AS
+    -- Delete from follows; the deleted ones count
     WITH del AS (
         DELETE FROM hivemind_app.follows f
         USING _final_actions fa
         WHERE fa.action = 'ignore'
           AND f.follower = fa.follower_id AND f.following = fa.following_id
         RETURNING f.follower, f.following
-    ) SELECT * FROM del;
-
-    -- Decrement following counters (deterministic lock order to prevent deadlocks)
-    WITH delta AS (
-        SELECT follower AS account_id, count(*) AS cnt FROM _deleted_follows_ignore GROUP BY follower
-    ),
-    locked AS (
-        SELECT ha.id, d.cnt FROM hivemind_app.hive_accounts ha
-        JOIN delta d ON ha.id = d.account_id ORDER BY ha.id FOR UPDATE OF ha
     )
-    UPDATE hivemind_app.hive_accounts ha
-    SET following = following - locked.cnt
-    FROM locked WHERE ha.id = locked.id;
-
-    -- Decrement followers counters (deterministic lock order to prevent deadlocks)
-    WITH delta AS (
-        SELECT following AS account_id, count(*) AS cnt FROM _deleted_follows_ignore GROUP BY following
-    ),
-    locked AS (
-        SELECT ha.id, d.cnt FROM hivemind_app.hive_accounts ha
-        JOIN delta d ON ha.id = d.account_id ORDER BY ha.id FOR UPDATE OF ha
-    )
-    UPDATE hivemind_app.hive_accounts ha
-    SET followers = followers - locked.cnt
-    FROM locked WHERE ha.id = locked.id;
-
-    DROP TABLE _deleted_follows_ignore;
+    INSERT INTO _follow_count_changes (follower, following, delta)
+    SELECT del.follower, del.following, -1 FROM del;
 
     -- ---- UNFOLLOW actions (action = '') ----
 
-    -- Delete from follows + track deletions for counter updates
-    CREATE TEMP TABLE _deleted_follows_unfollow AS
     WITH del AS (
         DELETE FROM hivemind_app.follows f
         USING _final_actions fa
         WHERE fa.action = ''
           AND f.follower = fa.follower_id AND f.following = fa.following_id
         RETURNING f.follower, f.following
-    ) SELECT * FROM del;
+    )
+    INSERT INTO _follow_count_changes (follower, following, delta)
+    SELECT del.follower, del.following, -1 FROM del;
 
-    -- Decrement following counters (deterministic lock order to prevent deadlocks)
+    -- The following and followers counters, each account's row updated once with the net
+    -- change of the three statements above (they act on distinct pairs: the dedup keeps one
+    -- follow group action per pair). The locked CTE pre-locks the hive_accounts rows in id
+    -- order, in one pass, so that no transaction locking them in the same way deadlocks
+    -- with it. The UPDATE reads its counts from locked: PostgreSQL never runs an unreferenced
+    -- SELECT CTE.
     WITH delta AS (
-        SELECT follower AS account_id, count(*) AS cnt FROM _deleted_follows_unfollow GROUP BY follower
+        SELECT c.account_id, sum(c.following_delta) AS following_delta, sum(c.followers_delta) AS followers_delta
+        FROM (
+            SELECT fc.follower AS account_id, fc.delta AS following_delta, 0 AS followers_delta
+            FROM _follow_count_changes fc
+            UNION ALL
+            SELECT fc.following, 0, fc.delta
+            FROM _follow_count_changes fc
+        ) c
+        GROUP BY c.account_id
     ),
     locked AS (
-        SELECT ha.id, d.cnt FROM hivemind_app.hive_accounts ha
-        JOIN delta d ON ha.id = d.account_id ORDER BY ha.id FOR UPDATE OF ha
+        SELECT ha.id, d.following_delta, d.followers_delta FROM hivemind_app.hive_accounts ha
+        JOIN delta d ON ha.id = d.account_id
+        WHERE d.following_delta <> 0 OR d.followers_delta <> 0
+        ORDER BY ha.id FOR UPDATE OF ha
     )
     UPDATE hivemind_app.hive_accounts ha
-    SET following = following - locked.cnt
+    SET following = ha.following + locked.following_delta,
+        followers = ha.followers + locked.followers_delta
     FROM locked WHERE ha.id = locked.id;
 
-    -- Decrement followers counters (deterministic lock order to prevent deadlocks)
-    WITH delta AS (
-        SELECT following AS account_id, count(*) AS cnt FROM _deleted_follows_unfollow GROUP BY following
-    ),
-    locked AS (
-        SELECT ha.id, d.cnt FROM hivemind_app.hive_accounts ha
-        JOIN delta d ON ha.id = d.account_id ORDER BY ha.id FOR UPDATE OF ha
-    )
-    UPDATE hivemind_app.hive_accounts ha
-    SET followers = followers - locked.cnt
-    FROM locked WHERE ha.id = locked.id;
-
-    DROP TABLE _deleted_follows_unfollow;
+    DROP TABLE _follow_count_changes;
 
     -- Delete from muted for unfollow actions
     DELETE FROM hivemind_app.muted m
@@ -617,6 +563,11 @@ BEGIN
     -- Persist follow events for notification flush (survives cross-connection Phase 4→6)
     INSERT INTO hivemind_app._follow_notification_events (follower_name, following_name, block_num, op_seq)
     SELECT fn.follower_name, fn.following_name, fn.block_num, fn.op_seq FROM _follow_notifications fn;
+
+    -- The marker last, just before the commit: the post data flush (PostDataCache.flush) and
+    -- the post tags lane set their markers on the same _batch_queue row beside this lane, and
+    -- an UPDATE holds the row until its transaction ends.
+    UPDATE hivemind_app._batch_queue SET follows_applied = TRUE WHERE first_block = _first_block;
 
     -- Return notification data for Follow actions (ordered by block_num for correct
     -- notification counter generation in Python's UniqueCounter)

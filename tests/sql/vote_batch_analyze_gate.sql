@@ -1,7 +1,7 @@
--- prepare_votes_from_staging analyzes _vote_batch for a fill of staging_analyze_min_rows()
--- rows or more only when the connection has not analyzed one yet, or the fill is more
--- than twice or less than half the rows of the last one analyzed. The table's analyze
--- count tells whether a fill was analyzed. Seeds its own accounts and _ops_staging rows
+-- prepare_votes_partition analyzes its session's _vote_batch for a fill of
+-- staging_analyze_min_rows() rows or more only when the connection has not analyzed one
+-- yet, or the fill is more than twice or less than half the rows of the last one analyzed.
+-- The table's analyze count tells whether a fill was analyzed. Seeds its own accounts and _ops_staging rows
 -- in a transaction it rolls back, so it runs on any installed hivemind schema:
 --
 --   psql -v ON_ERROR_STOP=1 -d <hivemind url> -f tests/sql/vote_batch_analyze_gate.sql
@@ -20,15 +20,15 @@ DECLARE
   _before BIGINT;
 BEGIN
   PERFORM pg_stat_clear_snapshot();
-  _before := pg_stat_get_analyze_count('hivemind_app._vote_batch'::regclass);
-  TRUNCATE hivemind_app._ops_staging, hivemind_app._vote_batch;
+  _before := COALESCE(pg_stat_get_analyze_count(to_regclass('pg_temp._vote_batch')), 0);
+  TRUNCATE hivemind_app._ops_staging;
   INSERT INTO hivemind_app._ops_staging (id, block_num, block_date, op_type_id, val)
   SELECT g, g, '2016-06-03', 0,
     jsonb_build_object('voter', 'vg-voter', 'author', 'vg-author', 'permlink', 'vg-p' || g, 'weight', 100)
   FROM generate_series(1, _rows) g;
-  PERFORM hivemind_app.prepare_votes_from_staging();
+  PERFORM hivemind_app.prepare_votes_partition(0, 1);
   PERFORM pg_stat_clear_snapshot();
-  RETURN pg_stat_get_analyze_count('hivemind_app._vote_batch'::regclass) > _before;
+  RETURN pg_stat_get_analyze_count('pg_temp._vote_batch'::regclass) > _before;
 END
 $$;
 

@@ -254,6 +254,7 @@ SQL_TESTS = [
     "tests/sql/condenser_get_followers.sql",
     "tests/sql/dispatch_lite_intercept.sql",
     "tests/sql/votes_partitioned_upsert.sql",
+    "tests/sql/follows_set_based.sql",
     "tests/sql/massive_batch_block_by_block.sql",
     "tests/sql/pipelined_stage_order.sql",
     "tests/sql/post_batches_staged_join.sql",

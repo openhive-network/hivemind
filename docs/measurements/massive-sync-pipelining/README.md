@@ -502,7 +502,7 @@ restart reloads every batch from HAF.
 `[STAGE-TIMING]` lines now name their phases (format above):
 - **The A line** gives Stage A's phases: `staging_reset_a`, `load`, `accounts_community`, `posts`, `community_post`.
 - **The B line** gives Stage B's sequential phases (`parallel`, `flush`, `notify`, `vacuum`, `staging_reset`), then
-  Phase 4's lanes and sub-phases: `votes_prepare` (with `votes_resolve` inside it since #573), `votes_upsert`,
+  Phase 4's lanes and sub-phases: `votes_prepare` (with `votes_resolve` inside it since #573, and `votes_draw` since #606), `votes_upsert`,
   `rshares_incr` (`MASSIVE_WITH_INDEXES`),
   `payouts`, `votes_payouts` (the whole lane), `reblogs`, `follows`, `cache_merge` (when it ran) and
   `account_updates` (4b).
@@ -1203,3 +1203,83 @@ run's B lines show it, with `flush` and `notify` among the lanes. The issue's ot
 splitting the payouts' op scan or the vote preparation further, and moving the posts phase's permlink insert off
 `draw_posts_partitions_ids`. Which lane is longest once the flush is off the serial tail is what that run's B lines
 decide.
+
+## Stage B's vote preparation and follows lane (#606)
+
+The 2026-12-05 rebuild (hivemind aidev-14ba425d, #603's B line) gave, per batch at 13–20 M: Stage B 4.00 s against
+Stage A's 3.50 s; the `votes_payouts` lane 3.36 s, of which `votes_prepare` 1.71 s (`votes_resolve` 0.43 s); the
+`follows` lane 3.15 s; the flush 1.90 s, of which 0.78 s `lock_wait_flush`. Both long lanes set the critical path, so
+this change shortens both.
+
+### Vote preparation: every partition parses its own share
+
+`votes_prepare` was three steps: `prepare_votes_from_staging` on one session parsed every vote op and
+`effective_comment_vote` op of the batch, grouped them per voter, post and block, looked up the accounts, and ranked
+every row (`ord`, a `row_number()` over the batch); the resolve partitions then looked up the posts; `draw_vote_ids`
+drew the ids. Only the 0.43 s resolve ran in parallel. Now:
+
+1. `prepare_votes_partition(_part, _parts)`, one per vote worker at once: takes the ops of the posts whose
+   `hashtext(author/permlink) % _parts` is its own (the split the resolve and payout partitions already used), parses,
+   groups and looks up the accounts of only those, into a temporary `_vote_batch` of its session, then resolves and
+   folds them into `_vote_folded` in the same transaction, as the resolve did.
+2. `draw_vote_ids(_parts)`, on `Votes.db`: draws the ids in the order of each folded row's first resolved block, then
+   voter, author and permlink, the order the batch-wide `ord` gave (a folded row took its first resolved row's
+   `ord`, and within a row the names are fixed, so the smallest `ord` is the smallest block). The same comparison of
+   the same text values in the database's collation gives the same order, so every id is drawn as before.
+
+`_vote_batch` is a temporary table so that each session's analyze gate describes its own fills and no partition waits
+on another's `ANALYZE`, whose `ShareUpdateExclusiveLock` lasts to the end of the transaction. The shared table is
+dropped; partition 0 drops the `_vote_folded` rows of partitions a run with more workers left, and the draw reads only
+partitions below `_parts`. A deadlock retry or a replay runs every partition again, which replaces its rows; nothing
+commits an id before the draw, as before. `votes_draw` times the serial draw; `votes_resolve` now times the whole
+parallel step, the parse included.
+
+### Follows lane: one statement for the parse
+
+`process_follows_for_blocks` parsed the batch's follow ops in a PL/pgSQL loop, an exception block (a subtransaction)
+per op for the inner JSON, and one-row `INSERT`s into `_follow_actions`, `_mute_actions` and `_follow_notifications` per
+account named. Production's `pg_stat_statements` over 0–33 M (`docs/measurements/posts-phase-profile/data/production/`)
+counts 155.7 M of those `_follow_actions` inserts and 133.3 M notification inserts in 33,270 calls; the function took
+4,918 s, of which its listed statements about 3,100 s. Now:
+
+- one `INSERT … SELECT` parses every op into `_follow_ops` (one row per op that takes effect), skipping an op wherever
+  a check of the loop was true (a NULL check, e.g. a JSON null first element or author, does not skip, as in the loop);
+  `pg_input_is_valid(…, 'jsonb')` replaces the exception block. Each op's `seq_before`, a running sum of what the ops
+  before it used, gives every action and mute reset the `op_seq` the loop's counter gave;
+- three set-based inserts fill `_follow_actions`, `_mute_actions` and `_follow_notifications` from it;
+- the resets, rare, still run one by one in op order, each dropping the follower's list actions of earlier ops
+  (`op_seq <= seq_before`), as the loop's delete of what it had collected so far did.
+
+Phase 2 is the same set of statements with two changes. `_final_actions` is stored in `(follower_id, following_id)`
+order, the key order of the lists' primary keys, so the upsert into `follows` (1,319 s in the same profile, 4.6 M
+blocks read) and the deletes walk the indexes in order, not in name order. And the following/followers counters are
+one `UPDATE` of each account's net change instead of six statements, two per kind of change; the three changes act on
+distinct pairs (the dedup keeps one follow group action per pair), so the sums are the same.
+
+### lock_wait_flush: the batch's `_batch_queue` row
+
+The flush ends with `UPDATE _batch_queue SET post_data_applied` on the batch's row. The follows lane set
+`follows_applied` on the same row right after its Phase 1, and held the row lock until it committed, through all of
+Phase 2; the post tags lane sets its marker as its last statement. Since #603 the flush runs beside both, so it waited
+for the follows lane's Phase 2 to end before it could commit. `follows_applied` is now the follows lane's last
+statement, as `post_tags_applied` is the tags lane's, so each marker holds the row only for its commit. The flush still
+reads nothing the follows write, and the marker commits with the lane's work as before. With the flush off the
+critical path the wait cost no batch time, but it held the flush's connection and transaction open.
+
+### Checked
+
+- `tests/sql/follows_set_based.sql`: the loop of #603, kept in the test, against `process_follows_for_blocks` on 50 ops
+  that cover each skip, every action and reset with actions before and after it, filtered names, accounts created
+  after an action's block and the 6 M legacy form: the same lists, counters, mute changes, notification events,
+  returned notifications and marker, after the phase and after its replay.
+- `tests/sql/votes_partitioned_upsert.sql`: the partitions against `process_votes_from_staging`, ids included, with
+  stale rows of a run with more partitions; `tests/sql/vote_batch_analyze_gate.sql`: the gate on the temporary table.
+- `tests/utils/test_votes_workers.py`, `tests/utils/test_pipelined_massive_sync.py`: the call order and the times.
+
+### Not measured here
+
+Workflows cannot read steem-20's logs or database, so neither gain was measured on production. The next steem-20 run's
+B lines show `votes_resolve`, `votes_draw`, `follows` and `lock_wait_flush`. What this does not do: split the follows'
+Phase 2 across connections (the counter updates of different followers meet on the followed accounts' rows), or touch
+`payouts` (0.86 s) and `votes_upsert` (0.80 s), the rest of the votes lane.
+
