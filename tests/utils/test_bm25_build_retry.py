@@ -108,7 +108,7 @@ def _run(
     stubs['_reputation_rescore_due'] = staticmethod(lambda *a: True)
     stubs['_finish_hive_posts'] = staticmethod(hive_posts or _recompute(calls, recompute_delay))
     with (
-        patch.multiple(DbState, db=MagicMock(return_value=MagicMock()), **stubs),
+        patch.multiple(DbState, db=MagicMock(return_value=build_db), **stubs),
         patch.object(DbState, '_run_vacuum', staticmethod(fake_vacuum)),
         patch.object(DbState, '_post_data_frozen', False),
         patch.object(DbState, '_finalize_completion_marker', staticmethod(fake_marker)),

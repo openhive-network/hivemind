@@ -25,6 +25,7 @@ def _run(
     last_completed: int = 100,
     rescore_pending: bool = False,
     rescore_due: bool = True,
+    bm25_built: bool = True,
 ) -> tuple[bool, list[tuple[Any, ...]]]:
     """Run _finish_all_tables with recorded task order and an optional interrupt point.
 
@@ -58,6 +59,7 @@ def _run(
     patches['_reputation_rescore_pending'] = staticmethod(lambda db: rescore_pending)
     patches['_reputation_rescore_due'] = staticmethod(fake_due)
     patches['_defer_reputation_notification_scores'] = staticmethod(fake_defer)
+    patches['_bm25_index_exists'] = staticmethod(lambda db: bm25_built)
     with (
         patch.multiple(DbState, **patches),
         patch.object(DbState, 'process_tasks_in_threads', staticmethod(fake_tasks)),
@@ -144,3 +146,18 @@ def test_interrupt_before_marker_leaves_marker_unset():
     assert completed is False
     assert any(c[0] == 'parallel' for c in calls), "fills should have run before the interrupt"
     assert not any(c[0] == 'marker' for c in calls), "marker must not be set on an interrupted finalization"
+
+
+def test_no_bm25_task_when_the_index_phase_built_it() -> None:
+    """A BM25 task with nothing to build would only wait for the recompute, and log that wait as a build."""
+    for preconditions in (True, False):
+        _, calls = _run(massive_sync_preconditions=preconditions, bm25_built=True)
+        part0 = next(c[1] for c in calls if c[0] == 'parallel')
+        assert 'bm25_index' not in part0
+
+
+def test_bm25_task_when_the_index_is_missing() -> None:
+    for preconditions in (True, False):
+        _, calls = _run(massive_sync_preconditions=preconditions, bm25_built=False)
+        part0 = next(c[1] for c in calls if c[0] == 'parallel')
+        assert 'bm25_index' in part0

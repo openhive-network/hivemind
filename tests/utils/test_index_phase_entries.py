@@ -49,6 +49,7 @@ def _sync(stage: str) -> SyncHiveDb:
     sync = SyncHiveDb.__new__(SyncHiveDb)
     sync._db = db
     sync._live_prepared = False
+    sync._haf_ready = False
     sync._massive_consume_blocks_futures = None
     sync._ops_prefetch = None
     sync._last_block_to_process = None
