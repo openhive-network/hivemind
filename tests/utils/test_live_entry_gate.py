@@ -86,9 +86,7 @@ def test_finalization_runs_while_haf_restores_indexes() -> None:
     run = _run_live_iteration(instance_ready=False, live_prepared=False, last_completed=4999000)
 
     run.dbstate['ensure_finalize_massive_sync'].assert_called_once_with(_LAST_IMPORTED, 4999000)
-    run.dbstate['ensure_indexes_are_enabled'].assert_called_once_with(
-        defer_to_finalization=True, build_search_index=True
-    )
+    run.dbstate['ensure_indexes_are_enabled'].assert_called_once_with(defer_to_finalization=True)
     run.dbstate['ensure_fk_are_enabled'].assert_called_once_with()
     run.dbstate['start_visibility_watch'].assert_called_once_with()
     run.process_live_blocks.assert_not_called()

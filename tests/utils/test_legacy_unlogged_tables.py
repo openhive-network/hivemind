@@ -50,6 +50,7 @@ def test_index_restore_sets_legacy_unlogged_tables_logged() -> None:
             _indexes_were_enabled=False,
             _indexes_were_disabled=True,
             _deferred_index_tables=[],
+            _votes_order_deferred=False,
             _initial_sync=False,
         ),
         patch.object(DbState, 'db', staticmethod(lambda: db)),

@@ -21,11 +21,13 @@ finalization runs:
   connection), then the BM25 build;
 - parallel, as DbState runs it now (finalization_workers = 4), from each entry
   into the index phase: the index phase every entry runs
-  (ensure_indexes_are_enabled with hive_posts' indexes deferred and the BM25
-  build), which CLUSTERs hive_votes in post order and vacuums it beside the BM25
-  build (itself after a frozen vacuum of hive_post_data), then the recompute over post id ranges on several connections. Entered
-  from live or at --test-max-block, the batch comes before the index phase;
-  entered from MASSIVE_WITH_INDEXES, after it, so the BM25 index takes its writes.
+  (ensure_indexes_are_enabled with hive_posts' indexes and the hive_votes
+  ordering deferred to finalization), then finalization's ordering, which CLUSTERs
+  hive_votes in post order and vacuums it, then the recompute over post id ranges
+  on several connections, then the BM25 build after a frozen vacuum of
+  hive_post_data. Entered from live or at --test-max-block, the batch comes before
+  the index phase; entered from MASSIVE_WITH_INDEXES, after it, so it writes
+  hive_votes through the indexes that index phase builds for the batches.
 
 Both then fill the feed cache and the notifications (clear_muted_notifications,
 the vote notification flush, the reputation scores) with the same code, and the
@@ -76,6 +78,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable, Iterator
+from concurrent.futures import Future
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -404,11 +407,15 @@ class _Finalization:
         with self.initial_sync():
             if not batch_after_index_phase:
                 self.write_batch()
-            self.run_index_phase()
+            self.run_index_phase(massive_batches_follow=batch_after_index_phase)
             if batch_after_index_phase:
                 self.write_batch()
+            DbState._order_deferred_hive_votes()
             DbState._recalculate_all_posts_votes_and_children(self.db)
             DbState._restore_deferred_indexes()
+            recomputed: Future[None] = Future()
+            recomputed.set_result(None)
+            DbState._restore_bm25_index_after_recompute(DbState.db(), recomputed)
         self.fill_outputs()
 
     @staticmethod
@@ -420,13 +427,14 @@ class _Finalization:
             _indexes_were_enabled=False,
             _indexes_were_disabled=True,
             _deferred_index_tables=[],
+            _votes_order_deferred=False,
             _post_data_frozen=False,
         )
 
     @staticmethod
-    def run_index_phase() -> None:
-        """The index phase, as every entry into it from MASSIVE_WITHOUT_INDEXES runs it (hive/indexer/sync.py)."""
-        DbState.ensure_indexes_are_enabled(defer_to_finalization=True, build_search_index=True)
+    def run_index_phase(massive_batches_follow: bool) -> None:
+        """The index phase, as each entry into it from MASSIVE_WITHOUT_INDEXES runs it (hive/indexer/sync.py)."""
+        DbState.ensure_indexes_are_enabled(defer_to_finalization=True, massive_batches_follow=massive_batches_follow)
 
     def save_serial(self) -> None:
         for table, row in _TABLES.items():
@@ -542,7 +550,7 @@ class _Finalization:
     def order_without_cluster(self) -> dict[str, Any]:
         """The ordering problems hive_votes is left with by its ordering with the CLUSTER left out.
 
-        The constraints the ordering drops are rebuilt after it, as its caller does.
+        The constraints and batch indexes the ordering drops are rebuilt after it, as its caller does.
         """
         db = _ClusterSkippingDb(self.url, 'finalization_equality_unclustered')
         try:
@@ -550,6 +558,7 @@ class _Finalization:
         finally:
             db.close()
         DbState.ensure_votes_constraints(DbState.db())
+        DbState._build_missing_votes_indexes(DbState.db(), DbState._VOTES_BATCH_INDEXES)
         return self.votes_order_problems()
 
     def votes_constraints(self) -> list[str]:
