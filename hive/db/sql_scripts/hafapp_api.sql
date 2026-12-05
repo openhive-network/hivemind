@@ -203,8 +203,12 @@ BEGIN
     -- op-by-op loop this replaces skipped it (a NULL check, e.g. a JSON null first element,
     -- does not skip). pg_input_is_valid skips an op whose 'json' is not JSON without the
     -- subtransaction an exception handler opens per op.
+    -- MATERIALIZED keeps the planner from inlining ops, data and effective into the top
+    -- query, where every reference to inner_json, d or following would re-run its
+    -- expression: the JSON parse, the array CASE and the 'following' subquery each run
+    -- once per op.
     INSERT INTO _follow_ops (op_id, block_num, accounts_until, follower_name, action, follower_id, following, seq_before)
-    WITH ops AS (
+    WITH ops AS MATERIALIZED (
         SELECT
             s.id,
             s.block_num,
@@ -229,7 +233,7 @@ BEGIN
         FROM ops o
         WHERE o.inner_json IS NOT NULL
     ),
-    data AS (
+    data AS MATERIALIZED (
         -- ['follow', data]; a 'reblog' is not a follow action
         SELECT a.id, a.block_num, a.block_date, a.auth_account, a.arr->1 AS d
         FROM arrays a
@@ -252,7 +256,7 @@ BEGIN
           AND dt.d->>'follower' <> ''
           AND (dt.d->>'follower' <> dt.auth_account) IS NOT TRUE
     ),
-    effective AS (
+    effective AS MATERIALIZED (
         SELECT
             a.id, a.block_num, a.block_date, a.follower_name, a.action,
             -- looked up for a reset only, not once per op
