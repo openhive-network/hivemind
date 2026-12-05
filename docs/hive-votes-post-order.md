@@ -8,12 +8,16 @@ api.syncad.com.
 
 ## What a sync from scratch does
 
-When an initial sync first restores its registered indexes, the `hive_votes` restore thread
-does four things before it restores that table's other indexes
-(`DbState._order_hive_votes_by_post`):
+An initial sync orders `hive_votes` in its finalization, which runs beside HAF's index
+phase, not at the switch to MASSIVE_WITH_INDEXES, where HAF's replay waits for hivemind's
+index restore (lockstep pacing, haf#589). On a task of its own among the vacuums before
+finalization's fills (`DbState._order_deferred_hive_votes`, run by
+`vacuum_all_hivemind_tables_in_threads`), it does four things before it restores that
+table's other indexes (`DbState._order_hive_votes_by_post`):
 
-1. It drops the two indexes massive sync kept: the primary key and the
-   `(voter_id, author_id, permlink_id)` unique constraint.
+1. It drops the two indexes massive sync kept, the primary key and the
+   `(voter_id, author_id, permlink_id)` unique constraint, and the two indexes the switch
+   built for the batches, if it did (see below).
 2. It builds `hive_votes_post_id_voter_id_idx` from its registered command, which is
    `CREATE INDEX IF NOT EXISTS`. `CLUSTER` needs it to name the order, and refuses an
    invalid or partial index, so this build cannot be skipped or made cheaper.
@@ -22,7 +26,7 @@ does four things before it restores that table's other indexes
    each with a scan of the new heap of its own. After step 1 that is only the index from
    step 2.
 4. It runs `VACUUM (FREEZE, ANALYZE)` on the table, to set the visibility map and collect
-   statistics.
+   statistics. The vacuums before finalization leave `hive_votes` to it.
 
 Then the thread restores the table's other registered indexes on one connection and, on
 two more, builds the unique indexes of the primary key and the unique constraint
@@ -32,20 +36,31 @@ can share their reads. `CREATE UNIQUE INDEX` takes the `SHARE` lock other index 
 also take; `ALTER TABLE ... ADD CONSTRAINT` would hold `ACCESS EXCLUSIVE` for the whole
 build. Once all three finish, `ADD CONSTRAINT ... USING INDEX` makes the two indexes the
 constraints, which changes only the catalog. Nothing writes `hive_votes` between step 1 and
-this point, because the restore runs with the massive pipeline drained. The vote upsert of
-the MASSIVE_WITH_INDEXES batches that follow names the unique constraint.
+this point: the batches have ended, and finalization's fills, which read the table, start
+after the vacuums. The recompute of the posts' vote aggregates then reads the votes in post
+order.
 
 Before step 1 the thread's session raises `maintenance_work_mem` and
 `max_parallel_maintenance_workers` to a floor sized from the database server, keeping a
 server value that is higher (`DbState._raise_votes_order_maintenance_settings`). See
 "Maintenance settings" below.
 
-The restore that follows skips the index from step 1, because it already exists. The other
-tables restore their indexes in parallel threads, so they don't wait for this step. Hivemind
-builds the BM25 index on another thread at the same time, whether the restore goes straight
-into finalization or MASSIVE_WITH_INDEXES batches follow it (they update the index as they
-write posts). `CLUSTER` keeps each row's `xmin`, and the rows predate that build's snapshot,
-so the vacuum freezes them and marks their pages all-visible beside it.
+At the switch to MASSIVE_WITH_INDEXES, the index restore builds only the two `hive_votes`
+indexes those batches read (`DbState._build_votes_batch_indexes`), each on a connection of
+its own with the same floor: `hive_votes_block_num_idx`, through which a batch finds its
+voted posts, and `hive_votes_post_id_block_num_rshares_vote_is_effective_idx`, from which
+`update_posts_rshares` sums those posts' votes (an index-only scan on the production shape,
+as before). The vote upsert names the unique constraint, which massive sync kept. HAF still
+holds both indexes as dropped, so its restore after `CLUSTER` builds them again; one it
+holds as present the ordering builds after the restore. The other two registered indexes,
+`(post_id, voter_id)` and `(voter_id, last_update)`, are read by no batch query, and the
+batches no longer maintain them. A sync that goes from MASSIVE_WITHOUT_INDEXES straight to
+live, or stops at `--test-max-block`, builds neither at the switch.
+
+The BM25 index and the freeze of `hive_post_data` it waits for (#548) left the switch too.
+Finalization's BM25 task freezes `hive_post_data` as the fills start, beside the recompute,
+and starts the build once the recompute has committed. No batch query reads the BM25 index,
+and the build in finalization covers the posts the batches wrote.
 
 The sync log reports the step's added time:
 
@@ -60,7 +75,9 @@ If the process stops after `CLUSTER` commits, `pg_index.indisclustered` shows th
 rewrite is done, and the next start skips it. If it stops before the constraints are
 rebuilt, the next start rebuilds the missing ones before it replays any batch
 (`DbState.ensure_votes_constraints`). It reuses a unique index that was already built,
-and the index phase rebuilds them too. The step runs only during an initial sync
+and the ordering's restore rebuilds them too. A stop before finalization commits leaves
+the sync an initial one, so the next start's index phase defers the ordering to its
+finalization again. The step runs only during an initial sync
 (`DbState.is_initial_sync`). A catch-up massive sync on a node that has already finished
 one leaves the table unchanged.
 
@@ -124,9 +141,11 @@ participants of a parallel build over 100 MB, so a larger floor buys little. The
 from the database server's settings, not from the RAM of the host the indexer runs on: the
 two are often different machines (a CI gate cloning a database on a shared server, or a HAF
 container limited below its host's RAM). The ordering doesn't run alone either. The other
-tables' index restores, the BM25 build and `hive_post_data`'s freeze run beside it with the
-server's own settings, and their parallel builds draw on the same `max_parallel_workers`
-pool, which also bounds the workers the ordering launches.
+vacuums before finalization run beside it with the server's own settings, as do the other
+tables' index restores where the ordering runs in an index restore (the one a sync that
+stops before its finalization runs on its way out). Parallel work draws on the same `max_parallel_workers` pool,
+which also bounds the workers the ordering launches. The BM25 build no longer runs beside
+it: it starts in the fills, after the ordering has ended.
 
 Until #558 the floor was min(RAM/16, 8 GB) of the indexer's host with 8 workers. On a CI
 gate host with 247 GB of RAM that set 8 GB, twice the shared test server's own 4 GB inside

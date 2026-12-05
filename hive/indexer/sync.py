@@ -322,10 +322,12 @@ class SyncHiveDb:
                         continue
                     # Batches run the SQL of the stage without indexes, plus an rshares
                     # update by primary key, so hive_posts' registered indexes can wait
-                    # for finalization's recompute. The BM25 index is built here, beside
-                    # the hive_votes ordering: the batches that follow keep it up to date
-                    # with their few posts, as every catch-up's batches do.
-                    DbState.ensure_indexes_are_enabled(defer_to_finalization=True, build_search_index=True)
+                    # for finalization's recompute. So can the hive_votes ordering, the
+                    # hive_post_data freeze and the BM25 build: finalization runs them
+                    # beside HAF's index phase, where HAF's replay does not wait for them.
+                    # The batches find their voted posts and sum those posts' votes
+                    # through the two hive_votes indexes built here.
+                    DbState.ensure_indexes_are_enabled(defer_to_finalization=True, massive_batches_follow=True)
 
                 self._process_massive_blocks(self._lbound, self._ubound, application_stage)
             elif application_stage == "live":
@@ -352,7 +354,7 @@ class SyncHiveDb:
 
                     DbState.ensure_on_synchronous_commit()
                     Blocks.set_stage_b_handoff(self._db, False)
-                    DbState.ensure_indexes_are_enabled(defer_to_finalization=True, build_search_index=True)
+                    DbState.ensure_indexes_are_enabled(defer_to_finalization=True)
                     DbState.restore_wal_safety_after_massive_sync()
                     DbState.close_admin_db()  # No longer needed after massive sync
 
@@ -690,7 +692,7 @@ class SyncHiveDb:
                 restore_default_signal_handlers()
                 self._on_stop_synchronization(active_connections_before, sigint_during_massive=True)
                 return True
-            DbState.ensure_indexes_are_enabled(defer_to_finalization=True, build_search_index=True)
+            DbState.ensure_indexes_are_enabled(defer_to_finalization=True)
             DbState.ensure_finalize_massive_sync(last_imported_block, Blocks.last_completed())
             # No live sync follows to run a rescore finalization left to it.
             DbState.finish_pending_reputation_rescore()

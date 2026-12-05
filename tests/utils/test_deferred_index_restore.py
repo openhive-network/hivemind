@@ -1,6 +1,7 @@
 """Guard the order of hive_posts' index restore around the initial-sync recompute.
 
-On an initial sync, hive_posts' registered indexes are restored after the
+On an initial sync, hive_votes' registered indexes are restored by finalization
+before the recompute, which reads the votes through them, and hive_posts' after the
 recompute of the posts' vote aggregates and children (prepare_posts_children, then
 recalculate_posts_votes_and_children over post id ranges) rewrites the table, and
 before the finalization steps that find its rows through them. Every other
@@ -74,6 +75,7 @@ def _db_state(initial_sync: bool, max_post_id: int = 0) -> Iterator[list[str]]:
             _indexes_were_enabled=False,
             _indexes_were_disabled=True,
             _deferred_index_tables=[],
+            _votes_order_deferred=False,
             _reputation_rescore_pending=staticmethod(lambda *a: False),
             _reputation_rescore_due=staticmethod(lambda *a: True),
             _finish_reputation_notification_scores=staticmethod(lambda *a: None),
@@ -110,8 +112,9 @@ def test_initial_sync_restores_hive_posts_indexes_after_the_recompute() -> None:
         enabled = list(statements)
         assert DbState.ensure_finalize_massive_sync(10**8, 1) is True
 
-    assert _RESTORE_HIVE_VOTES in enabled
+    assert _RESTORE_HIVE_VOTES not in enabled
     assert _RESTORE_HIVE_POSTS not in enabled
+    assert _position(statements, _RESTORE_HIVE_VOTES) < _position(statements, _PREPARE)
     restore = _position(statements, _RESTORE_HIVE_POSTS)
     assert _position(statements, _PREPARE) < min(i for i, sql in enumerate(statements) if _RANGE in sql)
     assert _last_range(statements) < _position(statements, _CLEANUP) < restore

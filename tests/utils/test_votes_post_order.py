@@ -9,8 +9,10 @@ constraints' unique indexes, which then become the constraints. A rerun that fin
 the index already clustered, and every restore outside an initial sync, leaves the
 table as it is. CLUSTER sets the mark when it commits, so a restart after an
 interruption before that clusters the table again, and one after it does not; either
-ends with both constraints. A BM25 build running beside the rewrite does not hold
-the vacuum back.
+ends with both constraints. Before finalization, an initial sync's index phase
+leaves the rewrite and hive_votes' index restore to finalization, building only the
+indexes the batches with indexes read when such batches follow; the rewrite then
+drops those before its CLUSTER, and the restore after it builds them again.
 """
 
 import logging
@@ -33,6 +35,18 @@ _CLUSTER = 'CLUSTER hivemind_app.hive_votes USING hive_votes_post_id_voter_id_id
 _VACUUM = 'VACUUM (FREEZE, ANALYZE) hivemind_app.hive_votes'
 _RESTORE_HIVE_VOTES = "SELECT hive.app_restore_indexes('hivemind_app', 'hivemind_app.hive_votes')"
 _ORDERING = [_COMMAND, _CLUSTER, _VACUUM]
+_BLOCK_NUM_COMMAND = 'create index if not exists hive_votes_block_num_idx on hivemind_app.hive_votes (block_num)'
+_BLOCK_NUM = 'hive_votes_block_num_idx'
+_COVERING = 'hive_votes_post_id_block_num_rshares_vote_is_effective_idx'
+_COVERING_COMMAND = (
+    f'create index if not exists {_COVERING} on hivemind_app.hive_votes (post_id, block_num, rshares, is_effective)'
+)
+_DROP_BATCH_INDEXES = f'DROP INDEX IF EXISTS hivemind_app.{_BLOCK_NUM}, hivemind_app.{_COVERING}'
+_INDEX_BUILDS = {
+    _COMMAND: 'hive_votes_post_id_voter_id_idx',
+    _BLOCK_NUM_COMMAND: _BLOCK_NUM,
+    _COVERING_COMMAND: _COVERING,
+}
 _PKEY = 'hive_votes_pkey'
 _UK = 'hive_votes_voter_id_author_id_permlink_id_uk'
 _DROP_CONSTRAINTS = (
@@ -61,6 +75,8 @@ class _Database:
         self.registered = registered
         self.clustered = clustered
         self.constraints = {_PKEY, _UK}
+        # Massive sync dropped the registered indexes; HAF's restore builds them all.
+        self.indexes: set[str] = set()
         self.exit_at: str | None = None
         self._lock = threading.Lock()
 
@@ -79,12 +95,26 @@ class _Database:
             raise _ProcessExit
         if sql == _CLUSTER:
             self.clustered = True
+        elif sql in _INDEX_BUILDS:
+            self.indexes.add(_INDEX_BUILDS[sql])
+        elif sql == _DROP_BATCH_INDEXES:
+            self.indexes -= {_BLOCK_NUM, _COVERING}
+        elif sql == _RESTORE_HIVE_VOTES:
+            self.indexes |= set(_INDEX_BUILDS.values())
         elif sql == _DROP_CONSTRAINTS:
             self.constraints.clear()
         elif sql in (_ADD_PKEY, _ADD_UK):
             self.constraints.add(_PKEY if sql == _ADD_PKEY else _UK)
 
     query_no_return_autocommit = query_no_return
+
+    def query_all(self, sql: str, **kwargs: Any) -> list[Any]:
+        assert 'hafd.indexes_constraints' in sql and 'to_regclass' in sql, sql
+        if not self.registered:
+            return []
+        commands = {name: command for command, name in _INDEX_BUILDS.items()}
+        missing = [name for name in kwargs['names'] if name not in self.indexes]
+        return [MagicMock(_mapping={'name': name, 'command': commands[name]}) for name in missing]
 
     def query_col(self, sql: str, **kwargs: Any) -> list[Any]:
         return sorted(self.constraints) if 'pg_constraint' in sql else []
@@ -129,6 +159,7 @@ def _db_state(
             _indexes_were_enabled=False,
             _indexes_were_disabled=True,
             _deferred_index_tables=[],
+            _votes_order_deferred=False,
         ),
         patch('hive.db.schema.ensure_tables_logged', lambda *a: None),
     ):
@@ -272,7 +303,7 @@ def test_unregistered_index_leaves_hive_votes_unordered_but_restored() -> None:
 def test_restore_outside_an_initial_sync_keeps_the_table() -> None:
     database = _Database()
     with _db_state(database, initial_sync=False):
-        DbState.ensure_indexes_are_enabled(build_search_index=True)
+        DbState.ensure_indexes_are_enabled(defer_to_finalization=True, massive_batches_follow=True)
 
     assert 'registration lookup' not in database.statements
     assert _ordering_statements(database.statements) == []
@@ -342,46 +373,70 @@ def test_a_start_after_a_stop_before_the_constraints_are_rebuilt_rebuilds_them_a
     assert [sql for sql in database.statements if 'CONSTRAINT' in sql or 'UNIQUE INDEX' in sql] == []
 
 
-def _run_in_threads(
-    info: str, methods: Sequence[tuple[str, Callable[..., None], list[Any]]], max_workers: int | None = None
-) -> None:
-    threads = [threading.Thread(target=method, args=args) for _description, method, args in methods]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
-
-
-def test_bm25_build_runs_beside_the_ordering_without_holding_back_its_vacuum() -> None:
+def test_the_index_phase_before_massive_batches_builds_only_the_indexes_they_read() -> None:
     database = _Database()
-    votes_restored = threading.Event()
+    with _db_state(database):
+        DbState.ensure_indexes_are_enabled(defer_to_finalization=True, massive_batches_follow=True)
 
-    def build_bm25(db: Any) -> None:
-        assert votes_restored.wait(timeout=10), 'the hive_votes restore waited for the BM25 build'
-        database.query_no_return('bm25 built')
-
-    def restore(db: Any, full_table_name: str, synchronized_scans: bool = False) -> None:
-        database.query_no_return(f"SELECT hive.app_restore_indexes('hivemind_app', '{full_table_name}')")
-        if full_table_name == 'hivemind_app.hive_votes':
-            votes_restored.set()
-
-    with (
-        _db_state(database, run_tasks=_run_in_threads),
-        patch.object(DbState, '_restore_bm25_index', staticmethod(build_bm25)),
-        patch.object(DbState, '_restore_indexes_per_table', staticmethod(restore)),
-    ):
-        DbState.ensure_indexes_are_enabled(defer_to_finalization=True, build_search_index=True)
-
-    statements = database.statements
-    assert _ordering_statements(statements) == _ORDERING
-    assert statements.index(_VACUUM) < statements.index('bm25 built')
+    assert sorted(sql for sql in database.statements if 'hive_votes' in sql) == sorted(
+        [_BLOCK_NUM_COMMAND, _COVERING_COMMAND]
+    )
+    assert not database.clustered
+    assert database.constraints == {_PKEY, _UK}
 
 
-def test_a_restore_without_build_search_index_leaves_bm25_to_finalization() -> None:
+def test_the_index_phase_right_before_finalization_leaves_hive_votes_to_it() -> None:
     database = _Database()
-    build = MagicMock()
-    with _db_state(database), patch.object(DbState, '_restore_bm25_index', build):
+    with _db_state(database):
         DbState.ensure_indexes_are_enabled(defer_to_finalization=True)
 
-    build.assert_not_called()
-    assert _VACUUM in database.statements
+    assert [sql for sql in database.statements if 'hive_votes' in sql or 'registration' in sql] == []
+
+
+@pytest.mark.parametrize('massive_batches_follow', [False, True])
+def test_finalization_orders_deferred_hive_votes_once_cluster_rebuilding_only_its_order(
+    massive_batches_follow: bool,
+) -> None:
+    database = _Database()
+    with _db_state(database):
+        DbState.ensure_indexes_are_enabled(defer_to_finalization=True, massive_batches_follow=massive_batches_follow)
+        database.statements = []
+        DbState._restore_deferred_indexes()
+        statements = list(database.statements)
+        DbState._restore_deferred_indexes()
+
+    assert _ordering_statements(statements) == _ORDERING
+    assert statements.index(_DROP_CONSTRAINTS) < statements.index(_CLUSTER)
+    assert statements.index(_DROP_BATCH_INDEXES) < statements.index(_CLUSTER)
+    assert statements.index(_VACUUM) < statements.index(_RESTORE_HIVE_VOTES)
+    assert database.clustered
+    assert database.constraints == {_PKEY, _UK}
+    assert database.statements == statements, 'a second restore ordered hive_votes again'
+    after_cluster = statements[statements.index(_CLUSTER) :]
+    assert {_BLOCK_NUM_COMMAND, _COVERING_COMMAND}.isdisjoint(after_cluster), 'HAF restored them, yet they were built'
+
+
+def test_a_batch_index_the_ordering_dropped_and_haf_holds_as_present_is_built_after_the_restore() -> None:
+    database = _Database()
+    with _db_state(database):
+        DbState.ensure_indexes_are_enabled(defer_to_finalization=True, massive_batches_follow=True)
+        database.statements = []
+        with patch.object(_Database, 'query_no_return', _without_haf_rebuilding(_BLOCK_NUM)):
+            DbState._restore_deferred_indexes()
+
+    statements = database.statements
+    assert statements.index(_RESTORE_HIVE_VOTES) < statements.index(_BLOCK_NUM_COMMAND)
+    assert _BLOCK_NUM in database.indexes
+
+
+def _without_haf_rebuilding(name: str) -> Callable[..., None]:
+    """_Database.query_no_return with HAF's restore of hive_votes leaving `name` out."""
+    record = _Database.query_no_return
+
+    def query_no_return(self: _Database, sql: str, **kwargs: Any) -> None:
+        present = name in self.indexes
+        record(self, sql, **kwargs)
+        if sql == _RESTORE_HIVE_VOTES and not present:
+            self.indexes.discard(name)
+
+    return query_no_return

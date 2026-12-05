@@ -3,8 +3,8 @@
 A sync leaves MASSIVE_WITHOUT_INDEXES for MASSIVE_WITH_INDEXES (a production
 node, whose HAF lags the chain head), for live, or at --test-max-block. Each
 restores the indexes with hive_posts' deferred to finalization's recompute and
-the BM25 index built beside the hive_votes ordering, so no entry leaves the BM25
-build to run after the recompute.
+the hive_votes ordering to finalization. Only the entry into MASSIVE_WITH_INDEXES
+has batches follow the restore, which then builds the hive_votes indexes they read.
 """
 
 from collections.abc import Iterator
@@ -16,7 +16,8 @@ import pytest
 from hive.db.db_state import DbState
 from hive.indexer.sync import SyncHiveDb
 
-_INDEX_PHASE = {'defer_to_finalization': True, 'build_search_index': True}
+_INDEX_PHASE = {'defer_to_finalization': True}
+_INDEX_PHASE_BEFORE_BATCHES = {'defer_to_finalization': True, 'massive_batches_follow': True}
 _DBSTATE = (
     'set_massive_sync',
     'ensure_off_synchronous_commit',
@@ -84,15 +85,20 @@ def _run_one_iteration(stage: str) -> None:
         sync._main_loop(lambda stage: False, active_connections_before=[])
 
 
-@pytest.mark.parametrize('stage', ['MASSIVE_WITH_INDEXES', 'live'])
-def test_the_stage_after_massive_without_indexes_builds_bm25_in_the_index_phase(stage: str) -> None:
+@pytest.mark.parametrize(
+    ('stage', 'index_phase'),
+    [('MASSIVE_WITH_INDEXES', _INDEX_PHASE_BEFORE_BATCHES), ('live', _INDEX_PHASE)],
+)
+def test_the_stage_after_massive_without_indexes_defers_to_finalization(
+    stage: str, index_phase: dict[str, bool]
+) -> None:
     with _dbstate() as restore:
         _run_one_iteration(stage)
 
-    restore.assert_called_once_with(**_INDEX_PHASE)
+    restore.assert_called_once_with(**index_phase)
 
 
-def test_reaching_test_max_block_builds_bm25_in_the_index_phase() -> None:
+def test_reaching_test_max_block_defers_to_finalization() -> None:
     sync = _sync('MASSIVE_WITHOUT_INDEXES')
     sync._last_block_to_process = 4999990
     with (
