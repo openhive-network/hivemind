@@ -670,7 +670,7 @@ SELECT set_config('maintenance_work_mem',
 
         table = cls._POST_DATA_TABLE
         with AutoDbDisposer(db, 'restore_bm25') as db_mgr:
-            if db_mgr.db.query_one(f"SELECT to_regclass('{SCHEMA_NAME}.hive_post_data_bm25_idx') IS NOT NULL"):
+            if cls._bm25_index_exists(db_mgr.db):
                 log.info("[MASSIVE] BM25 index already exists")
                 return
             cls._freeze_post_data(db)
@@ -683,6 +683,10 @@ SELECT set_config('maintenance_work_mem',
                 cls._build_bm25_index(db, db_mgr.db, table)
             finally:
                 db_mgr.db.query_no_return(f"ALTER TABLE {table} RESET (toast.autovacuum_enabled)")
+
+    @classmethod
+    def _bm25_index_exists(cls, db: Db) -> bool:
+        return bool(db.query_one(f"SELECT to_regclass('{SCHEMA_NAME}.hive_post_data_bm25_idx') IS NOT NULL"))
 
     @classmethod
     def _freeze_post_data(cls, db: Db) -> None:
@@ -1585,9 +1589,9 @@ SELECT set_config('maintenance_work_mem',
         #       scores by vote_rshares/abs_rshares
         #   feed cache, payout_stats_view, communities rank, BM25 index: read no
         #       column a finalization task writes, so they run beside hive_posts;
-        #       an initial sync's index restore built the BM25 index already, else
-        #       its build starts after the hive_posts recompute commits
-        #       (_restore_bm25_index_after_recompute)
+        #       an initial sync's index restore built the BM25 index already, and
+        #       finalization has no BM25 task then; else its build starts after the
+        #       hive_posts recompute commits (_restore_bm25_index_after_recompute)
         #   notification_cache, vote_notifications <- reputation scores (or their
         #       deferral to live sync)
         #   every task <- completion marker
@@ -1620,8 +1624,13 @@ SELECT set_config('maintenance_work_mem',
         # The BM25 index when the index restore did not build it (a catch-up on a node
         # without it). It runs in parallel with the fills above, off their critical
         # path, from the moment the hive_posts recompute commits
-        # (_restore_bm25_index_after_recompute).
-        methods.append(('bm25_index', cls._restore_bm25_index_after_recompute, [cls.db(), recomputed]))
+        # (_restore_bm25_index_after_recompute). When the index exists, no task is
+        # added: it would only wait for the recompute, and its duration, logged
+        # among the "Processed final operations", read as a second build.
+        if cls._bm25_index_exists(cls.db()):
+            log.info("[MASSIVE] BM25 index already built; finalization does not build it")
+        else:
+            methods.append(('bm25_index', cls._restore_bm25_index_after_recompute, [cls.db(), recomputed]))
         cls.process_tasks_in_threads("[MASSIVE] %i threads finished filling tables. Part nr 0", methods)
 
         if massive_sync_preconditions:
@@ -1732,8 +1741,9 @@ SELECT set_config('maintenance_work_mem',
         `tasks`, vacuums of their own as (description, method, args), start first in the same pool.
 
         FULL rewrites the table under ACCESS EXCLUSIVE (over an hour for the largest
-        tables at full scale) and discards its freeze and visibility map, so a
-        compacted table needs a frozen vacuum after its last write.
+        tables at full scale). The rewrite freezes every row older than the xmin
+        horizon (PostgreSQL rewrites with the aggressive cutoffs FREEZE sets), but
+        leaves the visibility map empty: a later plain vacuum sets it.
         """
 
         def vacuum_table(table: str, options: str, db: Db) -> None:
@@ -1880,13 +1890,14 @@ WHERE table_schema = '{SCHEMA_NAME}' AND table_type = 'BASE TABLE'
 
             if is_initial_massive:
                 # The vote/children recompute rewrites most of hive_posts, so compact it
-                # once, after its last write, then freeze it since the rewrite discards
-                # the freeze.
+                # once, after its last write. The rewrite freezes its rows; its
+                # visibility map is set by the VisibilityWatch live sync starts, beside
+                # live sync, rather than by one more serial pass over the whole table
+                # (8.8 M pages on mainnet) before it.
                 hive_posts = f"{SCHEMA_NAME}.hive_posts"
                 cls.vacuum_tables_in_threads(
                     frozen=[t for t in cls._finalization_written_tables() if t != hive_posts], compacted=[hive_posts]
                 )
-                cls.vacuum_tables_in_threads(frozen=[hive_posts])
 
             log_coverage(cls.db(), "[MASSIVE] After finalization")
             log.info("[MASSIVE] Massive sync complete!")

@@ -1,13 +1,16 @@
-"""Guard the gate in front of hivemind's massive->live finalization.
+"""Guard the gate in front of hivemind's live block processing.
 
 With early block processing (haf#379) HAF hands blocks to hivemind while hived
 restores the indexes of its massive sync, and hived already reports LIVE then,
 so hive.app_next_iteration can put hivemind into the `live` stage while
-hive.is_instance_ready() is false. Hivemind must not finalize (indexes, FKs,
-VACUUM, feed cache, ...) until HAF is ready, and must not keep the advanced
-context position of the iteration it skipped.
+hive.is_instance_ready() is false. Hivemind finalizes its massive sync then
+(indexes, FKs, VACUUM, feed cache, ...), beside HAF's restore, as finalization
+reads no HAF index that restore builds. It must not process a live block until
+HAF is ready, and must not keep the advanced context position of an iteration
+it skipped.
 """
 
+from typing import NamedTuple
 from unittest.mock import MagicMock, patch
 
 from hive.db.db_state import DbState
@@ -24,10 +27,21 @@ _DBSTATE_LIVE_ENTRY = (
     'start_visibility_watch',
 )
 
+_LAST_IMPORTED = 4999990
 
-def _run_live_iteration(instance_ready: bool) -> tuple[dict[str, MagicMock], list[str]]:
-    """Run _main_loop for one `live` iteration, then stop it; return the DbState mocks and the SQL run."""
+
+class _Iteration(NamedTuple):
+    dbstate: dict[str, MagicMock]
+    statements: list[str]
+    stages: list[str]
+    process_live_blocks: MagicMock
+    slept: bool
+
+
+def _run_live_iteration(instance_ready: bool, live_prepared: bool, last_completed: int) -> _Iteration:
+    """Run _main_loop for one `live` iteration, then stop it."""
     statements: list[str] = []
+    stages: list[str] = []
     db = MagicMock()
     db.is_trx_active.return_value = False
     db.query_no_return.side_effect = statements.append
@@ -44,41 +58,74 @@ def _run_live_iteration(instance_ready: bool) -> tuple[dict[str, MagicMock], lis
 
     sync = SyncHiveDb.__new__(SyncHiveDb)
     sync._db = db
-    sync._live_prepared = False
+    sync._live_prepared = live_prepared
+    sync._haf_ready = False
     sync._massive_consume_blocks_futures = None
     sync._ops_prefetch = None
+
+    def report(stage: str) -> bool:
+        stages.append(stage)
+        return True
 
     dbstate = {name: MagicMock(return_value=False) for name in _DBSTATE_LIVE_ENTRY}
     with (
         patch.multiple(DbState, **dbstate),
-        patch('hive.indexer.sync.Blocks.last_imported', return_value=4999990),
-        patch('hive.indexer.sync.Blocks.last_completed', return_value=4999000),
+        patch('hive.indexer.sync.Blocks.last_imported', return_value=_LAST_IMPORTED),
+        patch('hive.indexer.sync.Blocks.last_completed', return_value=last_completed),
+        patch('hive.indexer.sync.Blocks.set_stage_b_handoff'),
         patch.object(SyncHiveDb, '_query_for_app_next_block', return_value=(4999991, 4999991)),
         patch.object(SyncHiveDb, '_break_requested', side_effect=[False, True]),
         patch.object(SyncHiveDb, '_process_live_blocks') as process_live_blocks,
         patch('hive.indexer.sync.time.sleep') as sleep,
     ):
-        sync._main_loop(lambda stage: True, active_connections_before=[])
-    process_live_blocks.assert_not_called()
-    assert sleep.called == (not instance_ready)
-    return dbstate, statements
+        sync._main_loop(report, active_connections_before=[])
+    return _Iteration(dbstate, statements, stages, process_live_blocks, sleep.called)
 
 
-def test_live_stage_waits_while_haf_restores_indexes() -> None:
-    dbstate, statements = _run_live_iteration(instance_ready=False)
+def test_finalization_runs_while_haf_restores_indexes() -> None:
+    run = _run_live_iteration(instance_ready=False, live_prepared=False, last_completed=4999000)
 
-    for name, mock in dbstate.items():
-        assert not mock.called, f'DbState.{name} ran while HAF restores its indexes'
+    run.dbstate['ensure_finalize_massive_sync'].assert_called_once_with(_LAST_IMPORTED, 4999000)
+    run.dbstate['ensure_indexes_are_enabled'].assert_called_once_with(
+        defer_to_finalization=True, build_search_index=True
+    )
+    run.dbstate['ensure_fk_are_enabled'].assert_called_once_with()
+    run.dbstate['start_visibility_watch'].assert_called_once_with()
+    run.process_live_blocks.assert_not_called()
+    assert not run.slept
+    # Logged under a stage of its own, so `live` still marks when live processing starts.
+    assert run.stages == ['live: finalizing while HAF restores its indexes']
     # The context position app_next_iteration advanced is rolled back, not committed.
-    assert 'ROLLBACK' in statements
-    assert 'COMMIT' not in statements
+    assert 'ROLLBACK' in run.statements
+    assert 'COMMIT' not in run.statements
 
 
-def test_live_stage_finalizes_once_haf_is_ready() -> None:
-    dbstate, statements = _run_live_iteration(instance_ready=True)
+def test_live_blocks_wait_while_haf_restores_indexes() -> None:
+    run = _run_live_iteration(instance_ready=False, live_prepared=True, last_completed=_LAST_IMPORTED)
 
-    dbstate['ensure_finalize_massive_sync'].assert_called_once_with(4999990, 4999000)
-    dbstate['set_massive_sync'].assert_called_once_with(False)
-    dbstate['ensure_fk_are_enabled'].assert_called_once_with()
-    dbstate['start_visibility_watch'].assert_called_once_with()
-    assert 'SELECT hive.is_instance_ready()' in statements
+    run.dbstate['ensure_finalize_massive_sync'].assert_not_called()
+    run.process_live_blocks.assert_not_called()
+    assert run.slept
+    assert run.stages == ['live: waiting for HAF to restore its indexes']
+    assert 'ROLLBACK' in run.statements
+    assert 'COMMIT' not in run.statements
+
+
+def test_finalization_once_haf_is_ready() -> None:
+    run = _run_live_iteration(instance_ready=True, live_prepared=False, last_completed=4999000)
+
+    run.dbstate['ensure_finalize_massive_sync'].assert_called_once_with(_LAST_IMPORTED, 4999000)
+    run.dbstate['set_massive_sync'].assert_called_once_with(False)
+    run.process_live_blocks.assert_not_called()
+    assert not run.slept
+    assert run.stages == ['live']
+    assert 'SELECT hive.is_instance_ready()' in run.statements
+
+
+def test_live_blocks_processed_once_haf_is_ready() -> None:
+    run = _run_live_iteration(instance_ready=True, live_prepared=True, last_completed=_LAST_IMPORTED)
+
+    run.dbstate['ensure_finalize_massive_sync'].assert_not_called()
+    run.process_live_blocks.assert_called_once_with(4999991, 4999991, [])
+    assert not run.slept
+    assert run.stages == ['live']

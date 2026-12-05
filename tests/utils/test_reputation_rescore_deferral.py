@@ -38,6 +38,8 @@ class _FakeHaf:
             return self.processor_running
         if '_reputation_rescore_pending' in sql:
             return self.pending_block is not None
+        if 'hive_post_data_bm25_idx' in sql:
+            return True
         raise AssertionError(f"unexpected query: {sql}")
 
     def _query_all(self, sql: str, **kwargs: Any) -> Any:

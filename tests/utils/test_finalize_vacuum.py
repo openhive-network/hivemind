@@ -2,7 +2,7 @@
 
 Only hive_posts is rewritten with VACUUM FULL, once, after its last write;
 no plain vacuum is followed by a second vacuum of the same table; and every
-table's last vacuum of the sync freezes it.
+table's last vacuum of the sync freezes it (VACUUM FULL freezes what it rewrites).
 """
 
 import re
@@ -77,9 +77,6 @@ def test_vacuums_of_each_table() -> None:
     # Written by finalization: plain before it, frozen after it.
     for table in ('hive_feed_cache', 'hive_notification_cache'):
         assert by_table[f'hivemind_app.{table}'] == ['VERBOSE, ANALYZE', 'FREEZE, VERBOSE, ANALYZE']
-    # hive_posts is also compacted after finalization, before its freeze.
-    assert by_table['hivemind_app.hive_posts'] == [
-        'VERBOSE, ANALYZE',
-        'FULL, VERBOSE, ANALYZE',
-        'FREEZE, VERBOSE, ANALYZE',
-    ]
+    # hive_posts is compacted after finalization instead, which freezes its rows; no
+    # serial pass over the whole table follows (the VisibilityWatch sets its map).
+    assert by_table['hivemind_app.hive_posts'] == ['VERBOSE, ANALYZE', 'FULL, VERBOSE, ANALYZE']

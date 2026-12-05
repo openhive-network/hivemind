@@ -61,6 +61,7 @@ class SyncHiveDb:
         self._ubound: int | None = None
         self._databases = None
         self._live_prepared = False
+        self._haf_ready = False
 
         self._massive_consume_blocks_futures: Future[int] | None = None
         self._massive_consume_blocks_thread_pool = ThreadPoolExecutor(max_workers=1)
@@ -333,13 +334,14 @@ class SyncHiveDb:
                     self._db.query_no_return("ROLLBACK")
                     continue
                 self._close_ops_prefetch()
-                if not self._live_prepared and self._wait_while_haf_restores_indexes():
-                    report_enter_to_stage("live: waiting for HAF to restore its indexes")
-                    continue
                 DbState.set_massive_sync(False)
-                report_enter_to_stage(application_stage)
 
                 if not self._live_prepared or last_imported_block > Blocks.last_completed():
+                    # While HAF restores its indexes, finalization runs beside that
+                    # restore: it reads only hivemind's and reptracker's tables.
+                    report_enter_to_stage(
+                        application_stage if self._is_haf_ready() else "live: finalizing while HAF restores its indexes"
+                    )
                     # First live iteration (fresh start or massive→live
                     # transition): the ensure_*/finalization steps below run DDL
                     # and COMMIT on the shared connection.  Roll back the open
@@ -361,6 +363,11 @@ class SyncHiveDb:
                     DbState.start_visibility_watch()
                     self._live_prepared = True
                     continue
+
+                if self._wait_while_haf_restores_indexes():
+                    report_enter_to_stage("live: waiting for HAF to restore its indexes")
+                    continue
+                report_enter_to_stage(application_stage)
 
                 log.info("[SINGLE] *** SINGLE block processing***")
 
@@ -747,20 +754,28 @@ class SyncHiveDb:
 
     HAF_INDEX_RESTORE_POLL_SECONDS = 10.0
 
+    def _is_haf_ready(self) -> bool:
+        """hive.is_instance_ready(), asked until it first holds: HAF does not drop its indexes again."""
+        if not self._haf_ready:
+            self._haf_ready = bool(self._db.query_one("SELECT hive.is_instance_ready()"))
+        return self._haf_ready
+
     def _wait_while_haf_restores_indexes(self) -> bool:
-        """Hold off finalization while HAF restores its core indexes; True when it waited.
+        """Hold off live block processing while HAF restores its core indexes; True when it waited.
 
         hived sets its sync state to LIVE before it rebuilds the indexes it
         dropped or deferred for its massive sync, which takes hours on mainnet.
         A context opted in to early block processing gets blocks during that
         restore, and app_next_iteration then picks the stage from the distance
         to the irreversible head, so hivemind, caught up with the replay, sees
-        `live`. Its finalization would compete with the restore for the
-        database, so the range is rolled back and re-taken once
+        `live`. Finalization runs then, beside the restore, since it reads no
+        HAF table but hafd.blocks by its primary key (#391's audit); live block
+        processing waits: the range is rolled back and re-taken once
         hive.is_instance_ready() holds. Never true unless the context opted in:
-        otherwise HAF delivers no block before the instance is ready.
+        otherwise HAF delivers no block before the instance is ready, and
+        finalization runs after HAF's restore, as before.
         """
-        if self._db.query_one("SELECT hive.is_instance_ready()"):
+        if self._is_haf_ready():
             return False
         self._db.query_no_return("ROLLBACK")
         time.sleep(self.HAF_INDEX_RESTORE_POLL_SECONDS)
