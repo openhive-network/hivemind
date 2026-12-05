@@ -638,22 +638,27 @@ class Blocks:
 
         Payouts take `last_safe_cashout_block` as set_end_of_sync_lib set it for the batch;
         with `defer_locked_payouts`, those of the posts another transaction holds are left in
-        _deferred_payouts (_apply_deferred_payouts). Returns the times of Phase 4's lanes and
-        sub-phases, which overlap one another and are all within phase_times['parallel'].
+        _deferred_payouts (_apply_deferred_payouts). Returns the times of its lanes and
+        sub-phases (the flush and notifications included), which overlap one another and are
+        all within phase_times['parallel'].
         """
-        # Phase 4+3b: four lanes, each on connections of its own, beside Python's body merge
-        # (Phase 3b) on this thread:
+        # Phase 4+3b+5+6: the lanes, each on connections of its own, beside Python's body
+        # merge (Phase 3b) and the post data flush (Phase 5) on this thread:
         #   - votes, then (MASSIVE_WITH_INDEXES) the rshares update of the voted posts, then
         #     payouts (_run_votes_and_payouts);
         #   - reblogs;
         #   - follows;
-        #   - the post tags the posts phase staged (hive_post_tags, hive_tag_data).
+        #   - the post tags the posts phase staged (hive_post_tags, hive_tag_data);
+        #   - the notifications (Phase 6), once the follows and reblogs lanes they read have
+        #     committed (_run_notifications).
         # Foreign keys are dropped through massive sync, so the votes lane takes no lock on
         # the hive_accounts rows the follows lock; it writes hive_votes and hive_posts, which
-        # no other lane writes, and no lane writes another's tables. PostDataCache._data is only accessed by this thread, and
-        # no lane touches hive_post_data. Each task runs in transactions of its own and only
-        # a task rolled back as a deadlock (40P01) runs again: a reblogs task that committed
-        # must not (its reblog inserts would draw hive_reblogs ids again).
+        # no other lane writes, and no lane writes another's tables or reads what the votes
+        # lane writes. PostDataCache._data is only accessed by this thread, and no lane
+        # touches hive_post_data or hive_mentions, which only the flush writes. Each task
+        # runs in transactions of its own and only a task rolled back as a deadlock (40P01)
+        # runs again: a reblogs task that committed must not (its reblog inserts would draw
+        # hive_reblogs ids again).
         #
         # IMPORTANT: process_follows_for_blocks, process_account_updates_from_staging,
         # and process_lastread_from_staging all UPDATE hive_accounts. Running them on
@@ -661,6 +666,17 @@ class Blocks:
         # account rows in different orders. We run account_updates and lastread on the
         # main thread (after the lanes complete) to serialize hive_accounts access.
         # Both are trivially fast (<1ms).
+        #
+        # Mentions parsing (in the flush) and the notifications are skipped for blocks
+        # older than the 90-day notification window: hive_mentions is pruned to that
+        # window (live sync only) and its sole consumer is notification rendering, so
+        # massive-era mentions would be built only to be bulk-deleted — and the body
+        # re-reads they force are the flush statement's main detoast traffic. Vote
+        # notifications are deferred to finalization (_finish_vote_notifications) because
+        # scoring uses payout data that isn't available during massive sync. Taken per
+        # batch, before the lanes use `db`: while hived replays, the window moves with
+        # HAF's irreversible block.
+        notification_min_block = db.query_one(f"SELECT {SCHEMA_NAME}.block_before_irreversible('90 days')")
         lane_times: dict[str, float] = {}
         t0 = perf_counter()
         lanes: dict[str, Callable[[], object]] = {
@@ -677,11 +693,26 @@ class Blocks:
             ),
             'tags': lambda: cls._run_post_tags(first_block),
         }
-        with ThreadPoolExecutor(max_workers=len(lanes), thread_name_prefix='stage_b_lane') as pool:
-            futures = [pool.submit(_timed, lane_times, name, run) for name, run in lanes.items()]
-            if not post_data_applied:
-                _timed(lane_times, 'cache_merge', lambda: cls._process_post_results_for_cache(post_results))
-            errors = [f.exception() for f in futures]
+        with ThreadPoolExecutor(max_workers=len(lanes) + 1, thread_name_prefix='stage_b_lane') as pool:
+            futures = {name: pool.submit(_timed, lane_times, name, run) for name, run in lanes.items()}
+            if last_block > notification_min_block:
+                read = [futures['follows'], futures['reblogs']]
+                futures['notify'] = pool.submit(
+                    _timed, lane_times, 'notify', lambda: cls._run_notifications(first_block, last_block, read)
+                )
+            try:
+                if not post_data_applied:
+                    _timed(lane_times, 'cache_merge', lambda: cls._process_post_results_for_cache(post_results))
+                # Its own connection; flush() manages its own transaction.
+                _timed(
+                    lane_times,
+                    'flush',
+                    lambda: PostDataCache.flush(
+                        mentions_after_block=notification_min_block, batch_first_block=first_block
+                    ),
+                )
+            finally:
+                errors = [f.exception() for f in futures.values()]
         error = next((e for e in errors if e is not None), None)
         if error is not None:
             raise error
@@ -705,43 +736,8 @@ class Blocks:
             ),
         )
         phase_times['parallel'] = perf_counter() - t0
-
-        # Phase 5: PostDataCache flush (on its own connection; flush() manages its own tx)
-        # Mentions parsing is skipped for blocks older than the 90-day notification
-        # window, like the phase-6 flushes below: hive_mentions is pruned to that
-        # window (live sync only) and its sole consumer is notification rendering,
-        # so massive-era mentions would be built only to be bulk-deleted — and the
-        # body re-reads they force are the flush statement's main detoast traffic.
-        # Taken per batch: while hived replays, the window moves with HAF's irreversible block.
-        t0 = perf_counter()
-        notification_min_block = db.query_one(f"SELECT {SCHEMA_NAME}.block_before_irreversible('90 days')")
-        PostDataCache.flush(mentions_after_block=notification_min_block, batch_first_block=first_block)
-        phase_times['flush'] = perf_counter() - t0
+        # Every lane has committed by now, as it had when the flush came after them.
         cls._kill_if_at('flush_committed', first_block)
-
-        # Phase 6: Parallel notification flush
-        # Vote notifications are deferred to finalization (_finish_vote_notifications)
-        # because scoring uses payout data that isn't available during massive sync.
-        # Post/follow/reblog notifications are skipped for blocks older than the 90-day
-        # notification window (they would never appear in user notification feeds).
-        t0 = perf_counter()
-        if last_block > notification_min_block:
-            phase6_tasks = [
-                (
-                    PostNotificationCache.db,
-                    f"SELECT {SCHEMA_NAME}.flush_post_notifications_for_blocks({first_block}, {last_block})",
-                ),
-                (
-                    FollowNotificationCache.db,
-                    f"SELECT {SCHEMA_NAME}.flush_follow_notifications_for_blocks({first_block}, {last_block})",
-                ),
-                (
-                    ReblogNotificationCache.db,
-                    f"SELECT {SCHEMA_NAME}.flush_reblog_notifications_for_blocks({first_block}, {last_block})",
-                ),
-            ]
-            cls._run_parallel_sql(phase6_tasks)
-        phase_times['notify'] = perf_counter() - t0
 
         # Phase 7: Boundary vacuum. Autovacuum is disabled on hive_post_data for
         # the duration of massive sync (its toast vacuums race the flush
@@ -816,6 +812,32 @@ class Blocks:
         """Stage B's post tags lane: the hive_post_tags of the batch's posts phase, committed with their replay marker."""
         cls._run_task(Posts.db, "Post tags", f"SELECT {SCHEMA_NAME}.process_post_tags_from_staging({first_block:d})")
         cls._kill_if_at('tags_committed', first_block)
+
+    @classmethod
+    def _run_notifications(cls, first_block: int, last_block: int, read: list[Future[object]]) -> None:
+        """Stage B's notifications lane: the post, follow and reblog notifications, each on its own connection.
+
+        Waits for the lanes in `read` (follows and reblogs), whose tables the notifications
+        read, and raises the exception of one that failed instead of running.
+        """
+        for lane in read:
+            lane.result()
+        cls._run_parallel_sql(
+            [
+                (
+                    PostNotificationCache.db,
+                    f"SELECT {SCHEMA_NAME}.flush_post_notifications_for_blocks({first_block}, {last_block})",
+                ),
+                (
+                    FollowNotificationCache.db,
+                    f"SELECT {SCHEMA_NAME}.flush_follow_notifications_for_blocks({first_block}, {last_block})",
+                ),
+                (
+                    ReblogNotificationCache.db,
+                    f"SELECT {SCHEMA_NAME}.flush_reblog_notifications_for_blocks({first_block}, {last_block})",
+                ),
+            ]
+        )
 
     @classmethod
     def _run_task(cls, db_conn: Db | None, what: str, sql: str) -> None:
@@ -1279,22 +1301,20 @@ class Blocks:
 
     @staticmethod
     def _stage_b_connections(db: Db) -> dict[str, list[str]]:
-        """The application names of Stage B's connections ('all', `db` included), and of each Phase 4 lane's."""
+        """The application names of Stage B's connections ('all', `db` included), and of each of its lanes'."""
         lanes = {
             'votes_payouts': [connection_name(d) for d in (*Votes.upsert_dbs(), *Payouts.partition_dbs())],
             'reblogs': [connection_name(d) for d in (Reblog.db,) if d is not None],
             'follows': [connection_name(d) for d in (Follow.db,) if d is not None],
             'tags': [connection_name(d) for d in (Posts.db,) if d is not None],
+            'flush': [connection_name(d) for d in (PostDataCache.db,) if d is not None],
+            'notify': [
+                connection_name(d)
+                for d in (PostNotificationCache.db, FollowNotificationCache.db, ReblogNotificationCache.db)
+                if d is not None
+            ],
         }
-        others = (
-            db,
-            PostDataCache.db,
-            PostNotificationCache.db,
-            FollowNotificationCache.db,
-            ReblogNotificationCache.db,
-        )
-        everything = [name for names in lanes.values() for name in names]
-        everything += [connection_name(d) for d in others if d is not None]
+        everything = [name for names in lanes.values() for name in names] + [connection_name(db)]
         return {'all': everything, **lanes}
 
     @staticmethod

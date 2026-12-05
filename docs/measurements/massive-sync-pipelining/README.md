@@ -356,7 +356,7 @@ With the option on, every batch logs two `[STAGE-TIMING]` lines next to its `[PH
 
 ```
 [STAGE-TIMING] blocks=F-L stage=A start=<epoch s> end=<epoch s> elapsed=<s> deadlocks=<n> lock_wait=<s> wait_for_b=<s> handoff=<s> apply_deferred=<s> deferred_payouts=<n> <A's phases>
-[STAGE-TIMING] blocks=F-L stage=B start=<epoch s> end=<epoch s> elapsed=<s> deadlocks=<n> lock_wait=<s> lock_wait_votes_payouts=<s> lock_wait_reblogs=<s> lock_wait_follows=<s> <B's phases> <Phase 4's lanes>
+[STAGE-TIMING] blocks=F-L stage=B start=<epoch s> end=<epoch s> elapsed=<s> deadlocks=<n> lock_wait=<s> lock_wait_votes_payouts=<s> lock_wait_reblogs=<s> lock_wait_follows=<s> lock_wait_tags=<s> lock_wait_flush=<s> lock_wait_notify=<s> <B's phases> <Stage B's lanes>
 ```
 
 - **Overlap.** Stage A of N+1 overlaps Stage B of N from `max(start)` to `min(end)` of the two lines.
@@ -368,7 +368,8 @@ With the option on, every batch logs two `[STAGE-TIMING]` lines next to its `[PH
   detected` lines.
 - **Lock waits** (#534). `lock_wait` is how long the stage's connections waited on a lock (pg_stat_activity
   `wait_event_type = 'Lock'`, sampled every 0.1 s by `hive/indexer/lock_waits.py`) between the stage's start and
-  end: Stage A's own connection, and all of Stage B's, then those of each Phase 4 lane.
+  end: Stage A's own connection, and all of Stage B's, then those of each of its lanes (since #603 the flush and
+  the notifications too).
 - **Deferred payouts** (#534). `deferred_payouts` is how many posts' payouts Stage B of N−1 left in
   `_deferred_payouts` because Stage A of N held them, and `apply_deferred` how long Stage A of N took to apply
   them once Stage B of N−1 had ended, before its handoff.
@@ -380,7 +381,9 @@ With the option on, every batch logs two `[STAGE-TIMING]` lines next to its `[PH
   has committed (pipelined only).
 - **`payouts_committed`** exits in Stage B's votes lane right after the batch's payout partitions have committed
   (#526). Its reblogs and follows lanes may or may not have committed by then, and 4b has not run.
-- **`flush_committed`** exits right after the batch's post data flush has committed.
+- **`flush_committed`** exits right after the batch's post data flush has committed. Since #603 the flush runs
+  beside the lanes, so the point waits for them and 4b too: every lane, the notifications included, has committed,
+  and the boundary vacuum has not run.
 
 `../massive-sync-batch-size/fidelity_run.sh` runs one with `PIPELINE_KILL=POINT:F`, restarts, and dumps. The
 runs below passed `SYNC_ARGS=--massive-sync-pipelined=true`, from before #523 made it the default; a sequential
@@ -1134,3 +1137,69 @@ The shape's staging tables hold no batch-sized statistics, so these costs show t
 Still serial on Stage A's session: the `_comment_staging` fill and Step 2b, the resolution's remaining passes (the
 `ops` join, the recursion's levels, the `_post_rows` insert and its ANALYZE), and Steps 5d–8. The serial time per
 batch (≤ 1.1 s for prepare + stage + finish) and the time to 20M are the operator's steem-20 lockstep measurement.
+
+## Stage B's flush and notifications beside its lanes (#603)
+
+After #602, Stage A of the steem-20 lockstep run C (13–20 M, 723 batches) took 2.42 s per batch and Stage B 3.46 s,
+so Stage A waited for Stage B and cuts to Stage A no longer shortened the run.
+
+### What was serial
+
+Stage B ran Phase 4 (the votes→payouts, reblogs, follows and post tags lanes, with the body merge beside them), then
+4b, then the post data flush (Phase 5), then the notifications (Phase 6), each after the one before. Phase 5 and 6
+did not need that order:
+- **The flush** writes `hive_post_data`, `hive_mentions` and `post_data_applied`, which no lane reads or writes, and
+  reads, besides the body merge's `PostDataCache`, only account names and the `hive_posts` columns Stage A writes
+  (`author_id`, `counter_deleted`, `block_num`, for the mentions). On #527's 10–30 M run it took 2,372 s of Stage B's
+  12,519 s, 1.19 s per batch, all of it after the longest lane.
+- **The notifications** read `_post_results_b` (Stage A's handoff), `hive_reblogs` (reblogs lane), the follow events
+  and `_batch_mute_changes` (follows lane), and the mute lists (follows lane). They read neither the votes lane's
+  `hive_votes` and payout columns nor what 4b writes (`hive_accounts` metadata, `lastread_at`, `post_count`). Their ids
+  come from `notification_id(created_at, type, counter)`, not a sequence, so the order in which they run does not
+  change them. In a lockstep replay HAF's irreversible block is older than 90 days, so they (and the flush's mentions)
+  are skipped, as before; near head they run.
+
+### What changed
+
+`Blocks._run_stage_b` now runs, at once:
+- the four lanes as before;
+- on Stage B's thread, the body merge and then the flush (`cache_merge`, `flush`);
+- when the batch is inside the notification window, a `notify` lane that waits for the follows and reblogs lanes and
+  then runs the three notification flushes on their connections, as Phase 6 did. A failed follows or reblogs lane fails
+  it without running them.
+
+4b runs once all of them have ended, as before, so the `hive_accounts` writers stay serial after the follows. The
+notification window (`block_before_irreversible('90 days')`) is read on Stage B's connection before the lanes start,
+since the votes lane uses that connection in `MASSIVE_WITH_INDEXES`. The boundary vacuum still runs after the flush,
+with no flush in flight. Stage B's critical path goes from the longest lane plus 4b, the flush and the notifications
+to the longest of: the votes lane, the post tags, the body merge plus the flush, and the follows or reblogs plus the
+notifications; then 4b, the vacuum and the staging reset.
+
+**Times.** `flush` and `notify` move from Stage B's sequential phases to its lanes on the B line, and out of
+`[PHASE-SUMMARY]`, whose `total` keeps only phases that do not overlap: both now lie within `parallel`. The B line
+gives their lock waits as `lock_wait_flush` and `lock_wait_notify`, and the post tags' as `lock_wait_tags`; `all` is
+unchanged.
+
+### Restart and kill safety
+
+Nothing a step commits changes. The flush commits its bodies with `post_data_applied`, so a replay of the batch skips
+the body merge and the flush as before, whether a lane failed or the process died beside it. The notifications insert
+`ON CONFLICT DO NOTHING` on their computed ids, so a replay that runs them again adds nothing. `flush_committed`
+(above) now exits once every lane and 4b have committed, so it never cuts the votes lane between its id draw
+(`draw_vote_ids`) and its upserts, which a replay would draw again; `payouts_committed` and `tags_committed` are
+unchanged.
+
+### Checked
+
+- `tests/utils/test_pipelined_massive_sync.py`: the flush and the notifications run while the votes lane is still
+  in its preparation, the notifications only after the follows and reblogs have run, a failed reblogs lane fails Stage
+  B without notifications or 4b, and `flush_committed` exits after every lane has committed and before the vacuum.
+
+### Not measured here
+
+The breakdown of run C's 3.46 s by lane (item 1 of #603) needs that run's `[STAGE-TIMING] stage=B` lines, which
+workflows cannot read on steem-20. The gain is estimated from #527's flush share only; the next steem-20 lockstep
+run's B lines show it, with `flush` and `notify` among the lanes. The issue's other options were not taken here:
+splitting the payouts' op scan or the vote preparation further, and moving the posts phase's permlink insert off
+`draw_posts_partitions_ids`. Which lane is longest once the flush is off the serial tail is what that run's B lines
+decide.

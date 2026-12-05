@@ -312,13 +312,16 @@ def stage_b(monkeypatch: pytest.MonkeyPatch) -> Any:
         monkeypatch.setattr(Reblog, 'db', _Conn('reblogs', log, on_sql))
         monkeypatch.setattr(Follow, 'db', _Conn('follows', log, on_sql))
         monkeypatch.setattr(Posts, 'db', _Conn('tags', log, on_sql))
+        monkeypatch.setattr(PostNotificationCache, 'db', _Conn('post_notifications', log, on_sql))
+        monkeypatch.setattr(FollowNotificationCache, 'db', _Conn('follow_notifications', log, on_sql))
+        monkeypatch.setattr(ReblogNotificationCache, 'db', _Conn('reblog_notifications', log, on_sql))
 
     return install
 
 
-def _stage_b_db() -> MagicMock:
+def _stage_b_db(notification_min_block: int = 2**31 - 1) -> MagicMock:
     db = MagicMock()
-    db.query_one.return_value = 2**31 - 1  # no notification flush
+    db.query_one.return_value = notification_min_block  # by default, no notification flush
     return db
 
 
@@ -388,6 +391,7 @@ def test_the_payouts_run_in_partitions_after_the_votes_and_beside_reblogs_follow
         'reblogs',
         'follows',
         'tags',
+        'flush',
         'account_updates',
     }
 
@@ -478,14 +482,69 @@ def test_a_failed_lane_fails_stage_b_once_the_other_lanes_have_ended(
             follows_done.set()
 
     stage_b(log, on_sql)
+    db = _stage_b_db(4500000)
+
+    with pytest.raises(psycopg2.errors.UniqueViolation, match='duplicate key'):
+        Blocks._run_stage_b(db, 4500001, 4510000, [], True, {}, 4000000)
+
+    assert follows_done.is_set()
+    assert not any('notifications' in conn for conn, _ in log), 'the notifications read the failed reblogs'
+    assert not any('process_account_updates_from_staging' in str(c) for c in db.query_no_return.call_args_list)
+
+
+def test_the_post_data_flush_and_the_notifications_run_beside_the_votes_lane(
+    stage_b: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log: list[tuple[str, str]] = []
+    flushed = threading.Event()
+    notified = threading.Event()
+
+    def on_sql(name: str, sql: str) -> None:
+        if 'prepare_votes_from_staging' in sql and not (flushed.wait(5) and notified.wait(5)):
+            raise RuntimeError('the flush or the notifications waited for the votes lane')
+        if name.endswith('_notifications'):
+            ran = {conn for conn, _ in log}
+            if not {'follows', 'reblogs'} <= ran:
+                raise RuntimeError(f'{name} ran before the follows and reblogs it reads')
+            if name == 'reblog_notifications':
+                notified.set()
+
+    stage_b(log, on_sql)
+    flush = MagicMock(side_effect=lambda **kwargs: flushed.set())
+    monkeypatch.setattr(PostDataCache, 'flush', flush)
+
+    lane_times = Blocks._run_stage_b(_stage_b_db(4500000), 4500001, 4510000, [], True, {}, 4000000)
+
+    flush.assert_called_once_with(mentions_after_block=4500000, batch_first_block=4500001)
+    assert sorted(sql for conn, sql in log if conn.endswith('_notifications') and 'SELECT' in sql) == [
+        'SELECT hivemind_app.flush_follow_notifications_for_blocks(4500001, 4510000)',
+        'SELECT hivemind_app.flush_post_notifications_for_blocks(4500001, 4510000)',
+        'SELECT hivemind_app.flush_reblog_notifications_for_blocks(4500001, 4510000)',
+    ]
+    assert {'flush', 'notify'} <= set(lane_times)
+
+
+def test_the_flush_committed_kill_point_exits_once_every_lane_has_committed(
+    stage_b: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log: list[tuple[str, str]] = []
+    stage_b(log)
+    monkeypatch.setattr(Blocks, '_kill_point', ('flush_committed', 4500001))
+    exits = MagicMock(side_effect=SystemExit)
+    monkeypatch.setattr('hive.indexer.blocks.os._exit', exits)
+    vacuums = MagicMock()
+    monkeypatch.setattr(DbState, 'run_boundary_vacuums', vacuums)
     flush = MagicMock()
     monkeypatch.setattr(PostDataCache, 'flush', flush)
 
-    with pytest.raises(psycopg2.errors.UniqueViolation, match='duplicate key'):
-        Blocks._run_stage_b(_stage_b_db(), 4500001, 4510000, [], True, {}, 4000000)
+    with pytest.raises(SystemExit):
+        Blocks._run_stage_b(_stage_b_db(4500000), 4500001, 4510000, [], True, {}, 4000000)
 
-    assert follows_done.is_set()
-    flush.assert_not_called()
+    exits.assert_called_once_with(1)
+    flush.assert_called_once()
+    committed = {conn for conn, sql in log if sql == 'COMMIT'}
+    assert {'votes0', 'payouts0', 'reblogs', 'follows', 'tags', 'reblog_notifications'} <= committed
+    vacuums.assert_not_called()
 
 
 def test_the_payouts_committed_kill_point_exits_after_the_payouts(
