@@ -85,17 +85,12 @@ def test_each_preparation_step_commits_before_the_next_and_the_upserts(workers: 
     assert Blocks._process_votes_massive(times) == 10 + 11 + 12
 
     log = workers.log
-    assert log[:3] == [
-        ('db0', 'START TRANSACTION'),
-        ('db0', 'SELECT hivemind_app.prepare_votes_from_staging(3)'),
-        ('db0', 'COMMIT'),
-    ]
-    resolves = [(name, sql) for name, sql in log if 'resolve_votes_partition' in sql]
-    assert sorted(resolves) == [(f'db{i}', f'SELECT hivemind_app.resolve_votes_partition({i}, 3)') for i in range(3)]
-    draw = log.index(('db0', 'SELECT hivemind_app.draw_vote_ids()'))
+    prepares = [(name, sql) for name, sql in log if 'prepare_votes_partition' in sql]
+    assert sorted(prepares) == [(f'db{i}', f'SELECT hivemind_app.prepare_votes_partition({i}, 3)') for i in range(3)]
+    draw = log.index(('db0', 'SELECT hivemind_app.draw_vote_ids(3)'))
     for i in range(3):
-        resolve = log.index((f'db{i}', f'SELECT hivemind_app.resolve_votes_partition({i}, 3)'))
-        assert (f'db{i}', 'COMMIT') in log[resolve:draw], f'partition {i} committed its resolve before the ids drawn'
+        prepare = log.index((f'db{i}', f'SELECT hivemind_app.prepare_votes_partition({i}, 3)'))
+        assert (f'db{i}', 'COMMIT') in log[prepare:draw], f'partition {i} committed its rows before the ids drawn'
     assert log[draw + 1] == ('db0', 'COMMIT')
     upserts = [(i, (name, sql)) for i, (name, sql) in enumerate(log) if 'upsert_votes_partition' in sql]
     assert sorted(entry for _, entry in upserts) == [
@@ -104,8 +99,8 @@ def test_each_preparation_step_commits_before_the_next_and_the_upserts(workers: 
     assert min(i for i, _ in upserts) > draw + 1, 'the upserts run once the ids are drawn'
     for i in range(3):
         assert [sql for name, sql in log if name == f'db{i}'][-1] == 'COMMIT'
-    assert set(times) == {'votes_prepare', 'votes_resolve', 'votes_upsert'}
-    assert times['votes_resolve'] <= times['votes_prepare']
+    assert set(times) == {'votes_prepare', 'votes_resolve', 'votes_draw', 'votes_upsert'}
+    assert times['votes_resolve'] + times['votes_draw'] <= times['votes_prepare']
 
 
 def test_one_worker_runs_the_single_connection_function(workers: _Workers) -> None:
@@ -121,16 +116,15 @@ def test_one_worker_runs_the_single_connection_function(workers: _Workers) -> No
 
 def test_a_deadlocked_partition_retries_every_partition_of_its_step_only(workers: _Workers) -> None:
     deadlock = psycopg2.extensions.TransactionRollbackError('deadlock detected')
-    # partition 1's resolve deadlocks, its retry succeeds, then its upsert deadlocks
+    # partition 1's prepare deadlocks, its retry succeeds, then its upsert deadlocks
     workers(3, failures={1: [deadlock, None, deadlock]})
 
     assert Blocks._process_votes_massive() == 10 + 11 + 12
 
     sqls = [sql for _, sql in workers.log]
-    assert sqls.count('SELECT hivemind_app.prepare_votes_from_staging(3)') == 1
-    assert sqls.count('SELECT hivemind_app.resolve_votes_partition(0, 3)') == 2
-    assert sqls.count('SELECT hivemind_app.resolve_votes_partition(1, 3)') == 2
-    assert sqls.count('SELECT hivemind_app.draw_vote_ids()') == 1
+    assert sqls.count('SELECT hivemind_app.prepare_votes_partition(0, 3)') == 2
+    assert sqls.count('SELECT hivemind_app.prepare_votes_partition(1, 3)') == 2
+    assert sqls.count('SELECT hivemind_app.draw_vote_ids(3)') == 1
     assert sqls.count('SELECT hivemind_app.upsert_votes_partition(0, 3)') == 2
     assert sqls.count('SELECT hivemind_app.upsert_votes_partition(1, 3)') == 2
     assert ('db1', 'ROLLBACK') in workers.log

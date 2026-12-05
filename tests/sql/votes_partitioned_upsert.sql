@@ -1,7 +1,6 @@
--- The votes phase split across workers (prepare_votes_from_staging, then
--- resolve_votes_partition for each partition, then draw_vote_ids, then
--- upsert_votes_partition for each partition) against the single-connection
--- process_votes_from_staging, on the same staged ops. Seeds its own accounts, posts,
+-- The votes phase split across workers (prepare_votes_partition for each partition,
+-- then draw_vote_ids, then upsert_votes_partition for each partition) against the
+-- single-connection process_votes_from_staging, on the same staged ops. Seeds its own accounts, posts,
 -- votes and _ops_staging rows in a transaction it rolls back, so it runs on any
 -- installed hivemind schema, including an empty chain:
 --
@@ -107,16 +106,17 @@ DECLARE
   _serial_rows JSONB := current_setting('pv.serial_rows')::JSONB;
 BEGIN
   PERFORM set_config('pv.base', _base::TEXT, true);
-  PERFORM hivemind_app.prepare_votes_from_staging(3);
-  -- Partitions commit in any order, and a deadlock retry runs committed ones again.
+  -- Partitions commit in any order, and a deadlock retry runs committed ones again. A run
+  -- with more partitions left the rows of partition 3, which partition 0 of 3 drops.
+  PERFORM hivemind_app.prepare_votes_partition(3, 4);
   FOREACH _part IN ARRAY ARRAY[1, 2, 0, 1] LOOP
-    PERFORM hivemind_app.resolve_votes_partition(_part, 3);
+    PERFORM hivemind_app.prepare_votes_partition(_part, 3);
   END LOOP;
   IF (SELECT count(DISTINCT part) FROM hivemind_app._vote_folded) <> 3 THEN
-    RAISE EXCEPTION 'setup: every resolve partition must have votes, got %',
+    RAISE EXCEPTION 'setup: every prepare partition must have votes, got %',
       (SELECT array_agg(DISTINCT part) FROM hivemind_app._vote_folded);
   END IF;
-  PERFORM hivemind_app.draw_vote_ids();
+  PERFORM hivemind_app.draw_vote_ids(3);
   -- In an order other than the ids': partitions commit in any order.
   FOREACH _part IN ARRAY ARRAY[2, 0, 1] LOOP
     _counts[_part + 1] = hivemind_app.upsert_votes_partition(_part, 3);
