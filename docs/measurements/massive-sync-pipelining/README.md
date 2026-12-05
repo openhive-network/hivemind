@@ -1067,3 +1067,70 @@ Still serial on Stage A's session: the `_comment_staging` fill (now without the 
 resolution and its `hive_category_data`, `hive_communities` and `hive_roles` probes, Steps 5d–5e's tag staging
 (the staged `ord` is the operation order across all posts), the deletes and replay (Step 7), and Steps 7e–8. The
 serial time per batch and the time to 20M are the operator's steem-20 lockstep measurement.
+
+
+## Each partition reads only its own part, and the recursion only the batch's nested replies (#602)
+
+After #586 every `apply_posts_partition` call still did whole-batch work before filtering to its part. Its Step 6
+called `batch_comment_options()`, which scans, parses and sorts every comment_options op of the batch, and its
+Steps 5b and 5c self-joined all of `_comment_staging`'s edits before joining `_post_rows` on `part`, which had no
+index. With N partitions the parse and the sort ran N times. `prepare_posts_partitions`' recursive resolution put
+every post live before the batch that a reply names into its first level, and every level joined the working rows to
+all of the batch's first comment ops.
+
+### What changed
+
+- **comment_options parsed once, by the lookups.** Each `resolve_post_keys_partition` share picks, among its own
+  pairs, the last comment_options op that Step 6 applies (leaving out a replayed pair's ops from its `replay_from` on,
+  as `batch_comment_options` does) and parses it into `_post_keys`' `co_` columns (`has_options`). The parse is
+  divided among the post workers. `prepare_posts_partitions` copies the pairs with options into `_post_options` with
+  their partition, computed from the pair's author and permlink ids with the same hash as `_post_rows.part`, and
+  their live row from before the batch. A partition updates and locks only its `_post_options` rows, through
+  `_post_options_part_idx`. The one-worker path keeps `apply_comment_options` and `batch_comment_options`. The Step 7b
+  replay still reads its comment_options ops from `_ops_staging` in operation order.
+- **Edits reached from the partition's own rows.** `_comment_staging.first_staging_id` names the op id of each op's
+  pair's first op. The fill takes it from the window that already gives `is_first` (`first_value` over the same
+  window), so the fill sorts no more than before. `_post_rows` carries its op's `staging_id`. Steps 5b and 5c in a
+  partition start from its `_post_rows` (`_post_rows_part_idx`) and reach the edits through
+  `_comment_staging_first_staging_id_idx`, a partial index on the edits only. They no longer self-join. The fill
+  inserts the same rows in the same order, and Step 3's permlink insert reads no new column, so the permlink and
+  category ids keep their draw order. A first form computed the first op's seq_id instead (`min(seq_id)` over the
+  pair, around a subquery). It planned one more sort of the whole fill, bodies' `json_metadata` included, on the
+  serial stage, and was dropped.
+- **The recursion over the batch's nested replies only.** A reply to a post live before the batch is resolved under
+  that post's `_post_keys` row in one join (`ops.pre_`). The recursive term joins each level only to `nested`, the
+  replies whose parent is a post of the batch, which a materialized CTE holds with only the columns the recursion
+  needs. The Step 5 resolution of a reply under its parent is `reply_post_values`, a SQL function the planner inlines
+  into both places: no Function Scan, the same `hive_category_data`, `hive_communities` and `hive_roles` index
+  probes. Every id, depth and column is resolved as before: a reply's parent is still the pre-batch row when one
+  exists for its parent's pair, and otherwise the post a first comment op of the batch creates.
+- `posts_partitions_version()` is 4: a replay of a batch whose partitions committed under version 3 applies them
+  all again.
+
+### Checked
+
+`tests/sql/posts_partitions_equal.sql` adds a run in four partitions (four lookup shares). Its batch also gives
+comment_options to a post between two of its three edits. Every run must still leave the one-transaction phase's
+tables, ids, sequences, tags and result rows, and the edited posts their fixed values. Ran
+`aidev test run --slot full --suite checks --with-stack -- --rerun` on it and on `staging_autovacuum_off.sql`,
+`massive_sync_reply_parents.sql`, `post_batches_staged_join.sql`, `massive_batch_block_by_block.sql`,
+`pipelined_stage_order.sql` and `post_count_maintained.sql`. All passed. With Step 6 reading another partition's
+`_post_options` rows, the equality test fails.
+
+On shape 9381e39f59cb with the worktree's code (`aidev db shape plan --candidate`), at the staging statistics the
+shape holds (a few hundred `_post_keys` rows), partition 1 of 4:
+- Step 6's rows: cost 55.38 (`batch_comment_options` over `_ops_staging`, `_replay_pairs` anti-join, `_post_keys`
+  and `_batch_permlinks` joins) → 15.72 (`_post_options_part_idx`, then `hive_posts_ux1`);
+- Step 5c's rows: 19.76 (seq scan of `_comment_staging` and a self-join) → 10.95 (`_post_rows_part_idx`, then
+  `_comment_staging_first_staging_id_idx`);
+- the `_comment_staging` fill: two sorts and two window aggregates, as before (cost 1.61 → 1.62);
+- the resolution: 624.21 → 164.14. The recursion's estimated working table falls from 975 rows to 10, since the
+  pre-batch parents left its seed.
+The shape's staging tables hold no batch-sized statistics, so these costs show the plan shapes, not their size at
+13–20M.
+
+### Not done
+
+Still serial on Stage A's session: the `_comment_staging` fill and Step 2b, the resolution's remaining passes (the
+`ops` join, the recursion's levels, the `_post_rows` insert and its ANALYZE), and Steps 5d–8. The serial time per
+batch (≤ 1.1 s for prepare + stage + finish) and the time to 20M are the operator's steem-20 lockstep measurement.

@@ -11,10 +11,11 @@
 -- deleted and re-created in the batch, before and after each re-create: each version must carry
 -- the comment_options set while it was live, as when the batch's blocks are processed one at a
 -- time (which the test also does), and the edited posts their last edit's dates, title and tags
--- and the last comment_options' values, fixed values both runs are checked against. Both must
--- leave the same
+-- and the last comment_options' values (one of them also given comment_options between its
+-- edits), fixed values both runs are checked against. Both must leave the same
 -- hive_posts rows (ids and every column), hive_replies, permlink and category ids, sequences,
--- staged tags, deleted versions, notifications and result rows. So must a replay that finds
+-- staged tags, deleted versions, notifications and result rows. So must a run in four
+-- partitions, as with four post workers. So must a replay that finds
 -- one partition committed: the batch is staged and its pairs looked up again, in another
 -- number of shares, and prepare_posts_partitions runs again on the ids it reserved; the
 -- committed partition is not applied again; and finish_posts_partitions refuses to run
@@ -106,7 +107,8 @@ INSERT INTO pp_ops (batch, block, op, author, permlink, parent_author, parent_pe
 INSERT INTO pp_ops (batch, block, op, author, permlink, parent_author, parent_permlink, percent_hbd, rev, max_payout, allow_votes) VALUES
   (1, 12, 'C', 'pp-b', 'pp-t1', '', 'pp-cat', NULL, NULL, NULL, NULL),
   (1, 12, 'C', 'pp-a', 'pp-t2', '', 'pp-cat', NULL, NULL, NULL, NULL),
-  -- pp-t1, a post of batch 1, edited three times: its first edit's row, its last edit's dates;
+  -- pp-t1, a post of batch 1, edited three times and given comment_options between its edits:
+  -- its first edit's row, its last edit's dates and the options' values;
   -- pp-t2, a post of batch 1, given comment_options twice: the last one's values; pp-t3 to
   -- pp-t5, each created and edited twice, so that one falls in another partition than pp-t1
   (2, 45, 'C', 'pp-b', 'pp-t1', '', 'pp-cat', NULL, 'r1', NULL, NULL),
@@ -115,6 +117,7 @@ INSERT INTO pp_ops (batch, block, op, author, permlink, parent_author, parent_pe
   (2, 45, 'C', 'pp-c', 'pp-t4', '', 'pp-cat', NULL, 'r0', NULL, NULL),
   (2, 45, 'C', 'pp-c', 'pp-t5', '', 'pp-cat', NULL, 'r0', NULL, NULL),
   (2, 46, 'C', 'pp-b', 'pp-t1', '', 'pp-cat', NULL, 'r2', NULL, NULL),
+  (2, 46, 'O', 'pp-b', 'pp-t1', NULL, NULL, 3000, NULL, 9000, TRUE),
   (2, 46, 'C', 'pp-c', 'pp-t3', '', 'pp-cat', NULL, 'r1', NULL, NULL),
   (2, 46, 'C', 'pp-c', 'pp-t4', '', 'pp-cat', NULL, 'r1', NULL, NULL),
   (2, 46, 'C', 'pp-c', 'pp-t5', '', 'pp-cat', NULL, 'r1', NULL, NULL),
@@ -345,6 +348,18 @@ SELECT pg_temp.pp_state() AS partitioned \gset
 ROLLBACK TO SAVEPOINT batch2;
 SELECT pg_temp.pp_reset_sequences(:'sequences');
 
+-- in four partitions, as with four post workers
+SELECT pg_temp.pp_drop_foreign_keys();
+SELECT pg_temp.pp_load(2);
+INSERT INTO hivemind_app._batch_queue (first_block, last_block) VALUES (2000000020, 2000000047);
+SELECT pg_temp.pp_prepare(4, 4) AS four_parts \gset
+SELECT hivemind_app.apply_posts_partition(2000000020, p) FROM generate_series(0, 3) p;
+SELECT pg_temp.pp_finish();
+SELECT pg_temp.pp_state() AS four \gset
+
+ROLLBACK TO SAVEPOINT batch2;
+SELECT pg_temp.pp_reset_sequences(:'sequences');
+
 -- in partitions, replayed after partition 1 committed
 SELECT pg_temp.pp_drop_foreign_keys();
 SELECT pg_temp.pp_load(2);
@@ -452,7 +467,8 @@ SELECT set_config('pp.single', :'single', true), set_config('pp.partitioned', :'
   set_config('pp.stale', :'stale', true), set_config('pp.stale_parts', :'stale_parts', true),
   set_config('pp.stale_applied', :'stale_applied', true), set_config('pp.stale_restamped', :'stale_restamped', true),
   set_config('pp.kept', :'kept', true), set_config('pp.kept_applied', :'kept_applied', true),
-  set_config('pp.one_by_one', :'one_by_one', true) \gset ignored_
+  set_config('pp.one_by_one', :'one_by_one', true),
+  set_config('pp.four', :'four', true), set_config('pp.four_parts', :'four_parts', true) \gset ignored_
 
 DO $$
 DECLARE
@@ -468,6 +484,7 @@ DECLARE
   _stale_applied INT[] := current_setting('pp.stale_applied')::INT[];
   _kept JSONB := current_setting('pp.kept')::JSONB;
   _one_by_one JSONB := current_setting('pp.one_by_one')::JSONB;
+  _four JSONB := current_setting('pp.four')::JSONB;
   _edited_parts JSONB := current_setting('pp.edited_parts')::JSONB;
   _run TEXT;
   _edited JSONB;
@@ -529,14 +546,14 @@ BEGIN
   ASSERT EXISTS (SELECT 1 FROM unnest(ARRAY['pp-c/pp-t3', 'pp-c/pp-t4', 'pp-c/pp-t5']) k
                  WHERE _edited_parts->k IS DISTINCT FROM _edited_parts->'pp-b/pp-t1'),
     format('pp-t3 to pp-t5 all fell in pp-t1''s partition: %s', _edited_parts);
-  FOREACH _run IN ARRAY ARRAY['single', 'partitioned'] LOOP
-    _edited := CASE _run WHEN 'single' THEN _single ELSE _partitioned END->'edited';
+  FOREACH _run IN ARRAY ARRAY['single', 'partitioned', 'four'] LOOP
+    _edited := CASE _run WHEN 'single' THEN _single WHEN 'four' THEN _four ELSE _partitioned END->'edited';
     ASSERT _edited->'pp-b/pp-t1#0' = '{"created_at": "2016-06-03T00:00:36", "updated_at": "2016-06-03T00:02:21",
              "active": "2016-06-03T00:02:21", "block_num": 2000000047, "block_num_created": 2000000012,
-             "max_accepted_payout": "1000000.000 HBD", "percent_hbd": 10000, "allow_votes": true,
+             "max_accepted_payout": "9.000 HBD", "percent_hbd": 3000, "allow_votes": true,
              "titles": ["title of pp-t1 r1", "title of pp-t1 r2", "title of pp-t1 r3"],
              "tags": [[1, "pp-tag-r1", false], [1, "pp-cat", false], [2, "pp-tag-r3", false], [2, "pp-cat", false]]}',
-      format('%s, pp-t1, edited three times: %s', _run, _edited->'pp-b/pp-t1#0');
+      format('%s, pp-t1, edited three times and given comment_options: %s', _run, _edited->'pp-b/pp-t1#0');
     ASSERT _edited->'pp-a/pp-t2#0' = '{"created_at": "2016-06-03T00:00:36", "updated_at": "2016-06-03T00:00:36",
              "active": "2016-06-03T00:00:36", "block_num": 2000000012, "block_num_created": 2000000012,
              "max_accepted_payout": "7.000 HBD", "percent_hbd": 2000, "allow_votes": false,
@@ -559,6 +576,10 @@ BEGIN
   END IF;
   IF _partitioned IS DISTINCT FROM _single THEN
     RAISE EXCEPTION E'the posts phase in partitions differs from process_posts_from_staging:\n%', pg_temp.pp_diff(_partitioned, _single);
+  END IF;
+  ASSERT current_setting('pp.four_parts')::INT = 4, format('prepare_posts_partitions returned %s', current_setting('pp.four_parts'));
+  IF _four IS DISTINCT FROM _single THEN
+    RAISE EXCEPTION E'the posts phase in four partitions differs from process_posts_from_staging:\n%', pg_temp.pp_diff(_four, _single);
   END IF;
 
   -- each partition's posts inserted once: the replay skips partition 1 and inserts the others'
