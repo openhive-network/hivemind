@@ -32,7 +32,9 @@
 #                payouts defer a post Stage A holds instead of waiting for it and apply it
 #                later to the same columns: .aidev/stage_lock_order_check.py; that two hivemind
 #                processes loading the runtime code together both succeed, one waiting for the
-#                other's lock: .aidev/runtime_code_race_check.py; that no function
+#                other's lock, that two sessions running the grant script together both succeed,
+#                and that the runtime code retries a GRANT conflicting with a session outside
+#                hivemind: .aidev/runtime_code_race_check.py; that no function
 #                in hivemind_endpoints is VOLATILE: .aidev/endpoint_volatility_check.sql; and that the
 #                hivemind role holds no TRUNCATE, REFERENCES or TRIGGER on HAF's control
 #                tables: .aidev/haf_control_table_privileges_check.sql; and that it is

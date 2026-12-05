@@ -3,11 +3,15 @@
 import hashlib
 import logging
 import os
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING
+from time import sleep
+from typing import TYPE_CHECKING, Any
+
+import psycopg2.errors
 
 from hive.conf import SCHEMA_NAME, SCHEMA_OWNER_NAME
 from hive.indexer.hive_db.haf_functions import prepare_app_context
@@ -270,7 +274,8 @@ def _postgrest_scripts() -> list[str]:
 
 # Taken by every session that runs setup_runtime_code. Its GRANTs and CREATE OR REPLACE statements update shared
 # catalog rows (pg_namespace ACLs, pg_default_acl, pg_proc) without waiting on another session's update of them, and
-# fail with "tuple concurrently updated" when two hivemind processes start together.
+# fail with "tuple concurrently updated" when two hivemind processes start together. A session outside hivemind
+# updating them is left to _query_retrying_catalog_conflicts.
 _RUNTIME_CODE_LOCK_KEY = "hashtext('hivemind_setup_runtime_code')"
 
 
@@ -329,10 +334,42 @@ def setup_runtime_code(db) -> None:
         _load_runtime_code(db, sql_scripts)
 
 
+# Sessions outside hivemind (not under _runtime_code_lock) may update the catalog rows these scripts update.
+_CATALOG_CONFLICT_ATTEMPTS = 5
+_CATALOG_CONFLICT_BACKOFF_S = 0.5
+
+
+def _query_retrying_catalog_conflicts(db: Db, sql: str, script: str) -> None:
+    """Run `sql`, again when it fails with "tuple concurrently updated", up to _CATALOG_CONFLICT_ATTEMPTS times.
+
+    The runtime scripts are idempotent (every start runs them again), so running one again after a failed
+    attempt is safe.
+    Any other error, and the conflict on the last attempt, is raised.
+    """
+    for attempt in range(1, _CATALOG_CONFLICT_ATTEMPTS + 1):
+        try:
+            db.query_no_return(sql)
+            return
+        except psycopg2.errors.InternalError_ as err:
+            if attempt == _CATALOG_CONFLICT_ATTEMPTS or err.diag.message_primary != 'tuple concurrently updated':
+                raise
+            log.warning(
+                "%s: another session updated the same catalog row (attempt %d/%d, %s), retrying",
+                script,
+                attempt,
+                _CATALOG_CONFLICT_ATTEMPTS,
+                err.diag.message_primary,
+            )
+            sleep(_CATALOG_CONFLICT_BACKOFF_S * attempt)
+
+
 def _load_runtime_code(db: Db, sql_scripts: list[str]) -> None:
     sql_scripts_dir_path = Path(__file__).parent / 'sql_scripts'
     for script in sql_scripts:
-        execute_sql_script(db.query_no_return, sql_scripts_dir_path / script)
+        execute_sql_script(
+            partial(_query_retrying_catalog_conflicts, db, script=script),
+            sql_scripts_dir_path / script,
+        )
 
     # Move this part here, to mark latest db patch level as current Hivemind revision (which just created schema).
     sql = f"""
@@ -565,7 +602,7 @@ def ensure_tables_logged(db: Db) -> None:
     log.info(f"All {len(unlogged)} tables converted to LOGGED in {perf_counter() - start_time:.1f}s")
 
 
-def execute_sql_script(query_executor, path_to_script):
+def execute_sql_script(query_executor: Callable[[str], Any], path_to_script: str | os.PathLike[str]) -> Any:
     """Load and execute sql script from file
     Params:
       query_executor - callable to execute query with
