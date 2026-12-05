@@ -1,5 +1,5 @@
--- The staging tables whose joins a stale estimate turns quadratic (_post_batch, _post_rows, _post_keys, _batch_permlinks,
--- _vote_batch, _vote_upsert), and _ops_staging, which every load analyzes, are installed
+-- The staging tables whose joins a stale estimate turns quadratic (_post_batch, _post_rows, _post_keys, _post_options,
+-- _batch_permlinks, _vote_batch, _vote_upsert), and _ops_staging, which every load analyzes, are installed
 -- out of autovacuum, so their pg_class.reltuples and statistics are never set from an
 -- analyze or vacuum of some earlier fill. So are the tables pipelined massive sync hands
 -- a batch to Stage B in (set_stage_b_handoff(TRUE)), also once hand_off_to_stage_b has
@@ -16,7 +16,7 @@ DECLARE
   _table TEXT;
   _reloptions TEXT[];
 BEGIN
-  FOREACH _table IN ARRAY ARRAY['_post_batch', '_post_rows', '_post_keys', '_batch_permlinks', '_vote_batch', '_vote_upsert', '_ops_staging'] LOOP
+  FOREACH _table IN ARRAY ARRAY['_post_batch', '_post_rows', '_post_keys', '_post_options', '_batch_permlinks', '_vote_batch', '_vote_upsert', '_ops_staging'] LOOP
     SELECT c.reloptions INTO _reloptions
     FROM pg_class c WHERE c.oid = format('hivemind_app.%I', _table)::regclass;
     ASSERT 'autovacuum_enabled=false' = ANY (_reloptions),
