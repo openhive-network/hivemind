@@ -36,10 +36,25 @@ class _Iteration(NamedTuple):
     stages: list[str]
     process_live_blocks: MagicMock
     slept: bool
+    idled: int
 
 
-def _run_live_iteration(instance_ready: bool, live_prepared: bool, last_completed: int) -> _Iteration:
-    """Run _main_loop for one `live` iteration, then stop it."""
+_RANGE = (4999991, 4999991)
+_NO_RANGE = (None, None)
+
+
+def _run_live_iteration(
+    instance_ready: bool | list[bool],
+    live_prepared: bool,
+    last_completed: int,
+    ranges: list[tuple[int | None, int | None]] | None = None,
+) -> _Iteration:
+    """Run _main_loop for `live` iterations taking `ranges` (one range by default), then stop it.
+
+    instance_ready, given as a list, is hive.is_instance_ready()'s answer per call.
+    """
+    ranges = ranges or [_RANGE]
+    ready_answers = iter(instance_ready if isinstance(instance_ready, list) else [])
     statements: list[str] = []
     stages: list[str] = []
     db = MagicMock()
@@ -51,6 +66,8 @@ def _run_live_iteration(instance_ready: bool, live_prepared: bool, last_complete
         if 'get_current_stage_name' in sql:
             return 'live'
         if 'is_instance_ready' in sql:
+            if isinstance(instance_ready, list):
+                return next(ready_answers)
             return instance_ready
         raise AssertionError(f'unexpected query: {sql}')
 
@@ -71,15 +88,20 @@ def _run_live_iteration(instance_ready: bool, live_prepared: bool, last_complete
     with (
         patch.multiple(DbState, **dbstate),
         patch('hive.indexer.sync.Blocks.last_imported', return_value=_LAST_IMPORTED),
-        patch('hive.indexer.sync.Blocks.last_completed', return_value=last_completed),
+        # Finalization completes the imported blocks.
+        patch(
+            'hive.indexer.sync.Blocks.last_completed',
+            side_effect=lambda: _LAST_IMPORTED if dbstate['ensure_finalize_massive_sync'].called else last_completed,
+        ),
         patch('hive.indexer.sync.Blocks.set_stage_b_handoff'),
-        patch.object(SyncHiveDb, '_query_for_app_next_block', return_value=(4999991, 4999991)),
-        patch.object(SyncHiveDb, '_break_requested', side_effect=[False, True]),
+        patch.object(SyncHiveDb, '_query_for_app_next_block', side_effect=[*ranges, _NO_RANGE]),
+        patch.object(SyncHiveDb, '_break_requested', side_effect=[False] * len(ranges) + [True]),
         patch.object(SyncHiveDb, '_process_live_blocks') as process_live_blocks,
+        patch.object(SyncHiveDb, '_idle_until_new_block') as idle,
         patch('hive.indexer.sync.time.sleep') as sleep,
     ):
         sync._main_loop(report, active_connections_before=[])
-    return _Iteration(dbstate, statements, stages, process_live_blocks, sleep.called)
+    return _Iteration(dbstate, statements, stages, process_live_blocks, sleep.called, idle.call_count)
 
 
 def test_finalization_runs_while_haf_restores_indexes() -> None:
@@ -127,3 +149,33 @@ def test_live_blocks_processed_once_haf_is_ready() -> None:
     run.process_live_blocks.assert_called_once_with(4999991, 4999991, [])
     assert not run.slept
     assert run.stages == ['live']
+
+
+def test_finalization_runs_on_an_empty_iteration_while_haf_restores_indexes() -> None:
+    # HAF hands out no block while it restores its indexes, so finalization cannot wait for one.
+    run = _run_live_iteration(
+        instance_ready=[False, False, True],
+        live_prepared=False,
+        last_completed=4999000,
+        ranges=[_NO_RANGE, _NO_RANGE, _RANGE],
+    )
+
+    run.dbstate['ensure_finalize_massive_sync'].assert_called_once_with(_LAST_IMPORTED, 4999000)
+    run.dbstate['ensure_indexes_are_enabled'].assert_called_once_with(defer_to_finalization=True)
+    run.dbstate['ensure_fk_are_enabled'].assert_called_once_with()
+    run.dbstate['start_visibility_watch'].assert_called_once_with()
+    # The second empty iteration, after finalization, idles until HAF hands out a block.
+    assert run.idled == 1
+    assert run.stages == ['live: finalizing while HAF restores its indexes', 'live']
+    # No live block before HAF is ready; the first one after it is processed.
+    run.process_live_blocks.assert_called_once_with(4999991, 4999991, [])
+    assert 'COMMIT' not in run.statements
+
+
+def test_empty_iteration_idles_once_haf_is_ready() -> None:
+    run = _run_live_iteration(instance_ready=True, live_prepared=False, last_completed=4999000, ranges=[_NO_RANGE])
+
+    run.dbstate['ensure_finalize_massive_sync'].assert_not_called()
+    run.process_live_blocks.assert_not_called()
+    assert run.idled == 1
+    assert run.stages == []
