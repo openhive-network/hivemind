@@ -4,7 +4,7 @@ import ast
 import logging
 import sys
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
 from time import perf_counter as perf
 from types import TracebackType
@@ -270,6 +270,13 @@ class SyncHiveDb:
             if self._lbound is None or self._ubound is None:
                 if application_stage == 'wait_for_haf':
                     report_enter_to_stage(application_stage)
+                if application_stage == 'live' and not self._live_prepared and not self._is_haf_ready():
+                    # Caught up with a HAF that hands out no block while it restores
+                    # its indexes: finalize now, beside that restore, rather than
+                    # after the first block it hands out once it is ready.
+                    if self._leave_massive_sync():
+                        self._prepare_live(report_enter_to_stage, application_stage, last_imported_block)
+                    continue
                 self._idle_until_new_block(application_stage)
                 continue
 
@@ -331,39 +338,11 @@ class SyncHiveDb:
 
                 self._process_massive_blocks(self._lbound, self._ubound, application_stage)
             elif application_stage == "live":
-                self._wait_for_massive_consume()  # wait for flushing massive data in thread
-                if not self._drain_massive_pipeline():
-                    self._db.query_no_return("ROLLBACK")
+                if not self._leave_massive_sync():
                     continue
-                self._close_ops_prefetch()
-                DbState.set_massive_sync(False)
 
                 if not self._live_prepared or last_imported_block > Blocks.last_completed():
-                    # While HAF restores its indexes, finalization runs beside that
-                    # restore: it reads only hivemind's and reptracker's tables.
-                    report_enter_to_stage(
-                        application_stage if self._is_haf_ready() else "live: finalizing while HAF restores its indexes"
-                    )
-                    # First live iteration (fresh start or massive→live
-                    # transition): the ensure_*/finalization steps below run DDL
-                    # and COMMIT on the shared connection.  Roll back the open
-                    # pointer advance first so it can never become durable ahead
-                    # of the block's work (#336); the same range is re-taken on
-                    # the next iteration and processed atomically.
-                    self._db.query_no_return("ROLLBACK")
-
-                    DbState.ensure_on_synchronous_commit()
-                    Blocks.set_stage_b_handoff(self._db, False)
-                    DbState.ensure_indexes_are_enabled(defer_to_finalization=True)
-                    DbState.restore_wal_safety_after_massive_sync()
-                    DbState.close_admin_db()  # No longer needed after massive sync
-
-                    if DbState.ensure_finalize_massive_sync(last_imported_block, Blocks.last_completed()):
-                        self.print_summary()
-
-                    DbState.ensure_fk_are_enabled()
-                    DbState.start_visibility_watch()
-                    self._live_prepared = True
+                    self._prepare_live(report_enter_to_stage, application_stage, last_imported_block)
                     continue
 
                 if self._wait_while_haf_restores_indexes():
@@ -377,6 +356,48 @@ class SyncHiveDb:
             else:
                 self._on_stop_synchronization(active_connections_before)
                 raise AssertionError(f'Unknown application stage {application_stage}')
+
+    def _leave_massive_sync(self) -> bool:
+        """Wait for the last massive batch and leave massive sync mode; False (rolled back) when it failed."""
+        self._wait_for_massive_consume()  # wait for flushing massive data in thread
+        if not self._drain_massive_pipeline():
+            self._db.query_no_return("ROLLBACK")
+            return False
+        self._close_ops_prefetch()
+        DbState.set_massive_sync(False)
+        return True
+
+    def _prepare_live(
+        self, report_enter_to_stage: Callable[[str], bool], application_stage: str, last_imported_block: int
+    ) -> None:
+        """First live iteration (fresh start or massive→live transition): finalize the massive sync.
+
+        last_imported_block is the context position read before this iteration's
+        app_next_iteration, so it is the same whether or not the iteration took a range.
+        """
+        # While HAF restores its indexes, finalization runs beside that
+        # restore: it reads only hivemind's and reptracker's tables.
+        report_enter_to_stage(
+            application_stage if self._is_haf_ready() else "live: finalizing while HAF restores its indexes"
+        )
+        # The ensure_*/finalization steps below run DDL and COMMIT on the
+        # shared connection.  Roll back the open pointer advance first so it
+        # can never become durable ahead of the block's work (#336); the same
+        # range is re-taken on the next iteration and processed atomically.
+        self._db.query_no_return("ROLLBACK")
+
+        DbState.ensure_on_synchronous_commit()
+        Blocks.set_stage_b_handoff(self._db, False)
+        DbState.ensure_indexes_are_enabled(defer_to_finalization=True)
+        DbState.restore_wal_safety_after_massive_sync()
+        DbState.close_admin_db()  # No longer needed after massive sync
+
+        if DbState.ensure_finalize_massive_sync(last_imported_block, Blocks.last_completed()):
+            self.print_summary()
+
+        DbState.ensure_fk_are_enabled()
+        DbState.start_visibility_watch()
+        self._live_prepared = True
 
     RECONNECT_DELAY_SECONDS = 5
 
