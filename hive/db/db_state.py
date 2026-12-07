@@ -5,7 +5,7 @@
 import logging
 import time
 from collections.abc import Callable, Sequence
-from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed, wait
 from time import perf_counter, sleep
 from typing import Any
 
@@ -173,8 +173,12 @@ class DbState:
     # restoring the table's other indexes. Massive sync appends votes in block order,
     # which leaves a post's votes about a heap page apart each, and reading a post's
     # votes was the API's largest source of heap reads. Votes older than about a week
-    # no longer change, so the order outlives the sync.
-    _VOTES_ORDER_INDEX = 'hive_votes_post_id_voter_id_idx'
+    # no longer change, so the order outlives the sync. Any index led by post_id
+    # stores a post's votes together; this one is a _VOTES_BATCH_INDEXES index, so
+    # the switch to MASSIVE_WITH_INDEXES has already built it, and CLUSTER, which
+    # needs a valid index to name the order, rebuilds it for finalization's
+    # recompute, which reads the votes from it.
+    _VOTES_ORDER_INDEX = 'hive_votes_post_id_block_num_rshares_vote_is_effective_idx'
     # The ordering session's floor for maintenance_work_mem and
     # max_parallel_maintenance_workers; a server setting above it is kept. CLUSTER
     # sorts the whole table in maintenance_work_mem: when its sorted runs (each about
@@ -202,8 +206,9 @@ class DbState:
     # The registered hive_votes indexes MASSIVE_WITH_INDEXES batches read: they find a
     # batch's voted posts by block_num, and sum those posts' votes from the covering
     # index (update_posts_rshares). When the ordering waits for finalization, these are
-    # built at the switch to that stage, and the ordering drops them before its CLUSTER,
-    # which would otherwise rebuild each with a scan of the new heap of its own.
+    # built at the switch to that stage, and the ordering drops those but the
+    # _VOTES_ORDER_INDEX before its CLUSTER, which would otherwise rebuild each with a
+    # scan of the new heap of its own.
     _VOTES_BATCH_INDEXES = (
         'hive_votes_block_num_idx',
         'hive_votes_post_id_block_num_rshares_vote_is_effective_idx',
@@ -481,14 +486,15 @@ class DbState:
 
     @classmethod
     def _order_hive_votes_by_post(cls, db: Db) -> None:
-        """Rewrite hive_votes in (post_id, voter_id) order and vacuum it; skipped when already done.
+        """Rewrite hive_votes in post_id order (_VOTES_ORDER_INDEX) and vacuum it; skipped when already done.
 
         CLUSTER needs an index to name the order, so the registered
-        _VOTES_ORDER_INDEX is built first, from its registered command: being
-        CREATE INDEX IF NOT EXISTS, the restore that follows keeps the index
-        CLUSTER rebuilt instead of building it a third time. CLUSTER refuses an
-        invalid or partial index, so that first build cannot be made cheaper.
-        The _VOTES_CONSTRAINTS and any _VOTES_BATCH_INDEXES are dropped before
+        _VOTES_ORDER_INDEX is built first, from its registered command, unless the
+        switch to MASSIVE_WITH_INDEXES built it already: being CREATE INDEX IF NOT
+        EXISTS, the command then does nothing, and so does the restore that follows
+        for the index CLUSTER rebuilt. CLUSTER refuses an invalid or partial index,
+        so a build it needs cannot be made cheaper.
+        The _VOTES_CONSTRAINTS and the other _VOTES_BATCH_INDEXES are dropped before
         CLUSTER, so that it rebuilds the order index alone; the caller rebuilds the
         constraints (_restore_votes_constraints) beside the table's index restore,
         which builds the batch indexes again, and so does the next start after a stop
@@ -527,7 +533,9 @@ WHERE ic.table_name = '{table}' AND ic.index_constraint_name = '{cls._VOTES_ORDE
             cls._retry_ddl(
                 lambda: db_mgr.db.query_no_return(f"ALTER TABLE {table} {drops}"), f"drop the constraints of {table}"
             )
-            indexes = ', '.join(f'{SCHEMA_NAME}.{name}' for name in cls._VOTES_BATCH_INDEXES)
+            indexes = ', '.join(
+                f'{SCHEMA_NAME}.{name}' for name in cls._VOTES_BATCH_INDEXES if name != cls._VOTES_ORDER_INDEX
+            )
             cls._retry_ddl(
                 lambda: db_mgr.db.query_no_return(f"DROP INDEX IF EXISTS {indexes}"),
                 f"drop the batch indexes of {table}",
@@ -720,8 +728,8 @@ SELECT set_config('maintenance_work_mem',
         Not registered with HAF because pg_search left internal metadata
         (MetaPage) that prevented the UNLOGGED conversion older versions did,
         even after the index was dropped. Instead we manage this index manually:
-        created here, during finalization's fills phase, dropped explicitly in
-        ensure_indexes_are_disabled.
+        created here, from the start of finalization (_start_bm25_index), dropped
+        explicitly in ensure_indexes_are_disabled.
 
         Skipped when pg_search extension is not available or the index exists.
         Otherwise the build starts after hive_post_data's frozen vacuum
@@ -803,26 +811,22 @@ SELECT set_config('maintenance_work_mem',
             return
 
     @classmethod
-    def _restore_bm25_index_after_recompute(cls, db: Db, recomputed: Future[None]) -> None:
-        """Freeze hive_post_data now, then build the BM25 index once the hive_posts recompute has committed.
+    def _start_bm25_index(cls, pool: ThreadPoolExecutor) -> Future[None] | None:
+        """Start the BM25 index's freeze and build on `pool` when the index is missing; None when it exists.
 
-        The build is skipped when the hive_posts task failed first. It holds a
-        snapshot for its whole length, often longer than the recompute. Started
-        beside the recompute, that snapshot keeps every row version the recompute
-        replaced (about 76 M at mainnet scale) visible to it, so hive_posts' index
-        restore indexes them all and the vacuums after cannot remove them. The
-        freeze the build waits for (#548) runs beside the recompute: a lazy VACUUM
-        holds back no other session's horizon, and its ANALYZE holds a snapshot
-        only while it samples the table.
+        Nothing finalization writes is read by the build: it indexes hive_post_data,
+        which finalization does not write, and filters on hive_posts.depth, which
+        finalization does not change. So it starts before the vacuums and runs beside
+        them and the hive_votes ordering. Its transaction holds the xmin horizon for
+        its whole length, so hive_posts' index restore waits for it (_finish_hive_posts):
+        a snapshot older than the recompute's commit makes that restore index, and
+        the vacuums after it keep, every row version the recompute replaced (#486).
         """
-        from hive.db.schema import pg_search_available
-
-        if pg_search_available:
-            cls._freeze_post_data(db)
-        if recomputed.exception() is not None:
-            log.info("[MASSIVE] Skipping BM25 index creation: the hive_posts task failed")
-            return
-        cls._restore_bm25_index(db)
+        if cls._bm25_index_exists(cls.db()):
+            log.info("[MASSIVE] BM25 index already built; finalization does not build it")
+            return None
+        log.info("[MASSIVE] Starting the BM25 index build beside the vacuums before the fills")
+        return pool.submit(cls._restore_bm25_index, cls.db())
 
     @classmethod
     def _drop_indexes_in_threads(cls) -> None:
@@ -1049,12 +1053,13 @@ SELECT set_config('maintenance_work_mem',
         On an initial sync, hive_votes is first rewritten in post order
         (_order_hive_votes_by_post). With `defer_to_finalization` on an initial
         sync, the finalization that follows (ensure_finalize_massive_sync) restores
-        the indexes of _INDEX_RESTORE_DEFERRED_TABLES after its recompute, and
-        orders hive_votes and restores its indexes before that, beside its vacuums;
+        the indexes of _INDEX_RESTORE_DEFERRED_TABLES after its recompute, orders
+        hive_votes before that, beside its vacuums, and restores hive_votes' other
+        indexes beside the recompute;
         with `massive_batches_follow` as well, the hive_votes indexes the
         MASSIVE_WITH_INDEXES batches read are built now. Without
         `defer_to_finalization`, what an earlier call deferred is restored too.
-        The BM25 index is left to finalization (_restore_bm25_index_after_recompute).
+        The BM25 index is left to finalization (_start_bm25_index).
         """
         if cls.are_indexes_enabled():
             if not defer_to_finalization:
@@ -1093,6 +1098,11 @@ SELECT set_config('maintenance_work_mem',
     def _restore_deferred_indexes(cls) -> None:
         """Restore the indexes ensure_indexes_are_enabled deferred to finalization, if any, hive_votes' ordered first."""
         cls._order_deferred_hive_votes()
+        cls._restore_deferred_table_indexes()
+
+    @classmethod
+    def _restore_deferred_table_indexes(cls) -> None:
+        """Restore the indexes of the _INDEX_RESTORE_DEFERRED_TABLES ensure_indexes_are_enabled deferred, if any."""
         for table in cls._deferred_index_tables:
             cls._restore_indexes_per_table(cls.db(), f'{SCHEMA_NAME}.{table}')
         cls._deferred_index_tables = []
@@ -1124,7 +1134,7 @@ SELECT set_config('maintenance_work_mem',
         massive_sync_preconditions: bool,
         last_imported_block: int,
         current_imported_block: int,
-        recomputed: Future[None],
+        long_snapshots: Sequence[Future[Any]] = (),
     ) -> None:
         """The hive_posts writes of finalization, on one connection, one after another.
 
@@ -1136,44 +1146,48 @@ SELECT set_config('maintenance_work_mem',
 
         The indexes an initial sync deferred are restored after the recompute and
         before the root_id repair and the muted-parent propagation, which find
-        their rows through them.
-
-        `recomputed` is resolved once the recompute has committed (or skipped), or
-        with the exception that ended the task before that.
+        their rows through them. That restore first waits for `long_snapshots`, the
+        tasks started before the recompute committed that hold a snapshot for long
+        (index builds): until they end, the row versions the recompute replaced stay
+        visible to them, so the restore would index them all and the propagation
+        would read them (#486). A task's failure is left to whoever runs it.
         """
-        try:
-            with AutoDbDisposer(db, "finish_hive_posts") as db_mgr:
-                # UPDATE: vote aggregates and `children`, in one pass.
-                # Only the initial-massive full recompute runs here: it is idempotent,
-                # so it is safe to repeat if finalization is interrupted before the
-                # completion marker commits, and it writes only the rows whose values
-                # change, so a repeat that finds hive_posts' indexes already restored
-                # does not rewrite them for every row. Catch-ups keep the vote aggregates up to
-                # date per batch (update_posts_rshares), and their ranged children update
-                # applies *deltas*, so it must commit exactly once — it runs inside the
-                # completion-marker transaction instead (_finalize_completion_marker).
-                if massive_sync_preconditions:
-                    cls._recalculate_all_posts_votes_and_children(db_mgr.db)
-                recomputed.set_result(None)
+        with AutoDbDisposer(db, "finish_hive_posts") as db_mgr:
+            # UPDATE: vote aggregates and `children`, in one pass.
+            # Only the initial-massive full recompute runs here: it is idempotent,
+            # so it is safe to repeat if finalization is interrupted before the
+            # completion marker commits, and it writes only the rows whose values
+            # change, so a repeat that finds hive_posts' indexes already restored
+            # does not rewrite them for every row. Catch-ups keep the vote aggregates up to
+            # date per batch (update_posts_rshares), and their ranged children update
+            # applies *deltas*, so it must commit exactly once — it runs inside the
+            # completion-marker transaction instead (_finalize_completion_marker).
+            if massive_sync_preconditions:
+                cls._recalculate_all_posts_votes_and_children(db_mgr.db)
 
-                cls._restore_deferred_indexes()
+            time_start = perf_counter()
+            wait(long_snapshots)
+            if long_snapshots:
+                log.info(
+                    "[MASSIVE] hive_posts' index restore waited %.4fs for the index builds started before the recompute",
+                    perf_counter() - time_start,
+                )
+            cls._restore_deferred_table_indexes()
 
-                # UPDATE: `root_id`
-                # Root posts are inserted with root_id = id and comments take their
-                # parent's, so this only repairs root posts written with the former
-                # root_id = 0 placeholder (a sync resumed across that change). It finds
-                # them through hive_posts_root_id_id_idx, so it costs nothing otherwise.
-                time_start = perf_counter()
-                if massive_sync_preconditions:
-                    sql = f"SELECT {SCHEMA_NAME}.update_hive_posts_root_id(NULL, NULL);"
-                else:
-                    sql = f"SELECT {SCHEMA_NAME}.update_hive_posts_root_id({last_imported_block}, {current_imported_block});"
-                cls._execute_query_with_modified_work_mem(db=db_mgr.db, sql=sql)
-                log.info("[MASSIVE] update_hive_posts_root_id executed in %.4fs", perf_counter() - time_start)
-        except BaseException as exc:
-            if not recomputed.done():
-                recomputed.set_exception(exc)
-            raise
+            # UPDATE: `root_id`
+            # Root posts are inserted with root_id = id and comments take their
+            # parent's, so this only repairs root posts written with the former
+            # root_id = 0 placeholder (a sync resumed across that change). It finds
+            # them through hive_posts_root_id_id_idx, so it costs nothing otherwise.
+            time_start = perf_counter()
+            if massive_sync_preconditions:
+                sql = f"SELECT {SCHEMA_NAME}.update_hive_posts_root_id(NULL, NULL);"
+            else:
+                sql = (
+                    f"SELECT {SCHEMA_NAME}.update_hive_posts_root_id({last_imported_block}, {current_imported_block});"
+                )
+            cls._execute_query_with_modified_work_mem(db=db_mgr.db, sql=sql)
+            log.info("[MASSIVE] update_hive_posts_root_id executed in %.4fs", perf_counter() - time_start)
 
         if massive_sync_preconditions:
             cls._finish_muted_parents(db)
@@ -1592,6 +1606,16 @@ SELECT set_config('maintenance_work_mem',
                 perf_counter() - time_start,
             )
 
+    @staticmethod
+    def _resolve(future: Future[None], method: Callable[..., Any], *args: Any) -> None:
+        """Run `method(*args)`, then resolve `future` with its outcome; its exception is re-raised."""
+        try:
+            method(*args)
+        except BaseException as exc:
+            future.set_exception(exc)
+            raise
+        future.set_result(None)
+
     @classmethod
     def time_collector(cls, func, args):
         startTime = FOSM.start()
@@ -1651,8 +1675,17 @@ SELECT set_config('maintenance_work_mem',
         return True
 
     @classmethod
-    def _finish_all_tables(cls, massive_sync_preconditions, last_imported_block, current_imported_block) -> bool:
+    def _finish_all_tables(
+        cls,
+        massive_sync_preconditions: bool,
+        last_imported_block: int,
+        current_imported_block: int,
+        search_index: Future[None] | None = None,
+    ) -> bool:
         """Fill derived tables after massive sync. Returns True when finalization completed.
+
+        `search_index` is the BM25 build started before the vacuums
+        (_start_bm25_index), if any; its failure fails finalization after Part 0.
 
         Ordering contract: all fill tasks run (idempotently re-runnable) BEFORE
         _finalize_completion_marker commits last_completed_block_num as the very
@@ -1667,26 +1700,36 @@ SELECT set_config('maintenance_work_mem',
             return False
 
         # Dependency graph (A <- B: B reads what A writes), which the parts follow:
+        #   hive_votes ordering (in the vacuums before the fills) <- hive_posts' vote
+        #       aggregates, which read the votes from the order index CLUSTER rebuilt;
+        #       hive_votes' other indexes and constraints <- notifications (Part 1)
         #   hive_posts: vote aggregates + children (by post id ranges on several
         #       connections), root_id repair, muted parents (one thread, see
         #       _finish_hive_posts) <- vote_notifications of the initial path, which
         #       scores by vote_rshares/abs_rshares
         #   feed cache, payout_stats_view, communities rank, BM25 index: read no
         #       column a finalization task writes, so they run beside hive_posts;
-        #       the BM25 task freezes hive_post_data at once and starts the build
-        #       after the hive_posts recompute commits (_restore_bm25_index_after_recompute)
+        #       the BM25 build started before the vacuums (_start_bm25_index)
         #   notification_cache, vote_notifications <- reputation scores (or their
         #       deferral to live sync)
         #   every task <- completion marker
         # Part 0 is everything without a predecessor; its critical path is the
         # hive_posts thread.
-        recomputed: Future[None] = Future()
-        methods: list[tuple[str, Callable[..., Any], Sequence[Any]]] = [
+        long_snapshots: list[Future[Any]] = [] if search_index is None else [search_index]
+        methods: list[tuple[str, Callable[..., Any], Sequence[Any]]] = []
+        if cls._votes_order_deferred:
+            # The ordering ran in the vacuums before; hive_votes' other indexes and its
+            # constraints are restored beside the recompute, which needs none of them.
+            # Submitted first, so it never waits for a worker behind hive_posts.
+            votes_indexed: Future[None] = Future()
+            long_snapshots.append(votes_indexed)
+            methods.append(('hive_votes_indexes', cls._resolve, [votes_indexed, cls._order_deferred_hive_votes]))
+        methods += [
             ('hive_feed_cache', cls._finish_hive_feed_cache, [cls.db(), last_imported_block, current_imported_block]),
             (
                 'hive_posts',
                 cls._finish_hive_posts,
-                [cls.db(), massive_sync_preconditions, last_imported_block, current_imported_block, recomputed],
+                [cls.db(), massive_sync_preconditions, last_imported_block, current_imported_block, long_snapshots],
             ),
         ]
         if massive_sync_preconditions:
@@ -1704,17 +1747,9 @@ SELECT set_config('maintenance_work_mem',
                     [cls.db(), last_imported_block, current_imported_block],
                 )
             )
-        # The BM25 index when it is missing (every initial sync drops it). It runs in
-        # parallel with the fills above, off their critical path, its build from the
-        # moment the hive_posts recompute commits (_restore_bm25_index_after_recompute).
-        # When the index exists, no task is added: it would only wait for the
-        # recompute, and its duration, logged among the "Processed final operations",
-        # read as a build.
-        if cls._bm25_index_exists(cls.db()):
-            log.info("[MASSIVE] BM25 index already built; finalization does not build it")
-        else:
-            methods.append(('bm25_index', cls._restore_bm25_index_after_recompute, [cls.db(), recomputed]))
         cls.process_tasks_in_threads("[MASSIVE] %i threads finished filling tables. Part nr 0", methods)
+        if search_index is not None:
+            search_index.result()
 
         if massive_sync_preconditions:
             if cls._interrupted("Part 1 notification fills"):
@@ -1930,11 +1965,11 @@ SELECT set_config('maintenance_work_mem',
         the sync (HAF queues no freeze for hive_post_data or hive_permlink_data,
         which have no registered indexes). The tables it writes get a plain
         vacuum so its updates reuse the freed space; they are frozen after it.
-        hive_votes, when its ordering was deferred to finalization, is ordered,
-        vacuumed and its indexes restored on a task of its own instead
-        (_order_deferred_hive_votes). hive_post_data is frozen on a task of its own
-        (_freeze_post_data), unless finalization builds the BM25 index: that task
-        freezes it beside the recompute, before the build.
+        hive_votes, when its ordering was deferred to finalization, is ordered and
+        vacuumed on a task of its own instead (_order_hive_votes_by_post); the fills
+        restore its other indexes beside the recompute. hive_post_data is frozen on
+        a task of its own (_freeze_post_data), unless finalization builds the BM25
+        index: that build's task freezes it first, beside these vacuums.
         """
         log.info("Requesting vacuum on hivemind tables")
         sql = f"""
@@ -1948,7 +1983,7 @@ WHERE table_schema = '{SCHEMA_NAME}' AND table_type = 'BASE TABLE'
         post_data = cls._POST_DATA_TABLE
         own_tasks: dict[str, tuple[str, Callable[..., Any], Sequence[Any]]] = {}
         if cls._votes_order_deferred:
-            own_tasks[f'{SCHEMA_NAME}.hive_votes'] = ('order hive_votes', cls._order_deferred_hive_votes, [])
+            own_tasks[f'{SCHEMA_NAME}.hive_votes'] = ('order hive_votes', cls._order_hive_votes_by_post, [cls.db()])
         if post_data in tables and not cls._bm25_build_due():
             own_tasks[post_data] = ('VACUUM ' + post_data, cls._freeze_post_data, [cls.db()])
 
@@ -1979,17 +2014,23 @@ WHERE table_schema = '{SCHEMA_NAME}' AND table_type = 'BASE TABLE'
                 last_imported_blocks - last_completed_blocks
             ) > MASSIVE_WITHOUT_INDEXES_THRESHOLD_BLOCKS
 
-            if is_initial_massive:
-                cls.vacuum_all_hivemind_tables_in_threads()
-            # A deferred ordering the vacuums above did not run (a sync too short for them).
-            cls._order_deferred_hive_votes()
+            # After the RESET above, which the build's own toast reloption must follow.
+            with ThreadPoolExecutor(max_workers=1) as search_pool:
+                search_index = cls._start_bm25_index(search_pool)
+                if is_initial_massive:
+                    cls.vacuum_all_hivemind_tables_in_threads()
+                else:
+                    # A deferred ordering and index restore of a sync too short for the vacuums.
+                    cls._order_deferred_hive_votes()
 
-            if not cls._finish_all_tables(is_initial_massive, last_completed_blocks, last_imported_blocks):
-                # Interrupted by a shutdown request before the completion marker
-                # was committed; the next startup re-runs finalization with the
-                # same range. Skip the post-finalization vacuums.
-                cls._restore_deferred_indexes()
-                return True
+                if not cls._finish_all_tables(
+                    is_initial_massive, last_completed_blocks, last_imported_blocks, search_index
+                ):
+                    # Interrupted by a shutdown request before the completion marker
+                    # was committed; the next startup re-runs finalization with the
+                    # same range. Skip the post-finalization vacuums.
+                    cls._restore_deferred_indexes()
+                    return True
 
             if is_initial_massive:
                 # The vote/children recompute rewrites most of hive_posts, so compact it

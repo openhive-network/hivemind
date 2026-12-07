@@ -2,7 +2,7 @@
 -- primary key and unique constraint dropped, the order index from its registered
 -- command, then CLUSTER on it; DbState._restore_votes_constraints: the two
 -- constraints' unique indexes built, then made the constraints) keeps every row,
--- stores them in (post_id, voter_id) order, and leaves the table with the same valid
+-- stores them in (post_id, block_num, rshares, is_effective) order, and leaves the table with the same valid
 -- indexes and constraints and the index marked as the clustering one, the mark a
 -- restart reads to skip the rewrite.
 -- Seeds its own accounts, posts and votes, in an order the rewrite has to change, in
@@ -51,7 +51,7 @@ DO $$
 BEGIN
   IF NOT EXISTS (
     SELECT 1 FROM (
-      SELECT (post_id, voter_id) < lag((post_id, voter_id)) OVER (ORDER BY ctid) AS inverted FROM hivemind_app.hive_votes
+      SELECT (post_id, block_num, rshares, is_effective) < lag((post_id, block_num, rshares, is_effective)) OVER (ORDER BY ctid) AS inverted FROM hivemind_app.hive_votes
     ) o WHERE o.inverted
   ) THEN
     RAISE EXCEPTION 'the seeded votes are in post order already, so the check measures nothing';
@@ -61,8 +61,9 @@ $$;
 
 ALTER TABLE hivemind_app.hive_votes
   DROP CONSTRAINT IF EXISTS hive_votes_pkey, DROP CONSTRAINT IF EXISTS hive_votes_voter_id_author_id_permlink_id_uk;
-CREATE INDEX IF NOT EXISTS hive_votes_post_id_voter_id_idx ON hivemind_app.hive_votes (post_id, voter_id);
-CLUSTER hivemind_app.hive_votes USING hive_votes_post_id_voter_id_idx;
+CREATE INDEX IF NOT EXISTS hive_votes_post_id_block_num_rshares_vote_is_effective_idx
+  ON hivemind_app.hive_votes (post_id, block_num, rshares, is_effective);
+CLUSTER hivemind_app.hive_votes USING hive_votes_post_id_block_num_rshares_vote_is_effective_idx;
 CREATE UNIQUE INDEX IF NOT EXISTS hive_votes_pkey ON hivemind_app.hive_votes (id);
 CREATE UNIQUE INDEX IF NOT EXISTS hive_votes_voter_id_author_id_permlink_id_uk
   ON hivemind_app.hive_votes (voter_id, author_id, permlink_id);
@@ -85,10 +86,10 @@ BEGIN
   END IF;
 
   SELECT count(*) INTO _n FROM (
-    SELECT (post_id, voter_id) < lag((post_id, voter_id)) OVER (ORDER BY ctid) AS inverted FROM hivemind_app.hive_votes
+    SELECT (post_id, block_num, rshares, is_effective) < lag((post_id, block_num, rshares, is_effective)) OVER (ORDER BY ctid) AS inverted FROM hivemind_app.hive_votes
   ) o WHERE o.inverted;
   IF _n != 0 THEN
-    RAISE EXCEPTION 'hive_votes is not in post order after the rewrite: % rows follow a greater (post_id, voter_id)', _n;
+    RAISE EXCEPTION 'hive_votes is not in post order after the rewrite: % rows follow a greater (post_id, block_num, rshares, is_effective)', _n;
   END IF;
 
   SELECT string_agg(c.definition, '; ') INTO _bad FROM (
@@ -106,8 +107,8 @@ BEGIN
     RAISE EXCEPTION 'invalid indexes on hive_votes after the rewrite: %', _bad;
   END IF;
 
-  IF NOT (SELECT indisclustered FROM pg_index WHERE indexrelid = 'hivemind_app.hive_votes_post_id_voter_id_idx'::REGCLASS) THEN
-    RAISE EXCEPTION 'hive_votes_post_id_voter_id_idx is not marked as the clustering index';
+  IF NOT (SELECT indisclustered FROM pg_index WHERE indexrelid = 'hivemind_app.hive_votes_post_id_block_num_rshares_vote_is_effective_idx'::REGCLASS) THEN
+    RAISE EXCEPTION 'hive_votes_post_id_block_num_rshares_vote_is_effective_idx is not marked as the clustering index';
   END IF;
 END;
 $$;

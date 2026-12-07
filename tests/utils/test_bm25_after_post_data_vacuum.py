@@ -3,9 +3,9 @@
 On a table massive sync has just written, the build's heap scan sets every row's
 hint bits beside the table's own vacuum and took five times as long, so the build
 starts only after a VACUUM (FREEZE, ANALYZE) of hive_post_data has ended. The
-index phase builds no BM25 index and freezes nothing: finalization's fills
-freeze the table on the build's own task, beside the recompute, and start the
-build once the recompute has committed. The table is frozen once: the vacuum
+index phase builds no BM25 index and freezes nothing: finalization freezes the
+table on the build's own task, started before its vacuums and running beside
+them, and starts the build once the freeze has ended. The table is frozen once: the vacuum
 before finalization leaves it to that task when the build is due, and freezes it
 itself when it is not (no pg_search, or the index exists). A massive phase
 without indexes writes it again, so its next build freezes it again.
@@ -14,7 +14,7 @@ without indexes writes it again, so its next build freezes it again.
 import threading
 import time
 from collections.abc import Callable, Iterator
-from concurrent.futures import Future
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -109,51 +109,30 @@ def test_the_index_phase_neither_freezes_post_data_nor_builds_bm25() -> None:
     assert database.builds() == []
 
 
-def test_the_fills_freeze_post_data_beside_the_recompute_and_build_bm25_after_it() -> None:
+def test_finalization_starts_the_freeze_and_build_beside_its_vacuums_and_freezes_post_data_once() -> None:
     database = _Database(vacuum_seconds=0.1)
-    recomputed: Future[None] = Future()
-
-    def recompute() -> None:
-        assert _wait_for(lambda: _FREEZE_END in database.statements), 'the freeze waited for the recompute'
-        database.query_no_return('recomputed')
-        recomputed.set_result(None)
-
-    with _db_state(database):
-        recompute_thread = threading.Thread(target=recompute)
-        recompute_thread.start()
-        DbState._restore_bm25_index_after_recompute(DbState.db(), recomputed)
-        recompute_thread.join()
+    with _db_state(database), ThreadPoolExecutor(max_workers=1) as pool:
+        search_index = DbState._start_bm25_index(pool)
+        assert search_index is not None
+        assert _wait_for(lambda: _FREEZE in database.statements), 'the freeze did not start before the vacuums'
+        DbState.vacuum_all_hivemind_tables_in_threads()
+        database.query_no_return('vacuumed')
+        search_index.result()
 
     statements = database.statements
     assert database.vacuums_of_post_data() == [_FREEZE]
-    assert statements.index(_FREEZE_END) < statements.index('recomputed') < database.builds()[0]
-    assert database.builds() == [database.builds()[0]]
+    assert statements.index(_FREEZE_END) < database.builds()[0]
+    assert 'VACUUM (FREEZE, VERBOSE, ANALYZE) hivemind_app.hive_votes' in statements
 
 
-def test_the_fills_skip_the_build_after_a_failed_recompute_but_still_freeze() -> None:
+def test_finalization_starts_no_build_when_the_index_exists() -> None:
     database = _Database()
-    recomputed: Future[None] = Future()
-    recomputed.set_exception(RuntimeError('recompute failed'))
+    database.statements.append(_CREATE_BM25)
+    with _db_state(database), ThreadPoolExecutor(max_workers=1) as pool:
+        assert DbState._start_bm25_index(pool) is None
 
-    with _db_state(database):
-        DbState._restore_bm25_index_after_recompute(DbState.db(), recomputed)
-
-    assert database.vacuums_of_post_data() == [_FREEZE]
-    assert database.builds() == []
-
-
-def test_the_vacuum_before_finalization_leaves_post_data_to_a_due_build_which_freezes_it_once() -> None:
-    database = _Database()
-    recomputed: Future[None] = Future()
-    recomputed.set_result(None)
-    with _db_state(database):
-        DbState.vacuum_all_hivemind_tables_in_threads()
-        assert database.vacuums_of_post_data() == []
-        DbState._restore_bm25_index_after_recompute(DbState.db(), recomputed)
-
-    assert database.vacuums_of_post_data() == [_FREEZE]
-    assert database.statements.index(_FREEZE_END) < database.builds()[0]
-    assert 'VACUUM (FREEZE, VERBOSE, ANALYZE) hivemind_app.hive_votes' in database.statements
+    assert database.vacuums_of_post_data() == []
+    assert database.builds() == [0]
 
 
 def test_the_vacuum_before_finalization_freezes_post_data_when_no_build_is_due() -> None:
@@ -189,14 +168,12 @@ def test_a_massive_phase_without_indexes_makes_the_next_build_freeze_again() -> 
 def test_a_freeze_without_a_connection_leaves_post_data_to_the_next_vacuum() -> None:
     database = _Database()
     refused = MagicMock(side_effect=psycopg2.OperationalError('too many clients'))
-    recomputed: Future[None] = Future()
-    recomputed.set_result(None)
     with _db_state(database):
         with patch.object(DbState, '_VACUUM_CONNECT_BACKOFF_SECONDS', 0.0), patch.object(database, 'clone', refused):
             DbState._freeze_post_data(DbState.db())
         assert database.vacuums_of_post_data() == []
         DbState.vacuum_all_hivemind_tables_in_threads()
-        DbState._restore_bm25_index_after_recompute(DbState.db(), recomputed)
+        DbState._restore_bm25_index(DbState.db())
 
     assert database.vacuums_of_post_data() == [_FREEZE]
     assert database.statements.index(_FREEZE_END) < database.builds()[0]

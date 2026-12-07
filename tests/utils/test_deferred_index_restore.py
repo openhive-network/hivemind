@@ -1,7 +1,8 @@
 """Guard the order of hive_posts' index restore around the initial-sync recompute.
 
 On an initial sync, hive_votes' registered indexes are restored by finalization
-before the recompute, which reads the votes through them, and hive_posts' after the
+beside the recompute (which reads the votes from the index the ordering before it
+rebuilt) and before hive_posts' restore, and hive_posts' after the
 recompute of the posts' vote aggregates and children (prepare_posts_children, then
 recalculate_posts_votes_and_children over post id ranges) rewrites the table, and
 before the finalization steps that find its rows through them. Every other
@@ -114,8 +115,8 @@ def test_initial_sync_restores_hive_posts_indexes_after_the_recompute() -> None:
 
     assert _RESTORE_HIVE_VOTES not in enabled
     assert _RESTORE_HIVE_POSTS not in enabled
-    assert _position(statements, _RESTORE_HIVE_VOTES) < _position(statements, _PREPARE)
     restore = _position(statements, _RESTORE_HIVE_POSTS)
+    assert _position(statements, _RESTORE_HIVE_VOTES) < restore
     assert _position(statements, _PREPARE) < min(i for i, sql in enumerate(statements) if _RANGE in sql)
     assert _last_range(statements) < _position(statements, _CLEANUP) < restore
     assert restore < _position(statements, 'update_hive_posts_root_id')
