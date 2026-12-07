@@ -4,11 +4,12 @@ On an initial sync, hive_votes' registered indexes are restored by finalization
 beside the recompute (which reads the votes from the index the ordering before it
 rebuilt) and before hive_posts' restore, and hive_posts' after the
 recompute of the posts' vote aggregates and children (prepare_posts_children, then
-recalculate_posts_votes_and_children over post id ranges) rewrites the table, and
-before the finalization steps that find its rows through them. Every other
-restore, and every restore outside an initial sync, happens when the indexes are
-enabled. The ranges cover every post id once, and a finalization interrupted
-among them redoes the whole recompute on restart.
+recalculate_posts_votes_and_children over post id ranges) rewrites the table, the
+muted-parent propagation marks the descendants prepare_posts_children collected, and
+VACUUM FULL compacts the table, and before the root_id repair, which finds its rows
+through them, and an ANALYZE. Every other restore, and every restore outside an
+initial sync, happens when the indexes are enabled. The ranges cover every post id
+once, and a finalization interrupted among them redoes the whole recompute on restart.
 """
 
 import re
@@ -27,6 +28,8 @@ _PREPARE = "SELECT hivemind_app.prepare_posts_children()"
 _RANGE = "SELECT hivemind_app.recalculate_posts_votes_and_children("
 _CLEANUP = "TRUNCATE TABLE hivemind_app.__post_children"
 _MUTED_PARENTS = "SELECT hivemind_app.propagate_all_muted_parents();"
+_COMPACT = "VACUUM (FULL, VERBOSE) hivemind_app.hive_posts"
+_ANALYZE = "ANALYZE hivemind_app.hive_posts"
 _MARKER = "completion marker"
 
 
@@ -40,6 +43,7 @@ def _db_state(initial_sync: bool, max_post_id: int = 0) -> Iterator[list[str]]:
     db.query_col.side_effect = lambda sql, **kwargs: list(DbState._VOTES_CONSTRAINTS) if 'pg_constraint' in sql else []
     db.clone.return_value = db
     db.query_no_return.side_effect = statements.append
+    db.query_no_return_autocommit.side_effect = statements.append
 
     def query_one(sql: str) -> int:
         statements.append(sql)
@@ -118,9 +122,9 @@ def test_initial_sync_restores_hive_posts_indexes_after_the_recompute() -> None:
     restore = _position(statements, _RESTORE_HIVE_POSTS)
     assert _position(statements, _RESTORE_HIVE_VOTES) < restore
     assert _position(statements, _PREPARE) < min(i for i, sql in enumerate(statements) if _RANGE in sql)
-    assert _last_range(statements) < _position(statements, _CLEANUP) < restore
-    assert restore < _position(statements, 'update_hive_posts_root_id')
-    assert restore < _position(statements, 'propagate_all_muted_parents')
+    assert _last_range(statements) < _position(statements, _CLEANUP) < _position(statements, _MUTED_PARENTS)
+    assert _position(statements, _MUTED_PARENTS) < _position(statements, _COMPACT) < restore
+    assert restore < _position(statements, _ANALYZE) < _position(statements, 'update_hive_posts_root_id')
 
 
 def test_indexes_restored_at_once_outside_an_initial_sync() -> None:
@@ -184,6 +188,7 @@ def test_finalization_exited_after_muted_parents_reruns_and_commits_the_marker_o
         _finalize(restarted)
 
     assert first[-1] == _MUTED_PARENTS
+    assert _RESTORE_HIVE_POSTS not in first
     assert first == uninterrupted[: len(first)]
     assert _MARKER not in first
     assert restarted == uninterrupted

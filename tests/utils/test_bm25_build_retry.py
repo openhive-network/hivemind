@@ -52,6 +52,9 @@ class _FakeBuildDb:
         if sql.startswith('ALTER TABLE'):
             self._calls.append(('alter', sql))
             return
+        if sql.startswith('ANALYZE'):
+            self._calls.append(('analyze', sql))
+            return
         assert sql.startswith('CREATE INDEX IF NOT EXISTS hive_post_data_bm25_idx'), sql
         self._calls.append(('create_bm25',))
         time.sleep(self._build_seconds)
@@ -197,9 +200,12 @@ def test_hive_posts_index_restore_waits_for_the_build_its_recompute_does_not() -
 
     assert completed is True
     names = [c[0] for c in calls]
-    assert names.index('recompute') < names.index('bm25_built'), 'the recompute waited for the build'
-    assert names.index('bm25_built') < names.index('restore_hive_posts'), 'the restore did not wait for the build'
-    assert names.index('restore_hive_posts') < names.index('muted_parents') < names.index('marker')
+    compaction = calls.index(('vacuum', 'VACUUM (FULL, VERBOSE) hivemind_app.hive_posts'))
+    assert names.index('recompute') < names.index('muted_parents') < names.index('bm25_built'), (
+        'the recompute or the muted-parent propagation waited for the build'
+    )
+    assert names.index('bm25_built') < compaction, 'the compaction did not wait for the build'
+    assert compaction < names.index('restore_hive_posts') < names.index('analyze') < names.index('marker')
 
 
 def test_index_built_by_the_index_restore_is_not_built_again() -> None:

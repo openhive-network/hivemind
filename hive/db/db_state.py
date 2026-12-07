@@ -219,7 +219,8 @@ class DbState:
     _RECOMPUTE_RANGES_PER_WORKER = 4
     _MAX_POST_ID = 2**31 - 1
 
-    # Tables finalization (_finish_all_tables) writes; frozen by the vacuum after it.
+    # Tables finalization (_finish_all_tables) writes; frozen by the vacuum after it, hive_posts
+    # by its compaction before its index restore (_compact_hive_posts).
     _FINALIZATION_WRITTEN_TABLES = [
         'hive_posts',
         'hive_feed_cache',
@@ -1144,13 +1145,15 @@ SELECT set_config('maintenance_work_mem',
         runs on several connections, each on posts no other one writes
         (_recalculate_all_posts_votes_and_children), and ends before the next UPDATE.
 
-        The indexes an initial sync deferred are restored after the recompute and
-        before the root_id repair and the muted-parent propagation, which find
-        their rows through them. That restore first waits for `long_snapshots`, the
-        tasks started before the recompute committed that hold a snapshot for long
-        (index builds): until they end, the row versions the recompute replaced stay
-        visible to them, so the restore would index them all and the propagation
-        would read them (#486). A task's failure is left to whoever runs it.
+        The muted-parent propagation follows the recompute, whose first step collects
+        the posts it marks, and finds them by the primary key. On an initial sync
+        hive_posts is then compacted (_compact_hive_posts) and the indexes it
+        deferred are restored, before the root_id repair, which finds its rows
+        through them. The compaction first waits for `long_snapshots`, the tasks
+        started before the recompute committed that hold a snapshot for long (index
+        builds): until they end, the row versions the recompute replaced stay visible
+        to them, so the compaction would keep them all and the restore would index
+        them (#486). A task's failure is left to whoever runs it.
         """
         with AutoDbDisposer(db, "finish_hive_posts") as db_mgr:
             # UPDATE: vote aggregates and `children`, in one pass.
@@ -1164,15 +1167,24 @@ SELECT set_config('maintenance_work_mem',
             # completion-marker transaction instead (_finalize_completion_marker).
             if massive_sync_preconditions:
                 cls._recalculate_all_posts_votes_and_children(db_mgr.db)
+                cls._finish_muted_parents(db)
 
             time_start = perf_counter()
             wait(long_snapshots)
             if long_snapshots:
                 log.info(
-                    "[MASSIVE] hive_posts' index restore waited %.4fs for the index builds started before the recompute",
+                    "[MASSIVE] hive_posts' compaction and index restore waited %.4fs "
+                    "for the index builds started before the recompute",
                     perf_counter() - time_start,
                 )
+            if massive_sync_preconditions:
+                cls._compact_hive_posts(db)
             cls._restore_deferred_table_indexes()
+            if massive_sync_preconditions:
+                # The statistics of the restored expression indexes, which only ANALYZE collects.
+                time_start = perf_counter()
+                db_mgr.db.query_no_return(f"ANALYZE {SCHEMA_NAME}.hive_posts")
+                log.info("[MASSIVE] Analyzed %s.hive_posts in %.4fs", SCHEMA_NAME, perf_counter() - time_start)
 
             # UPDATE: `root_id`
             # Root posts are inserted with root_id = id and comments take their
@@ -1189,8 +1201,25 @@ SELECT set_config('maintenance_work_mem',
             cls._execute_query_with_modified_work_mem(db=db_mgr.db, sql=sql)
             log.info("[MASSIVE] update_hive_posts_root_id executed in %.4fs", perf_counter() - time_start)
 
-        if massive_sync_preconditions:
-            cls._finish_muted_parents(db)
+    @classmethod
+    def _compact_hive_posts(cls, db: Db) -> None:
+        """VACUUM FULL hive_posts, after the recompute and the muted-parent propagation and before its index restore.
+
+        The recompute rewrites most of hive_posts. Compacted before the restore, the
+        rewrite rebuilds only the indexes massive sync keeps, and the restore reads
+        the compacted heap; after it, the rewrite would rebuild every index the
+        restore had just built. What finalization writes to hive_posts after this,
+        the root_id repair of root posts written with root_id = 0, is a few rows at
+        most. The rewrite freezes every row older than the xmin horizon (PostgreSQL
+        rewrites with the aggressive cutoffs FREEZE sets), but leaves the visibility
+        map empty: the VisibilityWatch live sync starts sets it.
+        It holds ACCESS EXCLUSIVE on hive_posts, so the Part 0 tasks reading it wait.
+        """
+        table = f"{SCHEMA_NAME}.hive_posts"
+        log.info("[MASSIVE] Compacting %s (VACUUM FULL): started", table)
+        time_start = perf_counter()
+        if cls._run_vacuum(db, "compact_hive_posts", f"VACUUM (FULL, VERBOSE) {table}"):
+            log.info("[MASSIVE] Compacted %s (VACUUM FULL) in %.4fs", table, perf_counter() - time_start)
 
     @classmethod
     def _recalculate_all_posts_votes_and_children(cls, db: Db) -> None:
@@ -1851,30 +1880,24 @@ SELECT set_config('maintenance_work_mem',
         cls,
         plain: Sequence[str] = (),
         frozen: Sequence[str] = (),
-        compacted: Sequence[str] = (),
         tasks: Sequence[tuple[str, Callable[..., Any], Sequence[Any]]] = (),
     ) -> None:
-        """Vacuum each table once, in parallel, with ANALYZE: plain for `plain`, FREEZE for `frozen`, FULL for `compacted`.
+        """Vacuum each table once, in parallel, with ANALYZE: plain for `plain`, FREEZE for `frozen`.
 
         `tasks`, vacuums of their own as (description, method, args), start first in the same pool.
-
-        FULL rewrites the table under ACCESS EXCLUSIVE (over an hour for the largest
-        tables at full scale). The rewrite freezes every row older than the xmin
-        horizon (PostgreSQL rewrites with the aggressive cutoffs FREEZE sets), but
-        leaves the visibility map empty: a later plain vacuum sets it.
+        Each table's vacuum logs its start and its end, with its duration.
         """
 
         def vacuum_table(table: str, options: str, db: Db) -> None:
-            log.info(f"Vacuuming table {table} ({options})")
-            cls._run_vacuum(db, "vacuum", f"VACUUM ({options}) {table}")
+            log.info("Vacuuming table %s (%s): started", table, options)
+            time_start = perf_counter()
+            if cls._run_vacuum(db, "vacuum", f"VACUUM ({options}) {table}"):
+                log.info("Vacuumed table %s (%s) in %.4fs", table, options, perf_counter() - time_start)
 
         methods = list(tasks)
         methods += [('VACUUM ' + table, vacuum_table, [table, "VERBOSE, ANALYZE", cls.db()]) for table in plain]
         methods += [
             ('VACUUM ' + table, vacuum_table, [table, "FREEZE, VERBOSE, ANALYZE", cls.db()]) for table in frozen
-        ]
-        methods += [
-            ('VACUUM ' + table, vacuum_table, [table, "FULL, VERBOSE, ANALYZE", cls.db()]) for table in compacted
         ]
 
         cls.process_tasks_in_threads("Requesting vacuum on hivemind tables", methods, max_workers=cls.vacuum_workers)
@@ -1994,7 +2017,7 @@ WHERE table_schema = '{SCHEMA_NAME}' AND table_type = 'BASE TABLE'
         )
 
     @classmethod
-    def _finalization_written_tables(cls):
+    def _finalization_written_tables(cls) -> list[str]:
         return [f"{SCHEMA_NAME}.{table}" for table in cls._FINALIZATION_WRITTEN_TABLES]
 
     @classmethod
@@ -2033,15 +2056,12 @@ WHERE table_schema = '{SCHEMA_NAME}' AND table_type = 'BASE TABLE'
                     return True
 
             if is_initial_massive:
-                # The vote/children recompute rewrites most of hive_posts, so compact it
-                # once, after its last write. The rewrite freezes its rows; its
-                # visibility map is set by the VisibilityWatch live sync starts, beside
-                # live sync, rather than by one more serial pass over the whole table
-                # (8.8 M pages on mainnet) before it.
+                # hive_posts was compacted, which froze its rows, before its index
+                # restore (_compact_hive_posts); its visibility map is set by the
+                # VisibilityWatch live sync starts, beside live sync, rather than by one
+                # more serial pass over the whole table (8.8 M pages on mainnet) before it.
                 hive_posts = f"{SCHEMA_NAME}.hive_posts"
-                cls.vacuum_tables_in_threads(
-                    frozen=[t for t in cls._finalization_written_tables() if t != hive_posts], compacted=[hive_posts]
-                )
+                cls.vacuum_tables_in_threads(frozen=[t for t in cls._finalization_written_tables() if t != hive_posts])
 
             log_coverage(cls.db(), "[MASSIVE] After finalization")
             log.info("[MASSIVE] Massive sync complete!")

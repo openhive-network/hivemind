@@ -4736,51 +4736,30 @@ $function$ LANGUAGE plpgsql VOLATILE;
 
 
 -- 10c. propagate_all_muted_parents (finalization)
--- Full propagation pass for ALL community-muted posts. Used at finalization
--- after indexes are recreated, replacing per-batch propagation which is too
--- expensive during MASSIVE_WITHOUT_INDEXES (no parent_id index → full seq scan).
--- It walks the tree one level at a time and updates the posts it found by id, so
--- every statement is planned from the real size of its id array. A recursive CTE
--- is planned from guesses (10x its seed per level, 0.5% of hive_posts for
--- muted_reasons & 1 = 0, which nearly every post matches), which can turn a level,
--- or the UPDATE's join, into a hash over a seq scan of all of hive_posts.
+-- Full propagation pass for ALL community-muted posts. Used at finalization,
+-- replacing per-batch propagation which is too expensive during
+-- MASSIVE_WITHOUT_INDEXES (no parent_id index → full seq scan). It marks the
+-- descendants prepare_posts_children collected into __muted_descendants
+-- (collect_muted_descendants) in the scan of hive_posts that finalization's
+-- recompute makes anyway, so it runs after that step and before hive_posts'
+-- registered indexes are restored: it finds the rows by the primary key, and the
+-- new row versions go into no registered index. It empties __muted_descendants.
 -- ============================================================================
 
 CREATE OR REPLACE FUNCTION hivemind_app.propagate_all_muted_parents()
 RETURNS INT AS $function$
 DECLARE
-    _level INT[];
-    _descendants INT[] := '{}';
     _count INT;
 BEGIN
-    -- Seed: ALL posts muted by community moderation
-    _level := ARRAY(
-        SELECT hp.id
-        FROM hivemind_app.hive_posts hp
-        WHERE hp.is_muted = true
-          AND hp.muted_reasons & 1 = 1  -- MUTED_COMMUNITY_MODERATION
-          AND hp.counter_deleted = 0
-    );
-
-    -- Direct children of the level above, through hive_posts_parent_id_id_idx
-    WHILE cardinality(_level) > 0 LOOP
-        _level := ARRAY(
-            SELECT child.id
-            FROM hivemind_app.hive_posts child
-            WHERE child.parent_id = ANY(_level)
-              AND child.counter_deleted = 0
-        );
-        _descendants := _descendants || _level;
-    END LOOP;
-
     UPDATE hivemind_app.hive_posts hp
     SET is_muted = true,
         muted_reasons = hp.muted_reasons | 4  -- add MUTED_PARENT bit
-    WHERE hp.id = ANY(_descendants)
+    WHERE hp.id IN (SELECT d.id FROM hivemind_app.__muted_descendants d)
       AND hp.muted_reasons & 1 = 0  -- Don't modify the root muted posts themselves
       AND (hp.is_muted = false OR hp.muted_reasons & 4 = 0);
 
     GET DIAGNOSTICS _count = ROW_COUNT;
+    TRUNCATE TABLE hivemind_app.__muted_descendants;
     RETURN _count;
 END
 $function$ LANGUAGE plpgsql VOLATILE;

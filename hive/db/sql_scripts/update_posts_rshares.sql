@@ -70,6 +70,7 @@ DROP FUNCTION IF EXISTS hivemind_app.recalculate_all_posts_rshares;
 DROP FUNCTION IF EXISTS hivemind_app.recalculate_all_posts_votes_and_children;
 DROP FUNCTION IF EXISTS hivemind_app.prepare_posts_children;
 DROP FUNCTION IF EXISTS hivemind_app.recalculate_posts_votes_and_children;
+DROP FUNCTION IF EXISTS hivemind_app.collect_muted_descendants;
 --- Full recomputation of the vote aggregates (update_posts_rshares' columns) and
 --- `children` of every post, in three steps that finalization runs on several
 --- connections: prepare_posts_children once, recalculate_posts_votes_and_children
@@ -77,9 +78,11 @@ DROP FUNCTION IF EXISTS hivemind_app.recalculate_posts_votes_and_children;
 --- then a TRUNCATE of __post_children. recalculate_all_posts_votes_and_children
 --- runs the three on one connection.
 ---
---- The child count of every post into __post_children, which the ranges read. The
---- table is UNLOGGED and holds no state of its own: a step interrupted anywhere is
---- redone from the start of prepare_posts_children.
+--- The child count of every post into __post_children, which the ranges read, and
+--- the descendants of the community-muted posts into __muted_descendants, which
+--- propagate_all_muted_parents reads: both from the one scan of hive_posts. The
+--- tables are UNLOGGED and hold no state of their own: a step interrupted anywhere
+--- is redone from the start of prepare_posts_children.
 CREATE OR REPLACE FUNCTION hivemind_app.prepare_posts_children()
 RETURNS VOID
 LANGUAGE 'plpgsql'
@@ -94,11 +97,12 @@ BEGIN
 -- instead of growing to many GB.
 SET LOCAL work_mem='512MB';
 
-  -- The posts the child count reads, in one scan of hive_posts, grouped by depth so
-  -- that each level of the loop below reads only its own pages.
+  -- The posts the child count and the muted descendants read, in one scan of
+  -- hive_posts, grouped by depth so that each level of the loops reads only its own pages.
   DROP TABLE IF EXISTS hivemind_app.__post_tree;
   CREATE UNLOGGED TABLE hivemind_app.__post_tree AS
-    SELECT hp.id, hp.parent_id, hp.depth
+    SELECT hp.id, hp.parent_id, hp.depth,
+           hp.is_muted AND hp.muted_reasons & 1 = 1 AS community_muted  -- MUTED_COMMUNITY_MODERATION
     FROM hivemind_app.hive_posts hp
     WHERE hp.counter_deleted = 0 AND hp.id != 0
     ORDER BY hp.depth;
@@ -106,6 +110,8 @@ SET LOCAL work_mem='512MB';
   ANALYZE hivemind_app.__post_tree;
 
   SELECT MAX(pt.depth) INTO __depth FROM hivemind_app.__post_tree pt;
+
+  PERFORM hivemind_app.collect_muted_descendants(__depth);
 
   CREATE UNLOGGED TABLE IF NOT EXISTS hivemind_app.__post_children
   (
@@ -140,6 +146,64 @@ SET LOCAL work_mem='512MB';
   ANALYZE hivemind_app.__post_children;
 
 RESET work_mem;
+
+END;
+
+$BODY$
+;
+
+--- The descendants of the community-muted posts, through posts that are not deleted,
+--- into __muted_descendants, from prepare_posts_children's __post_tree: the posts
+--- propagate_all_muted_parents's walk of hive_posts_parent_id_id_idx found, without
+--- that index, which an initial sync restores only after the recompute. A reply is
+--- deeper than its parent (its depth is the parent's plus one, set when it is
+--- inserted and never changed), so one pass over the tree's levels, shallowest
+--- first, reads every post once and finds every descendant. Each level is one
+--- statement over that level's rows.
+CREATE OR REPLACE FUNCTION hivemind_app.collect_muted_descendants(_max_depth INT)
+RETURNS VOID
+LANGUAGE 'plpgsql'
+VOLATILE
+AS
+$BODY$
+DECLARE
+  _depth INT;
+  _marked INT[] := '{}';  -- the community-muted posts and descendants of the levels above
+  _found INT[];
+  _level_marked INT[];
+BEGIN
+  -- The level's rows probe a hash of the marked posts. The planner, knowing no
+  -- distinct count of unnest's output, takes it for 200 values, costs the hash's
+  -- buckets as that full, and sorts the level for a merge join instead (all of the
+  -- first level, about half of hive_posts). A custom plan sees the array's length.
+  SET LOCAL plan_cache_mode = force_custom_plan;
+  SET LOCAL enable_mergejoin = off;
+  SET LOCAL enable_nestloop = off;
+
+  CREATE UNLOGGED TABLE IF NOT EXISTS hivemind_app.__muted_descendants
+  (
+    id INT NOT NULL
+  );
+  TRUNCATE TABLE hivemind_app.__muted_descendants;
+
+  FOR _depth IN 0 .. COALESCE(_max_depth, -1) LOOP
+    -- Each post is marked once, at its own level, so a post joins one marked parent at most.
+    SELECT COALESCE(array_agg(pt.id) FILTER (WHERE m.id IS NOT NULL), '{}'),
+           COALESCE(array_agg(pt.id) FILTER (WHERE m.id IS NOT NULL OR pt.community_muted), '{}')
+    INTO _found, _level_marked
+    FROM hivemind_app.__post_tree pt
+    LEFT JOIN unnest(_marked) AS m(id) ON m.id = pt.parent_id
+    WHERE pt.depth = _depth;
+
+    INSERT INTO hivemind_app.__muted_descendants (id) SELECT unnest(_found);
+    _marked := _marked || _level_marked;
+  END LOOP;
+
+  ANALYZE hivemind_app.__muted_descendants;
+
+RESET enable_nestloop;
+RESET enable_mergejoin;
+RESET plan_cache_mode;
 
 END;
 
@@ -265,7 +329,7 @@ $BODY$
 BEGIN
   PERFORM hivemind_app.prepare_posts_children();
   PERFORM hivemind_app.recalculate_posts_votes_and_children(0, 2147483647);
-  TRUNCATE TABLE hivemind_app.__post_children;
+  TRUNCATE TABLE hivemind_app.__post_children, hivemind_app.__muted_descendants;
 END;
 
 $BODY$

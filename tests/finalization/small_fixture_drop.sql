@@ -7,6 +7,7 @@ DELETE FROM hivemind_app.hive_posts WHERE id != 0;
 DELETE FROM hivemind_app.hive_permlink_data WHERE id != 0;
 DELETE FROM reptracker_app.account_reputations WHERE account_id BETWEEN 1000 AND 1079;
 DELETE FROM hivemind_app.hive_accounts WHERE id BETWEEN 1000 AND 1079;
--- What the finalization leaves besides rows: hive_votes marked clustered, the recompute's scratch table.
+-- What the finalization leaves besides rows: hive_votes marked clustered, the recompute's scratch tables.
 ALTER TABLE hivemind_app.hive_votes SET WITHOUT CLUSTER;
 DROP TABLE IF EXISTS hivemind_app.__post_children;
+DROP TABLE IF EXISTS hivemind_app.__muted_descendants;
