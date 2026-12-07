@@ -33,7 +33,7 @@ from hive.db.schema import (
     table_schema_digest,
     teardown,
 )
-from hive.db.visibility import VisibilityWatch, log_coverage
+from hive.db.visibility import CHECK_CONNECTION_NAME, VisibilityWatch, log_coverage
 from hive.indexer.auto_db_disposer import AutoDbDisposer
 from hive.utils.communities_rank import update_communities_posts_and_rank
 from hive.utils.misc import get_memory_amount
@@ -1882,6 +1882,17 @@ SELECT set_config('maintenance_work_mem',
             return
         cls._visibility_watch = VisibilityWatch(cls.db(), cls._vacuum_for_visibility)
         cls._visibility_watch.start()
+
+    @classmethod
+    def visibility_watch_connections(cls) -> tuple[str, ...]:
+        """The application_names of the visibility watch's connections, once this process started the watch; else ().
+
+        They open and close beside live sync, so they are neither a leak of a block
+        nor a leftover of an earlier process.
+        """
+        if cls._visibility_watch is None:
+            return ()
+        return (f'hivemind_{cls._VISIBILITY_VACUUM_NAME}', f'hivemind_{CHECK_CONNECTION_NAME}')
 
     @classmethod
     def stop_visibility_watch(cls, timeout: float = 30.0) -> None:

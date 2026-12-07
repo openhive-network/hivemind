@@ -25,6 +25,8 @@ log = logging.getLogger(__name__)
 # Fraction of pages all-visible a large table is vacuumed until.
 VISIBILITY_TARGET = 0.95
 _LARGE_TABLE_BYTES = 1024**3
+# Name of the connection each round of the watch measures coverage and the horizon on.
+CHECK_CONNECTION_NAME = 'visibility_check'
 
 
 class TableCoverage(NamedTuple):
@@ -99,6 +101,9 @@ def horizon_target(db: Db) -> str:
 # transaction. Autovacuum workers and plain VACUUMs are left out: the horizon
 # ignores them (PROC_IN_VACUUM). Without pg_read_all_stats another role's
 # `query` reads `<insufficient privilege>`, so such a backend always counts.
+# The sync's own root connection is left out too: it holds only the snapshot of
+# the block it is processing, which ends with that block, and the vacuum runs
+# beside live blocks by design, so a round that sampled one would wait on the sync.
 _HORIZON_HOLDERS_SQL = """
 SELECT holder, xid_age, open_for FROM (
   SELECT 'pid ' || pid || ' (' || coalesce(nullif(application_name, ''), backend_type) || ', '
@@ -107,6 +112,7 @@ SELECT holder, xid_age, open_for FROM (
          (now() - xact_start)::TEXT AS open_for
   FROM pg_stat_activity
   WHERE pid <> pg_backend_pid()
+    AND NOT coalesce(application_name = %s AND usename = current_user, false)
     AND (datid IS NULL OR datname = current_database())
     AND backend_type <> 'autovacuum worker'
     AND NOT (state = 'active' AND query ~* '^\\s*vacuum\\M' AND query !~* '\\mfull\\M')
@@ -124,9 +130,12 @@ ORDER BY xid_age DESC
 """
 
 
-def horizon_holders(db: Db, target: str) -> list[HorizonHolder]:
-    """What holds the xmin horizon behind `target` (a horizon_target), oldest first."""
-    rows = db.query_all_raw(_HORIZON_HOLDERS_SQL, (target,))
+def horizon_holders(db: Db, target: str, own_application_name: str) -> list[HorizonHolder]:
+    """What holds the xmin horizon behind `target` (a horizon_target), oldest first.
+
+    The current role's backends named `own_application_name` are not counted.
+    """
+    rows = db.query_all_raw(_HORIZON_HOLDERS_SQL, (own_application_name, target))
     return [HorizonHolder(row[0], int(row[1]), row[2]) for row in rows]
 
 
@@ -141,7 +150,8 @@ class VisibilityWatch(threading.Thread):
     the vacuum cannot keep up with, or a holder it does not see), it stops and
     leaves the table to autovacuum. A failed round is logged and retried. Stops
     on stop() or when the sync shuts down, between statements: stop() does not
-    cancel a running vacuum.
+    cancel a running vacuum. `db`'s own connection (the sync's root, which runs
+    the live blocks) is not counted as a holder.
     """
 
     def __init__(
@@ -172,7 +182,7 @@ class VisibilityWatch(threading.Thread):
         vacuums = 0
         while self._running():
             try:
-                with AutoDbDisposer(self._db, 'visibility_check') as checker:
+                with AutoDbDisposer(self._db, CHECK_CONNECTION_NAME) as checker:
                     below = log_coverage(checker.db, "[VISIBILITY]")
                     if not below:
                         log.info("[VISIBILITY] Every large table is at least %d%% all-visible", 100 * VISIBILITY_TARGET)
@@ -187,7 +197,7 @@ class VisibilityWatch(threading.Thread):
                         return
                     if target is None:
                         target = horizon_target(checker.db)
-                    holders = horizon_holders(checker.db, target)
+                    holders = horizon_holders(checker.db, target, f'hivemind_{self._db.name}')
                 if holders:
                     log.info(
                         "[VISIBILITY] Waiting to vacuum %s: the xmin horizon is held by %d holder(s), the oldest %s",

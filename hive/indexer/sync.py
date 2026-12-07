@@ -1020,6 +1020,8 @@ class SyncHiveDb:
         close() would be frozen into the baseline and then "vanish" (#343).
         A separate statement on purpose: bundling pg_stat_clear_snapshot()
         into the SELECT gives no evaluation-order guarantee.
+        The visibility watch's connections are left out
+        (_visibility_watch_filter).
         """
         self._db.query_no_return("SELECT pg_stat_clear_snapshot()")
         sql = (
@@ -1028,9 +1030,23 @@ class SyncHiveDb:
         )
         if exclude_pid is not None:
             sql += f" AND pid != {exclude_pid}"
-        return self._db.query_col(sql)
+        names: list[str] = self._db.query_col(sql + self._visibility_watch_filter())
+        return names
 
-    def _get_active_db_connections(self):
+    @staticmethod
+    def _visibility_watch_filter() -> str:
+        """A condition leaving out the visibility watch's connections, once this process started the watch.
+
+        The watch vacuums beside live blocks on connections it opens and closes on
+        its own schedule, so they are neither a block's leak nor a leftover of an
+        earlier process; before it starts, a connection of that name is one.
+        """
+        names = DbState.visibility_watch_connections()
+        if not names:
+            return ""
+        return " AND application_name NOT IN (" + ", ".join(f"'{name}'" for name in names) + ")"
+
+    def _get_active_db_connections(self) -> list[str]:
         return self._query_hivemind_connections()
 
     def _terminate_stale_connections(self) -> None:
@@ -1048,7 +1064,7 @@ class SyncHiveDb:
             f"SELECT pg_terminate_backend(pid), application_name "
             f"FROM pg_stat_activity "
             f"WHERE datname = current_database() AND application_name LIKE 'hivemind_%%' "
-            f"AND pid != {our_pid};"
+            f"AND pid != {our_pid}{self._visibility_watch_filter()};"
         )
         if terminated:
             log.info(f"Terminated {len(terminated)} stale hivemind connection(s): {[t[1] for t in terminated]}")
