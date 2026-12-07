@@ -149,7 +149,8 @@ $BODY$
 --- The posts with ids in _first_id .. _last_id. Writes no column but those of the
 --- recomputation and no row outside the range, so ranges run at the same time
 --- never wait on each other's rows. hive_votes is read through an index on its
---- post_id (DbState restores hive_votes' indexes before finalization), hive_posts and
+--- post_id (the hive_votes ordering before the recompute leaves the covering one,
+--- hive_votes_post_id_block_num_rshares_vote_is_effective_idx), hive_posts and
 --- __post_children by their primary keys: an initial sync runs this before
 --- hive_posts' registered indexes are restored (DbState defers them), so it must not
 --- depend on any of them.

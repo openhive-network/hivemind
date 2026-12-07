@@ -22,17 +22,18 @@ finalization runs:
 - parallel, as DbState runs it now (finalization_workers = 4), from each entry
   into the index phase: the index phase every entry runs
   (ensure_indexes_are_enabled with hive_posts' indexes and the hive_votes
-  ordering deferred to finalization), then finalization's ordering, which CLUSTERs
-  hive_votes in post order and vacuums it, then the recompute over post id ranges
-  on several connections, then the BM25 build after a frozen vacuum of
-  hive_post_data. Entered from live or at --test-max-block, the batch comes before
+  ordering deferred to finalization), with the BM25 build, after a frozen vacuum
+  of hive_post_data, started first beside the rest; then finalization's ordering,
+  which CLUSTERs hive_votes in post order and vacuums it, then the recompute over
+  post id ranges on several connections, then hive_votes' other indexes and
+  hive_posts' indexes. Entered from live or at --test-max-block, the batch comes before
   the index phase; entered from MASSIVE_WITH_INDEXES, after it, so it writes
   hive_votes through the indexes that index phase builds for the batches.
 
 Both then fill the feed cache and the notifications (clear_muted_notifications,
 the vote notification flush, the reputation scores) with the same code, and the
 parallel result must equal the serial one: every hive_posts row, every hive_votes
-row stored in (post_id, voter_id) order with the order index marked as the
+row stored in the order index's (post_id, block_num, ...) order, marked as the
 clustering one, hive_feed_cache, hive_notification_cache (on everything but the
 drawn id), and the same valid indexes, BM25 included when pg_search is installed,
 finding the same posts for the batch's new and replaced bodies.
@@ -78,7 +79,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable, Iterator
-from concurrent.futures import Future
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -122,7 +123,9 @@ SELECT (SELECT current_block_num FROM hafd.contexts WHERE name = 'hivemind_app')
 # The SQL of the pieces under test, loaded from this tree in case the clone was synced by another one.
 _FINALIZATION_SCRIPTS = ('update_posts_rshares.sql', 'reputation_notification_scores.sql')
 _WORKERS = 4
-_ORDER_INDEX = 'hive_votes_post_id_voter_id_idx'
+_ORDER_INDEX = 'hive_votes_post_id_block_num_rshares_vote_is_effective_idx'
+_ORDER_COLUMNS = 'post_id, block_num, rshares, is_effective'
+_OUT_OF_ORDER = f'hive_votes rows following a greater ({_ORDER_COLUMNS})'
 _BM25_INDEX = 'hive_post_data_bm25_idx'
 _RECOMPUTED_COLUMNS = ('children', 'abs_rshares', 'vote_rshares', 'total_votes', 'net_votes', 'sc_hot', 'sc_trend')
 _RECOMPUTED = ', '.join(_RECOMPUTED_COLUMNS)
@@ -410,12 +413,13 @@ class _Finalization:
             self.run_index_phase(massive_batches_follow=batch_after_index_phase)
             if batch_after_index_phase:
                 self.write_batch()
-            DbState._order_deferred_hive_votes()
-            DbState._recalculate_all_posts_votes_and_children(self.db)
-            DbState._restore_deferred_indexes()
-            recomputed: Future[None] = Future()
-            recomputed.set_result(None)
-            DbState._restore_bm25_index_after_recompute(DbState.db(), recomputed)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                search_index = DbState._start_bm25_index(pool)
+                DbState._order_hive_votes_by_post(DbState.db())
+                DbState._recalculate_all_posts_votes_and_children(self.db)
+                DbState._restore_deferred_indexes()
+                if search_index is not None:
+                    search_index.result()
         self.fill_outputs()
 
     @staticmethod
@@ -486,15 +490,15 @@ class _Finalization:
     def votes_order_problems(self) -> dict[str, Any]:
         problems: dict[str, Any] = {}
         inverted = self.one(
-            """
+            f"""
             SELECT count(*) FROM (
-                SELECT (post_id, voter_id) < lag((post_id, voter_id)) OVER (ORDER BY ctid) AS inverted
+                SELECT ({_ORDER_COLUMNS}) < lag(({_ORDER_COLUMNS})) OVER (ORDER BY ctid) AS inverted
                 FROM hivemind_app.hive_votes
             ) o WHERE o.inverted
             """
         )
         if inverted:
-            problems['hive_votes rows following a greater (post_id, voter_id)'] = inverted
+            problems[_OUT_OF_ORDER] = inverted
         if not self.one(
             f"SELECT indisclustered FROM pg_index WHERE indexrelid = 'hivemind_app.{_ORDER_INDEX}'::regclass"
         ):
@@ -608,7 +612,7 @@ def finalization() -> Iterator[_Finalization]:
         for script in _FINALIZATION_SCRIPTS:
             fin.db.query_no_return((_SQL_SCRIPTS / script).read_text(encoding='utf-8'))
         fin.make_pre_finalization_state()
-        if not fin.votes_order_problems().get('hive_votes rows following a greater (post_id, voter_id)'):
+        if not fin.votes_order_problems().get(_OUT_OF_ORDER):
             raise AssertionError(
                 'hive_votes is in post order before finalization, so the ordering check measures nothing'
             )
@@ -696,7 +700,7 @@ def test_a_recompute_with_a_range_dropped_and_another_applied_twice_differs_in_t
 def test_an_ordering_without_its_cluster_is_reported_out_of_order_and_unmarked(finalization: _Finalization) -> None:
     problems = finalization.unclustered_problems
 
-    assert set(problems) == {'hive_votes rows following a greater (post_id, voter_id)', 'ordering mark'}
+    assert set(problems) == {_OUT_OF_ORDER, 'ordering mark'}
     assert problems['ordering mark'] == f'{_ORDER_INDEX} is not marked as the clustering index'
 
 

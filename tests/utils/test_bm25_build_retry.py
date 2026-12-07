@@ -7,14 +7,16 @@ back, is off for every build attempt and back on after the last. One such error
 is still absorbed by a vacuum of hive_post_data and a second build; a second
 error still fails finalization before its completion marker.
 
-The build starts once the hive_posts recompute has committed, so its snapshot
-does not keep the row versions the recompute replaced (#485), and after a
-frozen vacuum of hive_post_data (#548); without an error no other vacuum runs.
+The build starts before finalization's vacuums, after a frozen vacuum of
+hive_post_data (#548), and runs beside the hive_posts recompute; hive_posts'
+index restore waits for it, so its snapshot does not keep the row versions the
+recompute replaced visible to that restore (#486). Without an error no other
+vacuum runs.
 """
 
 import time
 from collections.abc import Callable
-from concurrent.futures import Future
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -34,10 +36,13 @@ FREEZE = ('vacuum', 'VACUUM (FREEZE, VERBOSE, ANALYZE) hivemind_app.hive_post_da
 class _FakeBuildDb:
     """A connection whose CREATE INDEX raises DataCorrupted for the first `failures` calls."""
 
-    def __init__(self, calls: list[Call], failures: int, index_exists: bool = False) -> None:
+    def __init__(
+        self, calls: list[Call], failures: int, index_exists: bool = False, build_seconds: float = 0.0
+    ) -> None:
         self._calls = calls
         self._failures = failures
         self._index_exists = index_exists
+        self._build_seconds = build_seconds
 
     def query_one(self, sql: str, **kwargs: Any) -> bool:
         assert "to_regclass('hivemind_app.hive_post_data_bm25_idx')" in sql, sql
@@ -49,33 +54,27 @@ class _FakeBuildDb:
             return
         assert sql.startswith('CREATE INDEX IF NOT EXISTS hive_post_data_bm25_idx'), sql
         self._calls.append(('create_bm25',))
+        time.sleep(self._build_seconds)
         if self._failures > 0:
             self._failures -= 1
             raise psycopg2.errors.DataCorrupted(TOAST_ERROR)
-
-
-def _recompute(calls: list[Call], delay: float = 0.0) -> Callable[..., None]:
-    """A hive_posts task that commits its recompute after `delay` seconds."""
-
-    def finish_hive_posts(*args: Any) -> None:
-        recomputed: Future[None] = args[-1]
-        time.sleep(delay)
-        calls.append(('_finish_hive_posts',))
-        recomputed.set_result(None)
-
-    return finish_hive_posts
+        self._calls.append(('bm25_built',))
 
 
 def _run(
     massive_sync_preconditions: bool,
     failures: int,
-    recompute_delay: float = 0.0,
     hive_posts: Callable[..., None] | None = None,
     index_exists: bool = False,
+    build_seconds: float = 0.0,
+    calls: list[Call] | None = None,
 ) -> tuple[Any, list[Call]]:
-    """Run _finish_all_tables with the real Part 0 pool and BM25 task; every other task only records itself."""
-    calls: list[Call] = []
-    build_db = _FakeBuildDb(calls, failures, index_exists)
+    """Start the BM25 build as finalization does, then run _finish_all_tables with the real Part 0 pool.
+
+    Every other task only records itself.
+    """
+    calls = [] if calls is None else calls
+    build_db = _FakeBuildDb(calls, failures, index_exists, build_seconds)
 
     def disposer(db: Any, name: str) -> MagicMock:
         mgr = MagicMock()
@@ -106,7 +105,7 @@ def _run(
     }
     stubs['_reputation_rescore_pending'] = staticmethod(lambda *a: False)
     stubs['_reputation_rescore_due'] = staticmethod(lambda *a: True)
-    stubs['_finish_hive_posts'] = staticmethod(hive_posts or _recompute(calls, recompute_delay))
+    stubs['_finish_hive_posts'] = staticmethod(hive_posts or recorder('_finish_hive_posts'))
     with (
         patch.multiple(DbState, db=MagicMock(return_value=build_db), **stubs),
         patch.object(DbState, '_run_vacuum', staticmethod(fake_vacuum)),
@@ -117,8 +116,10 @@ def _run(
         patch('hive.signals.can_continue_thread', lambda: True),
     ):
         try:
-            result = DbState._finish_all_tables(massive_sync_preconditions, 100, 200)
-        except (psycopg2.errors.DataCorrupted, psycopg2.errors.QueryCanceled) as exc:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                search_index = DbState._start_bm25_index(pool)
+                result = DbState._finish_all_tables(massive_sync_preconditions, 100, 200, search_index)
+        except psycopg2.errors.DataCorrupted as exc:
             result = exc
     return result, calls
 
@@ -128,13 +129,14 @@ def test_one_toast_error_is_absorbed_and_marker_commits_once(massive_sync_precon
     completed, calls = _run(massive_sync_preconditions, failures=1)
 
     assert completed is True
-    bm25 = [c for c in calls if c[0] in ('alter', 'create_bm25', 'vacuum')]
+    bm25 = [c for c in calls if c[0] in ('alter', 'create_bm25', 'bm25_built', 'vacuum')]
     assert bm25 == [
         FREEZE,
         TOAST_AUTOVACUUM_OFF,
         ('create_bm25',),
         ('vacuum', 'VACUUM hivemind_app.hive_post_data'),
         ('create_bm25',),
+        ('bm25_built',),
         TOAST_AUTOVACUUM_RESET,
     ]
     assert [c for c in calls if c[0] == 'marker'] == [('marker', massive_sync_preconditions, 100, 200)]
@@ -157,10 +159,11 @@ def test_build_without_error_runs_once_without_vacuum(massive_sync_preconditions
     completed, calls = _run(massive_sync_preconditions, failures=0)
 
     assert completed is True
-    assert [c for c in calls if c[0] in ('alter', 'create_bm25', 'vacuum')] == [
+    assert [c for c in calls if c[0] in ('alter', 'create_bm25', 'bm25_built', 'vacuum')] == [
         FREEZE,
         TOAST_AUTOVACUUM_OFF,
         ('create_bm25',),
+        ('bm25_built',),
         TOAST_AUTOVACUUM_RESET,
     ]
     expected_part0 = {'_finish_hive_feed_cache', '_finish_hive_posts', 'create_bm25'}
@@ -173,23 +176,30 @@ def test_build_without_error_runs_once_without_vacuum(massive_sync_preconditions
     assert [c for c in calls if c[0] == 'marker'] == [('marker', massive_sync_preconditions, 100, 200)]
 
 
-def test_build_starts_after_the_hive_posts_recompute_commits() -> None:
-    completed, calls = _run(massive_sync_preconditions=True, failures=0, recompute_delay=0.3)
+def test_hive_posts_index_restore_waits_for_the_build_its_recompute_does_not() -> None:
+    def record(name: str) -> Callable[..., None]:
+        return lambda *a, **kw: calls.append((name,))
+
+    calls: list[Call] = []
+    with (
+        patch.object(DbState, '_recalculate_all_posts_votes_and_children', staticmethod(record('recompute'))),
+        patch.object(DbState, '_restore_deferred_table_indexes', staticmethod(record('restore_hive_posts'))),
+        patch.object(DbState, '_execute_query_with_modified_work_mem', staticmethod(record('root_id'))),
+        patch.object(DbState, '_finish_muted_parents', staticmethod(record('muted_parents'))),
+    ):
+        completed, _ = _run(
+            massive_sync_preconditions=True,
+            failures=0,
+            hive_posts=DbState._finish_hive_posts,
+            build_seconds=0.3,
+            calls=calls,
+        )
 
     assert completed is True
     names = [c[0] for c in calls]
-    assert names.index('_finish_hive_posts') < names.index('create_bm25')
-
-
-def test_build_skipped_when_the_hive_posts_task_fails_before_its_recompute_commits() -> None:
-    def failing_recompute(db: Any, sql: str, **kwargs: Any) -> None:
-        raise psycopg2.errors.QueryCanceled("canceling statement due to user request")
-
-    with patch.object(DbState, '_execute_query_with_modified_work_mem', staticmethod(failing_recompute)):
-        result, calls = _run(massive_sync_preconditions=True, failures=0, hive_posts=DbState._finish_hive_posts)
-
-    assert isinstance(result, psycopg2.errors.QueryCanceled)
-    assert not any(c[0] in ('alter', 'create_bm25', 'marker') for c in calls)
+    assert names.index('recompute') < names.index('bm25_built'), 'the recompute waited for the build'
+    assert names.index('bm25_built') < names.index('restore_hive_posts'), 'the restore did not wait for the build'
+    assert names.index('restore_hive_posts') < names.index('muted_parents') < names.index('marker')
 
 
 def test_index_built_by_the_index_restore_is_not_built_again() -> None:

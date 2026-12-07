@@ -2,8 +2,9 @@
 
 The ordering's session raises its maintenance settings to the ordering's floor,
 sized from the database server's settings and not the indexer host's RAM, then
-drops the primary key and unique constraint, then the registered (post_id, voter_id)
-index is built from its registered command, hive_votes is clustered on it and
+drops the primary key and unique constraint, then the registered (post_id, block_num,
+rshares, is_effective) index is built from its registered command (a no-op when the
+switch to the batches with indexes built it), hive_votes is clustered on it and
 vacuumed, and only then are its other indexes restored, beside the builds of the two
 constraints' unique indexes, which then become the constraints. A rerun that finds
 the index already clustered, and every restore outside an initial sync, leaves the
@@ -12,7 +13,8 @@ interruption before that clusters the table again, and one after it does not; ei
 ends with both constraints. Before finalization, an initial sync's index phase
 leaves the rewrite and hive_votes' index restore to finalization, building only the
 indexes the batches with indexes read when such batches follow; the rewrite then
-drops those before its CLUSTER, and the restore after it builds them again.
+keeps the one it clusters on and drops the other before its CLUSTER, and the restore
+after it builds that one again.
 """
 
 import logging
@@ -30,22 +32,24 @@ from hive.conf import Conf
 from hive.db.adapter import Db
 from hive.db.db_state import DbState
 
-_COMMAND = 'create index if not exists hive_votes_post_id_voter_id_idx on hivemind_app.hive_votes (post_id, voter_id)'
-_CLUSTER = 'CLUSTER hivemind_app.hive_votes USING hive_votes_post_id_voter_id_idx'
+_COVERING = 'hive_votes_post_id_block_num_rshares_vote_is_effective_idx'
+_COMMAND = (
+    f'create index if not exists {_COVERING} on hivemind_app.hive_votes (post_id, block_num, rshares, is_effective)'
+)
+_CLUSTER = f'CLUSTER hivemind_app.hive_votes USING {_COVERING}'
 _VACUUM = 'VACUUM (FREEZE, ANALYZE) hivemind_app.hive_votes'
 _RESTORE_HIVE_VOTES = "SELECT hive.app_restore_indexes('hivemind_app', 'hivemind_app.hive_votes')"
 _ORDERING = [_COMMAND, _CLUSTER, _VACUUM]
 _BLOCK_NUM_COMMAND = 'create index if not exists hive_votes_block_num_idx on hivemind_app.hive_votes (block_num)'
 _BLOCK_NUM = 'hive_votes_block_num_idx'
-_COVERING = 'hive_votes_post_id_block_num_rshares_vote_is_effective_idx'
-_COVERING_COMMAND = (
-    f'create index if not exists {_COVERING} on hivemind_app.hive_votes (post_id, block_num, rshares, is_effective)'
+_VOTER_COMMAND = (
+    'create index if not exists hive_votes_post_id_voter_id_idx on hivemind_app.hive_votes (post_id, voter_id)'
 )
-_DROP_BATCH_INDEXES = f'DROP INDEX IF EXISTS hivemind_app.{_BLOCK_NUM}, hivemind_app.{_COVERING}'
+_DROP_BATCH_INDEXES = f'DROP INDEX IF EXISTS hivemind_app.{_BLOCK_NUM}'
 _INDEX_BUILDS = {
-    _COMMAND: 'hive_votes_post_id_voter_id_idx',
+    _VOTER_COMMAND: 'hive_votes_post_id_voter_id_idx',
     _BLOCK_NUM_COMMAND: _BLOCK_NUM,
-    _COVERING_COMMAND: _COVERING,
+    _COMMAND: _COVERING,
 }
 _PKEY = 'hive_votes_pkey'
 _UK = 'hive_votes_voter_id_author_id_permlink_id_uk'
@@ -98,7 +102,7 @@ class _Database:
         elif sql in _INDEX_BUILDS:
             self.indexes.add(_INDEX_BUILDS[sql])
         elif sql == _DROP_BATCH_INDEXES:
-            self.indexes -= {_BLOCK_NUM, _COVERING}
+            self.indexes.discard(_BLOCK_NUM)
         elif sql == _RESTORE_HIVE_VOTES:
             self.indexes |= set(_INDEX_BUILDS.values())
         elif sql == _DROP_CONSTRAINTS:
@@ -378,9 +382,7 @@ def test_the_index_phase_before_massive_batches_builds_only_the_indexes_they_rea
     with _db_state(database):
         DbState.ensure_indexes_are_enabled(defer_to_finalization=True, massive_batches_follow=True)
 
-    assert sorted(sql for sql in database.statements if 'hive_votes' in sql) == sorted(
-        [_BLOCK_NUM_COMMAND, _COVERING_COMMAND]
-    )
+    assert sorted(sql for sql in database.statements if 'hive_votes' in sql) == sorted([_BLOCK_NUM_COMMAND, _COMMAND])
     assert not database.clustered
     assert database.constraints == {_PKEY, _UK}
 
@@ -400,6 +402,7 @@ def test_finalization_orders_deferred_hive_votes_once_cluster_rebuilding_only_it
     database = _Database()
     with _db_state(database):
         DbState.ensure_indexes_are_enabled(defer_to_finalization=True, massive_batches_follow=massive_batches_follow)
+        after_switch = list(database.statements)
         database.statements = []
         DbState._restore_deferred_indexes()
         statements = list(database.statements)
@@ -413,7 +416,11 @@ def test_finalization_orders_deferred_hive_votes_once_cluster_rebuilding_only_it
     assert database.constraints == {_PKEY, _UK}
     assert database.statements == statements, 'a second restore ordered hive_votes again'
     after_cluster = statements[statements.index(_CLUSTER) :]
-    assert {_BLOCK_NUM_COMMAND, _COVERING_COMMAND}.isdisjoint(after_cluster), 'HAF restored them, yet they were built'
+    assert {_BLOCK_NUM_COMMAND, _COMMAND}.isdisjoint(after_cluster), 'HAF restored them, yet they were built'
+    assert not [sql for sql in statements if sql.startswith('DROP INDEX') and _COVERING in sql], (
+        'the index CLUSTER orders by was dropped, so the switch built it for nothing'
+    )
+    assert (_COMMAND in after_switch) == massive_batches_follow, 'the switch did not build the index CLUSTER orders by'
 
 
 def test_a_batch_index_the_ordering_dropped_and_haf_holds_as_present_is_built_after_the_restore() -> None:

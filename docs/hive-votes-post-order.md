@@ -11,34 +11,43 @@ api.syncad.com.
 An initial sync orders `hive_votes` in its finalization, which runs beside HAF's index
 phase, not at the switch to MASSIVE_WITH_INDEXES, where HAF's replay waits for hivemind's
 index restore (lockstep pacing, haf#589). On a task of its own among the vacuums before
-finalization's fills (`DbState._order_deferred_hive_votes`, run by
-`vacuum_all_hivemind_tables_in_threads`), it does four things before it restores that
-table's other indexes (`DbState._order_hive_votes_by_post`):
+finalization's fills (`DbState._order_hive_votes_by_post`, run by
+`vacuum_all_hivemind_tables_in_threads`), it does four things:
 
 1. It drops the two indexes massive sync kept, the primary key and the
-   `(voter_id, author_id, permlink_id)` unique constraint, and the two indexes the switch
-   built for the batches, if it did (see below).
-2. It builds `hive_votes_post_id_voter_id_idx` from its registered command, which is
-   `CREATE INDEX IF NOT EXISTS`. `CLUSTER` needs it to name the order, and refuses an
-   invalid or partial index, so this build cannot be skipped or made cheaper.
-3. It runs `CLUSTER hivemind_app.hive_votes USING hive_votes_post_id_voter_id_idx`. This
-   rewrites the heap in `(post_id, voter_id)` order and rebuilds every index the table has,
-   each with a scan of the new heap of its own. After step 1 that is only the index from
-   step 2.
+   `(voter_id, author_id, permlink_id)` unique constraint, and `hive_votes_block_num_idx`,
+   if the switch built it (see below).
+2. It builds `hive_votes_post_id_block_num_rshares_vote_is_effective_idx` from its
+   registered command, which is `CREATE INDEX IF NOT EXISTS`. `CLUSTER` needs an index to
+   name the order, and refuses an invalid or partial index. The switch to
+   MASSIVE_WITH_INDEXES has already built this one for the batches, and then the command
+   does nothing. Only a sync that reaches finalization without that switch builds it here.
+3. It runs `CLUSTER hivemind_app.hive_votes USING hive_votes_post_id_block_num_rshares_vote_is_effective_idx`.
+   This rewrites the heap in `(post_id, block_num, rshares, is_effective)` order and rebuilds
+   every index the table has, each with a scan of the new heap of its own. After step 1 that
+   is only the order index. Any index led by `post_id` stores a post's votes together, which
+   is what the reads need. This one is the index the recompute of the posts' vote aggregates
+   reads (an index-only scan), so `CLUSTER` leaves the recompute what it needs.
 4. It runs `VACUUM (FREEZE, ANALYZE)` on the table, to set the visibility map and collect
    statistics. The vacuums before finalization leave `hive_votes` to it.
 
-Then the thread restores the table's other registered indexes on one connection and, on
-two more, builds the unique indexes of the primary key and the unique constraint
-(`DbState._restore_votes_constraints`), all three at once. These sessions turn
-`synchronize_seqscans` back on (hivemind's connections turn it off), so their heap scans
-can share their reads. `CREATE UNIQUE INDEX` takes the `SHARE` lock other index builds
-also take; `ALTER TABLE ... ADD CONSTRAINT` would hold `ACCESS EXCLUSIVE` for the whole
-build. Once all three finish, `ADD CONSTRAINT ... USING INDEX` makes the two indexes the
-constraints, which changes only the catalog. Nothing writes `hive_votes` between step 1 and
-this point: the batches have ended, and finalization's fills, which read the table, start
-after the vacuums. The recompute of the posts' vote aggregates then reads the votes in post
-order.
+Until #601 the order index was `hive_votes_post_id_voter_id_idx`, which no batch builds, so
+step 2 built it every time: 1,175 s of the 2,158 s ordering on the steem-20 replay
+`20261206-aidev-546e61b4`, where HAF's own index builds ran beside it.
+
+Then, beside the recompute, a task of finalization's fills restores the table's other
+registered indexes on one connection and, on two more, builds the unique indexes of the
+primary key and the unique constraint (`DbState._restore_votes_constraints`), all three at
+once. These sessions turn `synchronize_seqscans` back on (hivemind's connections turn it
+off), so their heap scans can share their reads. `CREATE UNIQUE INDEX` takes the `SHARE`
+lock other index builds also take; `ALTER TABLE ... ADD CONSTRAINT` would hold
+`ACCESS EXCLUSIVE` for the whole build. Once all three finish, `ADD CONSTRAINT ... USING
+INDEX` makes the two indexes the constraints, which changes only the catalog. Nothing
+writes `hive_votes` between step 1 and this point: the batches have ended, and
+finalization reads the table only. No part of the recompute needs these indexes. The
+notification fills, which do, run after it. hive_posts' index restore waits for this task,
+because an index build's snapshot, taken before the recompute committed, would keep every
+row version the recompute replaced visible to that restore (#486).
 
 Before step 1 the thread's session raises `maintenance_work_mem` and
 `max_parallel_maintenance_workers` to a floor sized from the database server, keeping a
@@ -51,16 +60,20 @@ its own with the same floor: `hive_votes_block_num_idx`, through which a batch f
 voted posts, and `hive_votes_post_id_block_num_rshares_vote_is_effective_idx`, from which
 `update_posts_rshares` sums those posts' votes (an index-only scan on the production shape,
 as before). The vote upsert names the unique constraint, which massive sync kept. HAF still
-holds both indexes as dropped, so its restore after `CLUSTER` builds them again; one it
-holds as present the ordering builds after the restore. The other two registered indexes,
-`(post_id, voter_id)` and `(voter_id, last_update)`, are read by no batch query, and the
-batches no longer maintain them. A sync that goes from MASSIVE_WITHOUT_INDEXES straight to
-live, or stops at `--test-max-block`, builds neither at the switch.
+holds both indexes as dropped, so its restore after `CLUSTER` builds `hive_votes_block_num_idx`
+again and leaves the order index as `CLUSTER` rebuilt it. One it holds as present the
+ordering builds after the restore. The other two registered indexes, `(post_id, voter_id)`
+and `(voter_id, last_update)`, are read by no batch query, and the batches no longer
+maintain them. A sync that goes from MASSIVE_WITHOUT_INDEXES straight to live, or stops at
+`--test-max-block`, builds neither at the switch.
 
 The BM25 index and the freeze of `hive_post_data` it waits for (#548) left the switch too.
-Finalization's BM25 task freezes `hive_post_data` as the fills start, beside the recompute,
-and starts the build once the recompute has committed. No batch query reads the BM25 index,
-and the build in finalization covers the posts the batches wrote.
+Finalization starts the BM25 task first, before its vacuums: it freezes `hive_post_data`
+and then builds the index, beside the vacuums and the ordering. Nothing finalization writes
+is read by the build. It indexes `hive_post_data`, and its predicate reads
+`hive_posts.depth`, which the recompute does not change. hive_posts' index restore waits for
+the build, for the reason given above. No batch query reads the BM25 index, and the build in
+finalization covers the posts the batches wrote.
 
 The sync log reports the step's added time:
 
@@ -144,8 +157,10 @@ container limited below its host's RAM). The ordering doesn't run alone either. 
 vacuums before finalization run beside it with the server's own settings, as do the other
 tables' index restores where the ordering runs in an index restore (the one a sync that
 stops before its finalization runs on its way out). Parallel work draws on the same `max_parallel_workers` pool,
-which also bounds the workers the ordering launches. The BM25 build no longer runs beside
-it: it starts in the fills, after the ordering has ended.
+which also bounds the workers the ordering launches. The BM25 build runs beside the ordering
+again (since #601), with the server's own maintenance settings: its session raises nothing.
+The ordering no longer builds its index before `CLUSTER` when the switch built it, so that
+build's sessions no longer overlap the BM25 build either.
 
 Until #558 the floor was min(RAM/16, 8 GB) of the indexer's host with 8 workers. On a CI
 gate host with 247 GB of RAM that set 8 GB, twice the shared test server's own 4 GB inside
@@ -169,9 +184,12 @@ from scratch, or an operator can apply it by hand while hivemind is stopped (abo
 min on mainnet, under ACCESS EXCLUSIVE on `hive_votes`):
 
 ```sql
-CLUSTER hivemind_app.hive_votes USING hive_votes_post_id_voter_id_idx;
+CLUSTER hivemind_app.hive_votes USING hive_votes_post_id_block_num_rshares_vote_is_effective_idx;
 VACUUM (FREEZE, ANALYZE) hivemind_app.hive_votes;
 ```
+
+A node already clustered on `hive_votes_post_id_voter_id_idx` (hivemind before #601) stores
+each post's votes together just as well, and needs nothing.
 
 ## Checking it
 
