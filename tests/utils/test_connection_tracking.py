@@ -10,10 +10,11 @@ from unittest.mock import MagicMock, call, patch
 
 import pytest
 
+from hive.db.db_state import DbState
 from hive.indexer.sync import SyncHiveDb
 
 
-def _sync_with_db(db):
+def _sync_with_db(db: MagicMock) -> SyncHiveDb:
     sync = SyncHiveDb.__new__(SyncHiveDb)
     sync._db = db
     return sync
@@ -93,3 +94,45 @@ def test_terminate_stale_connections_skips_wait_when_nothing_terminated():
 
     sleep.assert_not_called()
     db.query_col.assert_not_called()
+
+
+class _Activity:
+    """pg_stat_activity's hivemind_* backends, honouring a query's `application_name NOT IN (...)` filter."""
+
+    def __init__(self, names: list[str]) -> None:
+        self.names = names
+
+    def query_col(self, sql: str) -> list[str]:
+        excluded = sql.partition('NOT IN')[2]
+        return [name for name in self.names if f"'{name}'" not in excluded]
+
+
+def test_visibility_watch_connections_opened_between_live_blocks_are_not_a_leak() -> None:
+    db = MagicMock()
+    activity = _Activity(['hivemind_root'])
+    db.query_col.side_effect = activity.query_col
+    sync = _sync_with_db(db)
+
+    with patch.object(DbState, '_visibility_watch', MagicMock()):
+        before = sync._get_active_db_connections()
+        activity.names = ['hivemind_root', 'hivemind_visibility_check', 'hivemind_visibility_vacuum']
+        SyncHiveDb._assert_connections_closed(before, sync._get_active_db_connections())
+
+        activity.names.append('hivemind_X')
+        with pytest.raises(AssertionError) as excinfo:
+            SyncHiveDb._assert_connections_closed(before, sync._get_active_db_connections())
+    assert "leaked: ['hivemind_X']" in str(excinfo.value)
+
+
+def test_live_switch_sweep_spares_a_running_visibility_watch_but_startup_terminates_a_leftover_one() -> None:
+    db = MagicMock()
+    db.query_one.return_value = 4242
+    db.query_all.return_value = []
+
+    _sync_with_db(db)._terminate_stale_connections()
+    assert 'NOT IN' not in db.query_all.call_args.args[0]
+
+    with patch.object(DbState, '_visibility_watch', MagicMock()):
+        _sync_with_db(db)._terminate_stale_connections()
+    live_sweep = db.query_all.call_args.args[0]
+    assert "application_name NOT IN ('hivemind_visibility_vacuum', 'hivemind_visibility_check')" in live_sweep

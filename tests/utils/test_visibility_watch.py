@@ -25,6 +25,8 @@ TABLES = ['hive_votes', 'hive_post_data']
 class FakeDatabase:
     """A database whose large tables' maps a vacuum fills only while no snapshot older than their rows is open."""
 
+    name = 'root'
+
     def __init__(self, open_rounds: int, vacuum_fills: bool = True) -> None:
         self.all_visible = dict.fromkeys(TABLES, 0)
         self.snapshot_open_rounds = open_rounds
@@ -52,8 +54,9 @@ class FakeDatabase:
             for t in TABLES
         ]
 
-    def _holders(self, sql: str, params: tuple[str]) -> list[tuple[str, int, str]]:
-        assert params == ('1000',)
+    def _holders(self, sql: str, params: tuple[str, str]) -> list[tuple[str, int, str]]:
+        # The sync's own root connection, running live blocks beside the watch, is not a holder.
+        assert params == ('hivemind_root', '1000')
         if self.snapshot_open_rounds:
             self.snapshot_open_rounds -= 1
             return [('pid 42 (haf_stats, idle in transaction)', 5000, '02:00:00')]
@@ -139,3 +142,35 @@ def test_stop_ends_the_wait_and_cancels_its_vacuums() -> None:
     cancel = main_db.query_no_return.call_args.args[0]
     assert 'pg_cancel_backend' in cancel
     assert "application_name = 'hivemind_visibility_vacuum'" in cancel
+
+
+def test_a_cancelled_vacuum_closes_its_connection_and_is_retried(caplog: pytest.LogCaptureFixture) -> None:
+    database = FakeDatabase(open_rounds=0)
+    vacuum_connections: list[MagicMock] = []
+
+    def vacuum_statement(sql: str) -> None:
+        if len(vacuum_connections) == 1:
+            raise psycopg2.errors.QueryCanceled('canceling statement due to user request')
+        database.vacuum([sql.removeprefix('VACUUM ')])
+
+    def clone(name: str) -> MagicMock:
+        assert name == 'visibility_vacuum'
+        conn = MagicMock()
+        conn.query_no_return_autocommit.side_effect = vacuum_statement
+        vacuum_connections.append(conn)
+        return conn
+
+    root = MagicMock()
+    root.clone.side_effect = clone
+    with (
+        patch.object(DbState, 'db', staticmethod(lambda: root)),
+        patch.object(DbState, 'vacuum_workers', 1),
+        caplog.at_level(logging.WARNING, logger='hive.db.visibility'),
+    ):
+        VisibilityWatch(cast(Db, database), DbState._vacuum_for_visibility, first_delay=0.001, max_delay=0.004).run()
+
+    assert 'Round failed: canceling statement due to user request' in caplog.text
+    assert database.all_visible == dict.fromkeys(TABLES, PAGES)
+    assert vacuum_connections
+    for conn in vacuum_connections:
+        conn.close.assert_called_once_with()
