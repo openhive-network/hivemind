@@ -44,6 +44,14 @@ MASSIVE_WITHOUT_INDEXES_THRESHOLD_BLOCKS = 2_000_000
 # hive/db/sql_scripts/upgrade/upgrade_runtime_migration.sql.
 MASSIVE_SYNC_BATCH_BLOCKS = 10_000
 
+# hive_posts' VACUUM FULL after an initial sync's recompute removes no row version a
+# snapshot older than the recompute's writes can still see, and another HAF app's
+# transaction may hold one for hours. The compaction waits at most this long for
+# such snapshots to end, else it is skipped (default of --compaction-horizon-wait;
+# 0 decides at once), and checks every HIVE_POSTS_COMPACTION_HORIZON_POLL_SECONDS.
+HIVE_POSTS_COMPACTION_HORIZON_WAIT_SECONDS = 600
+HIVE_POSTS_COMPACTION_HORIZON_POLL_SECONDS = 15
+
 
 def _sanitized_conf(parser):
     """Formats parser config, redacting database url password."""
@@ -55,6 +63,13 @@ def _positive_int(value: str) -> int:
     number = int(value)
     if number < 1:
         raise argparse.ArgumentTypeError(f'expected an integer >= 1, got {value}')
+    return number
+
+
+def _non_negative_int(value: str) -> int:
+    number = int(value)
+    if number < 0:
+        raise argparse.ArgumentTypeError(f'expected an integer >= 0, got {value}')
     return number
 
 
@@ -156,6 +171,15 @@ class Conf:
             help='after an initial massive sync, the connections that recompute the posts\' vote aggregates and '
             'children counts, each on its own range of posts',
             default=4,
+        )
+        add(
+            '--compaction-horizon-wait',
+            type=_non_negative_int,
+            env_var='COMPACTION_HORIZON_WAIT',
+            help='after an initial massive sync, the seconds hive_posts\' compaction (VACUUM FULL) waits for the '
+            'snapshots older than the recompute\'s writes, which keep the row versions it replaced, to end; '
+            'when one is still open then, the compaction is skipped (0 = decide at once)',
+            default=HIVE_POSTS_COMPACTION_HORIZON_WAIT_SECONDS,
         )
         add(
             '--votes-order-maintenance-work-mem',

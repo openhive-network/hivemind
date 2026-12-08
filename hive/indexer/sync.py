@@ -99,6 +99,7 @@ class SyncHiveDb:
         Community.start_block = self._conf.get("community_start_block")
         DbState.vacuum_workers = self._conf.get("vacuum_workers")
         DbState.finalization_workers = self._conf.get("finalization_workers")
+        DbState.compaction_horizon_wait = self._conf.get("compaction_horizon_wait")
         DbState.votes_order_maintenance_work_mem = self._conf.get("votes_order_maintenance_work_mem")
         DbState.massive_sync_batch_blocks = self._massive_batch_blocks
         try:
