@@ -21,8 +21,10 @@ SCHEMA_OWNER_NAME: Final[str] = 'hivemind'
 APP_NAME: Final[str] = 'hivemind'
 ONE_WEEK_IN_BLOCKS = 7 * 24 * 1200
 
-# Distance behind head at which sync enters MASSIVE_WITHOUT_INDEXES (drop
+# Distance behind head at which a catch-up enters MASSIVE_WITHOUT_INDEXES (drop
 # indexes for the catch-up; also gates the full-recompute finalization path).
+# An initial sync (no massive sync completed yet) stays in MASSIVE_WITHOUT_INDEXES up
+# to the head instead: it rebuilds every index in finalization whatever the distance.
 # Empirical basis (hbt5, 2026-08, measurements in hivemind#339): the machinery's
 # fixed overhead was ~12,100s (index rebuild 3,692s; UNLOGGED round-trip 6,566s,
 # since removed, and BM25 rebuild ~1,860s, since gated to initial sync only), while the
@@ -31,8 +33,8 @@ ONE_WEEK_IN_BLOCKS = 7 * 24 * 1200
 # whole-stack outages are bound by hived's p2p delivery (~47 bps) anyway, so
 # the threshold errs low only for hivemind-only resyncs. If this number looks
 # wrong in the future, re-measure those rates before retuning.
-# Keep in sync with the context-stages update in
-# hive/db/sql_scripts/upgrade/upgrade_runtime_migration.sql.
+# Keep in sync with the context stages in hive/indexer/hive_db/haf_functions.py and
+# their update in hive/db/sql_scripts/upgrade/upgrade_runtime_migration.sql.
 MASSIVE_WITHOUT_INDEXES_THRESHOLD_BLOCKS = 2_000_000
 
 # Default block limit of a MASSIVE_WITHOUT_INDEXES batch (--massive-sync-batch-blocks).

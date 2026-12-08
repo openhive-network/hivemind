@@ -434,25 +434,31 @@ massive_stage() {  # the context's MASSIVE_WITHOUT_INDEXES and MASSIVE_WITH_INDE
         where c.name = 'hivemind_app' and s.name <> 'live'"
 }
 
-# The stages a fresh install creates match the ones the runtime migration (run by check_table_schema_upgrade's
-# upgrade) gives an existing context, and sync's start applies --massive-sync-batch-blocks as the hivemind role.
+# The catch-up stages the runtime migration (run by check_table_schema_upgrade's upgrade) gives an existing context
+# match haf_functions.py's, and sync's start applies the initial sync's stages (no MASSIVE_WITH_INDEXES) or the
+# catch-up's, with --massive-sync-batch-blocks, as the hivemind role.
 check_massive_sync_stages() {
-    local set_blocks='import sys
+    local set_stages='import sys
 from hive.db.adapter import Db
-from hive.indexer.hive_db.haf_functions import set_massive_sync_batch_blocks
-print(set_massive_sync_batch_blocks(Db(sys.argv[1], "stage_check"), int(sys.argv[2])))'
+from hive.indexer.hive_db.haf_functions import set_synchronization_stages
+print(set_synchronization_stages(Db(sys.argv[1], "stage_check"), int(sys.argv[2]), sys.argv[3] == "initial"))'
     local default expected
     default="$(PYTHONPATH="$root" python3 -c 'from hive.conf import MASSIVE_SYNC_BATCH_BLOCKS; print(MASSIVE_SYNC_BATCH_BLOCKS)')" || return 1
     expected="2000000:$default 101:1000"
     [ "$(massive_stage)" = "$expected" ] \
         || { echo "the upgraded context's massive stages are '$(massive_stage)', not '$expected'"; return 1; }
-    [ "$(PYTHONPATH="$root" python3 -c "$set_blocks" "$HIVEMIND_TEST_USER_URL" "$default")" = False ] \
-        || { echo "the runtime migration's stages differ from a fresh install's"; return 1; }
-    [ "$(PYTHONPATH="$root" python3 -c "$set_blocks" "$HIVEMIND_TEST_USER_URL" 2500)" = True ] || return 1
+    [ "$(PYTHONPATH="$root" python3 -c "$set_stages" "$HIVEMIND_TEST_USER_URL" "$default" catch-up)" = False ] \
+        || { echo "the runtime migration's stages differ from haf_functions.py's catch-up stages"; return 1; }
+    [ "$(PYTHONPATH="$root" python3 -c "$set_stages" "$HIVEMIND_TEST_USER_URL" "$default" initial)" = True ] || return 1
+    [ "$(massive_stage)" = "101:$default" ] \
+        || { echo "an initial sync left the massive stages at '$(massive_stage)', not '101:$default'"; return 1; }
+    [ "$(PYTHONPATH="$root" python3 -c "$set_stages" "$HIVEMIND_TEST_USER_URL" "$default" initial)" = False ] \
+        || { echo "an initial sync's stages are rewritten although they did not change"; return 1; }
+    [ "$(PYTHONPATH="$root" python3 -c "$set_stages" "$HIVEMIND_TEST_USER_URL" 2500 catch-up)" = True ] || return 1
     [ "$(massive_stage)" = "2000000:2500 101:1000" ] \
         || { echo "--massive-sync-batch-blocks 2500 left the massive stages at '$(massive_stage)'"; return 1; }
-    [ "$(PYTHONPATH="$root" python3 -c "$set_blocks" "$HIVEMIND_TEST_USER_URL" "$default")" = True ] || return 1
-    echo "massive stages: $expected; the hivemind role sets the MASSIVE_WITHOUT_INDEXES batch size"
+    [ "$(PYTHONPATH="$root" python3 -c "$set_stages" "$HIVEMIND_TEST_USER_URL" "$default" catch-up)" = True ] || return 1
+    echo "massive stages: catch-up $expected, initial sync 101:$default; the hivemind role sets them"
 }
 
 # A database behind the code's table schema (the one before follows.follower_name, recording an older table
