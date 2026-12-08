@@ -31,6 +31,7 @@ is each step's own: `tavern` skips without a fixture of the tree's schema revisi
 | `tavern` | `.aidev/hivemind_tavern.py`: CI's tavern API suite against a per-run clone of the shared synced hivemind, with this tree's PostgREST SQL reloaded into it; see [The `tavern` step](#the-tavern-step) |
 | `finalization-small` | `tests/finalization/test_finalization_equality.py` on the small fixture it builds in the stack's installed hivemind; see [The finalization equality test](#the-finalization-equality-test) |
 | `finalization` | `.aidev/hivemind_finalization.py`: the same test on a per-run clone of the shared hivemind of its own, only for a change to the finalization; see [The finalization equality test](#the-finalization-equality-test) |
+| `catch-up` | `.aidev/hivemind_catchup.py`: MASSIVE_WITH_INDEXES batches on a finalized hivemind, compared with a direct sync, on clones of the shared hivemind, only for a change to the synced data; see [The catch-up sync check](#the-catch-up-sync-check) |
 
 The install steps copy `scripts/`, `reputation_tracker/` and `hafah/` to a scratch
 directory and write the submodules' `scripts/set_version_in_sql.pgsql` there
@@ -51,7 +52,7 @@ pinned `bd170b60` includes #354, so only the `events_queue` reason remains.
 |---|---|---|
 | quick | unit, ruff | no |
 | coverage | unit | no |
-| full | `checks`: unit, ruff, install, reinstall, mock-wrapper, api-smoke, finalization-small, tavern; beside it `finalization`: finalization; then `db_shape` (see [The mainnet shape](#the-mainnet-shape-performanceshape-performancequeries)) | yes, and the shared hivemind |
+| full | `checks`: unit, ruff, install, reinstall, mock-wrapper, api-smoke, finalization-small, tavern; beside it `finalization`: finalization and `catch_up`: catch-up; then `db_shape` (see [The mainnet shape](#the-mainnet-shape-performanceshape-performancequeries)) | yes, and the shared hivemind |
 | canary | unit, ruff, install, reinstall, mock-wrapper, api-smoke | yes |
 | baseline | install, reinstall, api-smoke | yes |
 
@@ -331,6 +332,71 @@ artifacts to the placeholders, prints a summary per test, and deletes the branch
 `--dry-run` prints the branch, variables and tests without pushing. Check the values
 against independent data before committing them. If the operator step isn't available,
 the worker files a follow-up issue for the patterns.
+
+### The catch-up sync check
+
+An initial sync (no massive sync completed yet) runs MASSIVE_WITHOUT_INDEXES down to 101
+blocks from the head, then live, and every sync of the other steps, and of the
+fixture's seed, is one. So none of them runs a MASSIVE_WITH_INDEXES batch: not the
+hive_votes indexes the switch builds, not the votes lane's incremental rshares update
+(`Blocks._run_votes_and_payouts`), which a catch-up's finalization does not redo.
+Production runs them on every catch-up of 101 blocks to 2M blocks.
+
+The `catch-up` step, `full`'s suite `catch_up` (`.aidev/run-checks.sh full-catch-up
+catch-up`, reports in `test-results/full-catch-up/`), runs them through
+`.aidev/hivemind_catchup.py`:
+
+1. it takes two clones of the template the `tavern` step would take (run ids
+   `catch-up-reference-…` and `catch-up-…`; with no template of the tree's schema
+   revision, the newest template, as only its HAF replay and reputation tracker are
+   used). In each it removes hivemind's context and schema, as `scripts/ci/hive-sync.sh`
+   does, and sets the schema up again from the tree as `hive build_schema` does, its
+   `plpython3u` functions as `haf_admin` through `install_admin_script` (a clone admits
+   no `haf_admin` session);
+2. it syncs the reference straight to block 3020000 and, beside it, the catch-up to
+   3010000: initial syncs, which `--test-max-block` finalizes, giving the catch-up's
+   context the catch-up stages;
+3. it syncs the catch-up on to 3020000. HAF's head, 5000024, is less than 2M blocks
+   ahead, so the catch-up stages give it MASSIVE_WITH_INDEXES: 10 batches of 1000
+   blocks, then the catch-up's finalization. HAF analyzes a context's stages again only
+   when the range its last analysis covered ends (`hive.is_stages_analyze_required`),
+   and the initial sync's covered up to the head, past where `--test-max-block` stopped
+   it. So the step first ends that range at the context's last batch (`update
+   hafd.contexts set loop.end_block_range = (loop).current_batch_end`, as the context's
+   owner); without it the catch-up carries on in MASSIVE_WITHOUT_INDEXES. The stages
+   themselves are the ones sync sets: nothing in the conf or the stages is lowered for
+   the check. Its log must show batches in MASSIVE_WITH_INDEXES (`[PHASE-SUMMARY]`
+   lines after `Switched to \`MASSIVE_WITH_INDEXES\` mode`);
+4. it compares each post's (author, permlink, counter_deleted) rshares, votes, hot and
+   trending scores, `children` and payout columns (`COMPARED`) in both clones, by
+   digests of 256 buckets, and prints the first differing posts and columns. Two
+   exceptions, where only one path maintains a column and no reader reads it
+   (`_EXPRESSIONS`): a deleted version's (`counter_deleted > 0`) vote aggregates and
+   scores stay as they were at its deletion, which a catch-up computed before it and
+   an initial sync's recompute, skipping deleted versions, never does; and a paid-out
+   post's hot and trending scores stay as its last rshares update wrote them, as the
+   payouts phase sets `is_paidout` without zeroing them, while the direct sync's
+   recompute zeroes them. Deleted versions are hidden, and the ranked lists read only
+   posts not paid out.
+
+The blocks are the lowest the stages allow: the syncs from scratch are most of the
+step's time, and the 2016 chain grows heavy from 3.1M. They hold about 8 hours of the
+chain's votes and payouts, none of the mocks (from 4998000) and no live block. The
+syncs from scratch take 100000-block batches (`--massive-sync-batch-blocks`, which
+changes no synced data): a batch pays its round trips to the provider whatever its
+size, about 7.7 s from session24 to steem-3 across the sites' VPN.
+
+The syncs' output is in `catch-up-reference.log`, `catch-up-first.log` and
+`catch-up-catch-up.log`. A difference or no MASSIVE_WITH_INDEXES batch exits 1; a sync
+that fails or stops short, the provider refusing or a crash exits 2; no provider
+configured skips (77). One case in `junit.xml`, `catch-up`.
+
+It costs two syncs from scratch to 3M, so like `finalization` it runs only for a
+change touching one of `CATCH_UP_INPUTS` (`.aidev/run-checks.sh`): `hive/db/` less the reloaded
+`sql_scripts/postgrest/` and `sql_scripts/endpoints/`, `hive/indexer/`, `hive/utils/`,
+`mock_data/`, the install scripts, the mocks' scripts and `.aidev/hivemind_catchup.py`.
+For any other it passes as the case `catch-up-not-applicable`; without the gate's change
+context it runs.
 
 ## Quality evaluation
 

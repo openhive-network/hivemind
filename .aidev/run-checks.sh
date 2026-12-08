@@ -68,11 +68,17 @@
 #                change it runs nothing and passes as the case finalization-not-applicable,
 #                which names why. Without the gate's change context (AIDEV_BASE_REF and
 #                AIDEV_CHANGED_FILES_FILE, as in a run by hand) and in a re-run it runs.
+#   - catch-up   on clones of the shared synced hivemind, a resync of this tree to block
+#                3010000, finalized, then on to 3020000 through MASSIVE_WITH_INDEXES batches,
+#                which an initial sync never runs, compared with a direct sync's posts'
+#                rshares, children and payout columns: .aidev/hivemind_catchup.py. Only for
+#                a change to CATCH_UP_INPUTS, else it passes as the case catch-up-not-applicable,
+#                as finalization does.
 #
 # install, reinstall, mock-wrapper, api-smoke and finalization-small need the HAF stack
-# (.aidev/test-stack.compose.yml), tavern and finalization the shared hivemind service. A step exiting 77 is skipped, not
-# failed: its precondition is the host environment's (tavern: no fixture for this tree's
-# schema revision yet; tavern, finalization: no shared hivemind provider configured);
+# (.aidev/test-stack.compose.yml), tavern, finalization and catch-up the shared hivemind service. A step exiting 77 is
+# skipped, not failed: its precondition is the host environment's (tavern: no fixture for this tree's
+# schema revision yet; tavern, finalization, catch-up: no shared hivemind provider configured);
 # the last line it printed is the reason.
 # Reports go to test-results/<suite>/: junit.xml (one case per step) plus
 # unit.xml, api-smoke.xml, tavern-<group>.xml, finalization-small.xml and finalization.xml, one case per test. A step that
@@ -125,7 +131,7 @@ if [ $# -gt 0 ]; then
 fi
 for s in "${steps[@]}"; do
     case "$s" in
-        unit|ruff|install|reinstall|mock-wrapper|api-smoke|tavern|finalization-small|finalization) ;;
+        unit|ruff|install|reinstall|mock-wrapper|api-smoke|tavern|finalization-small|finalization|catch-up) ;;
         *) echo "unknown step: $s" >&2; exit 2 ;;
     esac
 done
@@ -577,18 +583,37 @@ FINALIZATION_INPUTS+='|hive/db/sql_scripts/schema/register_indexes\.sql|tests/fi
 # the change (AIDEV_BASE_REF, AIDEV_CHANGED_FILES_FILE) and none of its paths, deleted ones included, is one of
 # FINALIZATION_INPUTS.
 finalization_not_applicable() {
+    not_applicable finalization "$FINALIZATION_INPUTS" '^$' \
+        "a finalization input (FINALIZATION_INPUTS in .aidev/run-checks.sh), so the equality test ran on the small fixture only"
+}
+
+# The changes the catch-up step resyncs hivemind for: what decides the synced data (the shared fixture's
+# sync recipe, shared_fixture.py RECIPE_PATHS, less the reloaded PostgREST SQL and the app submodules, which write
+# no post) and the step's runner.
+CATCH_UP_INPUTS='^(hive/(db|indexer|utils)/.+|mock_data/.+|scripts/(install_app\.sh|install_app\.sql|setup_postgres\.sh)'
+CATCH_UP_INPUTS+='|scripts/ci/(add-mocks-to-db\.sh|wrapper_for_app_next_block\.sql)|\.aidev/hivemind_catchup\.py)$'
+CATCH_UP_EXCLUDED='^hive/db/sql_scripts/(postgrest|endpoints)/'
+
+catch_up_not_applicable() {
+    not_applicable catch-up "$CATCH_UP_INPUTS" "$CATCH_UP_EXCLUDED" \
+        "an input of the synced data (CATCH_UP_INPUTS in .aidev/run-checks.sh), so no MASSIVE_WITH_INDEXES batch ran"
+}
+
+# Print why STEP does not apply to this change, else exit 1: it applies unless the gate published the change
+# (AIDEV_BASE_REF, AIDEV_CHANGED_FILES_FILE) and none of its paths, deleted ones included, matches INPUTS and not
+# EXCLUDED. NOT_AN_INPUT ends the reason.
+not_applicable() {  # STEP INPUTS EXCLUDED NOT_AN_INPUT
     local changed="${AIDEV_CHANGED_FILES_FILE:-}" inputs
     if [ -z "${AIDEV_BASE_REF:-}" ] || [ ! -r "$changed" ]; then
-        echo "finalization: no change context (AIDEV_BASE_REF, AIDEV_CHANGED_FILES_FILE), so it runs" >&2
+        echo "$1: no change context (AIDEV_BASE_REF, AIDEV_CHANGED_FILES_FILE), so it runs" >&2
         return 1
     fi
-    inputs="$(sed 's/^D\t//' "$changed" | grep -E "$FINALIZATION_INPUTS" | tr '\n' ' ')"
+    inputs="$(sed 's/^D\t//' "$changed" | grep -E "$2" | grep -vE "$3" | tr '\n' ' ')"
     if [ -n "$inputs" ]; then
-        echo "finalization: runs for the finalization inputs changed since $AIDEV_BASE_REF: $inputs" >&2
+        echo "$1: runs for the $1 inputs changed since $AIDEV_BASE_REF: $inputs" >&2
         return 1
     fi
-    echo "not applicable: none of the $(grep -c . "$changed") paths changed since $AIDEV_BASE_REF is a finalization" \
-        "input (FINALIZATION_INPUTS in .aidev/run-checks.sh), so the equality test ran on the small fixture only"
+    echo "not applicable: none of the $(grep -c . "$changed") paths changed since $AIDEV_BASE_REF is $4"
 }
 
 # Whether NODE_ID may name a test of this tree: pytest exiting 4 (not found) or 5
@@ -654,6 +679,14 @@ if [ ${#rerun[@]} -eq 0 ]; then
                 else
                     ensure_version
                     step finalization "$out/finalization*.xml" python3 .aidev/hivemind_finalization.py "$out"
+                fi ;;
+            catch-up)
+                if reason="$(catch_up_not_applicable)"; then
+                    echo "== catch-up: $reason" >&2
+                    printf 'case\tcatch-up-not-applicable\tpass\t0\t%s\n' "$reason" >> "$cases"
+                else
+                    ensure_version
+                    step catch-up "" python3 .aidev/hivemind_catchup.py "$out"
                 fi ;;
         esac
     done

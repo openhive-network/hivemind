@@ -1442,8 +1442,10 @@ SELECT set_config('maintenance_work_mem',
             db_mgr.db.query("START TRANSACTION")
             try:
                 if not massive_sync_preconditions:
-                    # Update count of child posts processed during partial sync (what was held during massive sync)
-                    sql = f"SELECT {SCHEMA_NAME}.update_hive_posts_children_count({last_imported_block}, {current_imported_block})"
+                    # Update count of child posts processed during partial sync (what was held during massive sync).
+                    # Its block range is inclusive, and last_imported_block is the block the previous sync completed
+                    # and counted: from the next one, or that block's new comments would count twice.
+                    sql = f"SELECT {SCHEMA_NAME}.update_hive_posts_children_count({last_imported_block + 1}, {current_imported_block})"
                     cls._execute_query_with_modified_work_mem(db=db_mgr.db, sql=sql, separate_transaction=False)
 
                 # Sanity check: no root posts should have root_id = 0 after finalization

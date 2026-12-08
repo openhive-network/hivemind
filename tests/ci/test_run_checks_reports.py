@@ -254,7 +254,13 @@ _FINALIZATION_TEST = 'tests/finalization/test_sample.py'
 @pytest.fixture
 def tavern_tree(tree: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """`tree` with the real tavern step, the files it reads before asking the provider, and one tavern test."""
-    for name in ('hivemind_tavern.py', 'hivemind_finalization.py', 'hivemind_smoke.py', 'hivemind_rewriter.py'):
+    for name in (
+        'hivemind_tavern.py',
+        'hivemind_finalization.py',
+        'hivemind_catchup.py',
+        'hivemind_smoke.py',
+        'hivemind_rewriter.py',
+    ):
         shutil.copy(AIDEV / name, tree / '.aidev' / name)
     (tree / '.aidev' / 'shared-hivemind').mkdir()
     shutil.copy(AIDEV / 'shared-hivemind' / 'shared_fixture.py', tree / '.aidev' / 'shared-hivemind')
@@ -405,6 +411,49 @@ def test_the_finalization_step_runs_for_a_change_to_the_finalization_or_an_unkno
     # It ran: without a provider configured, the one way it skips.
     assert proc.returncode == 0
     outcome, message = _cases(tavern_tree / 'test-results' / 'full-finalization' / 'junit.xml')['finalization']
+    assert outcome == 'skipped'
+    assert 'AIDEV_EXTERNAL_HIVEMIND_HOST/PORT unset' in message
+
+
+def test_the_catch_up_step_runs_nothing_for_a_change_outside_the_synced_data_and_says_so(
+    tavern_tree: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _change(
+        tavern_tree,
+        monkeypatch,
+        ['hive/db/sql_scripts/postgrest/bridge_api/get_post.sql', 'D\tdocs/old.md', '.aidev/run-checks.sh'],
+    )
+
+    proc = _run(tavern_tree, 'full-catch-up', 'catch-up')
+
+    assert proc.returncode == 0
+    junit = tavern_tree / 'test-results' / 'full-catch-up' / 'junit.xml'
+    assert _cases(junit) == {'catch-up-not-applicable': ('pass', '')}
+    output = ET.parse(junit).getroot().findtext('testcase/system-out') or ''
+    assert output.startswith(f'not applicable: none of the 3 paths changed since {"c" * 40} is an input of the synced')
+    assert not (tavern_tree / 'test-results' / 'full-catch-up' / 'catch-up.log').exists()
+
+
+@pytest.mark.parametrize(
+    'paths',
+    [
+        pytest.param(['README.md', 'hive/indexer/blocks.py'], id='indexer'),
+        pytest.param(['D\thive/db/sql_scripts/update_posts_rshares.sql'], id='deleted sync SQL'),
+        pytest.param(['mock_data/block_data/comment_op/flow.pat.json'], id='mocks'),
+        pytest.param(['.aidev/hivemind_catchup.py'], id='the runner'),
+        pytest.param(None, id='no change context'),
+    ],
+)
+def test_the_catch_up_step_runs_for_a_change_to_the_synced_data_or_an_unknown_change(
+    tavern_tree: Path, monkeypatch: pytest.MonkeyPatch, paths: list[str] | None
+) -> None:
+    _change(tavern_tree, monkeypatch, paths)
+
+    proc = _run(tavern_tree, 'full-catch-up', 'catch-up')
+
+    # It ran: without a provider configured, the one way it skips.
+    assert proc.returncode == 0
+    outcome, message = _cases(tavern_tree / 'test-results' / 'full-catch-up' / 'junit.xml')['catch-up']
     assert outcome == 'skipped'
     assert 'AIDEV_EXTERNAL_HIVEMIND_HOST/PORT unset' in message
 
