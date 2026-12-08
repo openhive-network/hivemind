@@ -140,7 +140,7 @@ def test_a_new_context_gets_the_initial_stages() -> None:
 
     prepare_app_context(cast(Db, db), 2500)
 
-    (create,) = [sql for sql in db.statements if 'hive.app_create_context' in sql]
+    (create,) = (sql for sql in db.statements if 'hive.app_create_context' in sql)
     assert _stages(create) == [('MASSIVE_WITHOUT_INDEXES', 101, 2500), ('live', 0, 1)]
 
 
