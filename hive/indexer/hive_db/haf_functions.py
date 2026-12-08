@@ -14,14 +14,25 @@ log = logging.getLogger(__name__)
 # MASSIVE_WITH_INDEXES runs within MASSIVE_WITHOUT_INDEXES_THRESHOLD_BLOCKS of the
 # head, where a smaller batch keeps sync responsive.
 _MASSIVE_WITH_INDEXES_BATCH_BLOCKS = 1000
+# The distance from the head below which HAF hands out the live stage.
+_LIVE_DISTANCE_BLOCKS = 101
 
 
-def _synchronization_stages(massive_batch_blocks: int) -> str:
+def _synchronization_stages(massive_batch_blocks: int, initial_sync: bool = False) -> str:
+    # An initial sync stays in MASSIVE_WITHOUT_INDEXES up to the head: its finalization
+    # rebuilds every index whatever the distance, so MASSIVE_WITH_INDEXES would only
+    # process the last blocks slower. A catch-up drops and rebuilds the indexes only
+    # beyond MASSIVE_WITHOUT_INDEXES_THRESHOLD_BLOCKS, where that pays.
     # Existing contexts get the default stages via the UPDATE in
     # upgrade/upgrade_runtime_migration.sql — keep the two in sync.
+    if initial_sync:
+        return f"""ARRAY[
+          hive.stage( 'MASSIVE_WITHOUT_INDEXES', {_LIVE_DISTANCE_BLOCKS}, {int(massive_batch_blocks)}, '20 seconds' )
+        , hive.live_stage()
+    ]::hive.application_stages"""
     return f"""ARRAY[
           hive.stage( 'MASSIVE_WITHOUT_INDEXES', {MASSIVE_WITHOUT_INDEXES_THRESHOLD_BLOCKS}, {int(massive_batch_blocks)}, '20 seconds' )
-        , hive.stage( 'MASSIVE_WITH_INDEXES', 101, {_MASSIVE_WITH_INDEXES_BATCH_BLOCKS}, '20 seconds' )
+        , hive.stage( 'MASSIVE_WITH_INDEXES', {_LIVE_DISTANCE_BLOCKS}, {_MASSIVE_WITH_INDEXES_BATCH_BLOCKS}, '20 seconds' )
         , hive.live_stage()
     ]::hive.application_stages"""
 
@@ -37,7 +48,8 @@ def prepare_app_context(db: Db, massive_batch_blocks: int = MASSIVE_SYNC_BATCH_B
     log.info(f"Looking for '{SCHEMA_NAME}' and '{REPTRACKER_SCHEMA_NAME}' contexts.")
     ctx_present = db.query_one(f"SELECT hive.app_context_exists('{SCHEMA_NAME}') as ctx_present;")
     if not ctx_present:
-        synchronization_stages = _synchronization_stages(massive_batch_blocks)
+        # A new context starts at block 0: the sync it serves is an initial one.
+        synchronization_stages = _synchronization_stages(massive_batch_blocks, initial_sync=True)
         log.info(f"No application context present. Attempting to create a '{SCHEMA_NAME}' context...")
         db.query_no_return(
             f"SELECT hive.app_create_context('{SCHEMA_NAME}', '{SCHEMA_NAME}', _is_forking => FALSE, _stages => {synchronization_stages} );"
@@ -57,14 +69,17 @@ def prepare_app_context(db: Db, massive_batch_blocks: int = MASSIVE_SYNC_BATCH_B
     # done by setup_runtime_code, after the runtime SQL it depends on exists.
 
 
-def set_massive_sync_batch_blocks(db: Db, massive_batch_blocks: int) -> bool:
-    """Make the context's MASSIVE_WITHOUT_INDEXES stage hand out batches of `massive_batch_blocks` blocks.
+def set_synchronization_stages(db: Db, massive_batch_blocks: int, initial_sync: bool) -> bool:
+    """Give the context the stages of an initial sync or of a catch-up, MASSIVE_WITHOUT_INDEXES batches of `massive_batch_blocks` blocks.
 
-    Rewrites the context's stages only when they differ, and returns whether it did.
-    The batch in flight keeps the range HAF already gave it; the next stage analysis
-    uses the new limit.
+    An initial sync (no massive sync completed yet) gets MASSIVE_WITHOUT_INDEXES up
+    to the head, then live; any other sync also MASSIVE_WITH_INDEXES within
+    MASSIVE_WITHOUT_INDEXES_THRESHOLD_BLOCKS of the head. Rewrites the context's
+    stages only when they differ, and returns whether it did. Runs in the caller's
+    transaction, if one is open. The batch in flight keeps the range HAF already
+    gave it; the next stage analysis uses the new stages.
     """
-    stages = _synchronization_stages(massive_batch_blocks)
+    stages = _synchronization_stages(massive_batch_blocks, initial_sync)
     changed = bool(
         db.query_one(
             f"""
@@ -78,7 +93,19 @@ def set_massive_sync_batch_blocks(db: Db, massive_batch_blocks: int) -> bool:
         )
     )
     verb = "now take" if changed else "take"
-    log.info(f"'{SCHEMA_NAME}' context: MASSIVE_WITHOUT_INDEXES batches {verb} {massive_batch_blocks} blocks")
+    if initial_sync:
+        path = (
+            "initial sync (no massive sync completed yet): MASSIVE_WITHOUT_INDEXES up to the head, then live;"
+            " no MASSIVE_WITH_INDEXES, finalization builds every index"
+        )
+    else:
+        path = (
+            f"catch-up: MASSIVE_WITHOUT_INDEXES beyond {MASSIVE_WITHOUT_INDEXES_THRESHOLD_BLOCKS} blocks from the head,"
+            f" MASSIVE_WITH_INDEXES ({_MASSIVE_WITH_INDEXES_BATCH_BLOCKS}-block batches) within it, then live"
+        )
+    log.info(
+        f"'{SCHEMA_NAME}' context stages {verb}: {path}; MASSIVE_WITHOUT_INDEXES batches of {massive_batch_blocks} blocks"
+    )
     return changed
 
 

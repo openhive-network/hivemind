@@ -247,6 +247,8 @@ The indexer operates in three modes for efficiency:
 
 Indexes are created when transitioning from massive to live sync (or when hitting `--test-max-block`).
 
+An initial sync (no massive sync completed yet: `hive_state.last_completed_block_num` at its seed, `DbState.is_initial_sync()`) skips MASSIVE_WITH_INDEXES: its context stages are MASSIVE_WITHOUT_INDEXES down to 101 blocks from the head, then live, since its finalization rebuilds every index anyway. Sync's start sets the stages from that state (`set_synchronization_stages`), and finalization's completion marker gives the context the catch-up stages (MASSIVE_WITHOUT_INDEXES beyond `MASSIVE_WITHOUT_INDEXES_THRESHOLD_BLOCKS`, MASSIVE_WITH_INDEXES within it) in the same transaction.
+
 With HAF's early block processing, hivemind can reach the `live` stage while HAF still restores its own indexes (`hive.is_instance_ready()` false). Finalization (index restores, FKs, vacuums, the fills) runs then, beside HAF's restore, as it reads no HAF index that restore builds. It starts on the first `live` iteration, also an empty one: a HAF restoring its indexes hands out no new block, so finalization does not wait for one. Only live block processing waits for `hive.is_instance_ready()` (`SyncHiveDb._wait_while_haf_restores_indexes`). On a HAF that hands out no block before it is ready, finalization runs after it, as before.
 
 In both massive stages a batch's votes, payouts, reblogs, follows, post tags, post data flush and notifications (Stage B) run beside the next batch's load, accounts, posts and community phases (Stage A) by default; `--massive-sync-pipelined=false` (or `MASSIVE_SYNC_PIPELINED=false`) runs each batch sequentially. See `docs/measurements/massive-sync-pipelining/README.md`.

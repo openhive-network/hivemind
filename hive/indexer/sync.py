@@ -19,7 +19,7 @@ from hive.indexer.accounts import Accounts
 from hive.indexer.blocks import Blocks
 from hive.indexer.community import Community
 from hive.indexer.db_adapter_holder import DbLiveContextHolder
-from hive.indexer.hive_db.haf_functions import set_massive_sync_batch_blocks, stage_batch_blocks
+from hive.indexer.hive_db.haf_functions import set_synchronization_stages, stage_batch_blocks
 from hive.indexer.ops_prefetch import OpsPrefetch, join_operation_stage
 from hive.signals import (
     can_continue_thread,
@@ -100,6 +100,7 @@ class SyncHiveDb:
         DbState.vacuum_workers = self._conf.get("vacuum_workers")
         DbState.finalization_workers = self._conf.get("finalization_workers")
         DbState.votes_order_maintenance_work_mem = self._conf.get("votes_order_maintenance_work_mem")
+        DbState.massive_sync_batch_blocks = self._massive_batch_blocks
         try:
             DbState.initialize(self._enter_sync, self._upgrade_schema)
         except TableSchemaBehindError as exc:
@@ -109,7 +110,7 @@ class SyncHiveDb:
         Blocks.setup(conf=self._conf)
 
         if self._enter_sync:
-            set_massive_sync_batch_blocks(self._db, self._massive_batch_blocks)
+            self._set_synchronization_stages()
 
         self._show_info(self._db)
 
@@ -119,6 +120,11 @@ class SyncHiveDb:
             Accounts.load_ids()  # prefetch id->name and id->rank memory maps
 
         return self
+
+    def _set_synchronization_stages(self) -> None:
+        # From durable state, so a restart (or an upgrade) in the middle of an
+        # initial sync gives it its stages back.
+        set_synchronization_stages(self._db, self._massive_batch_blocks, DbState.is_initial_sync())
 
     def __exit__(
         self, exc_type: type[BaseException] | None, value: BaseException | None, traceback: TracebackType | None

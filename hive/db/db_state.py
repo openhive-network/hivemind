@@ -15,6 +15,7 @@ import psycopg2.extensions
 import hive.db.schema as schema_module
 from hive.conf import (
     APP_NAME,
+    MASSIVE_SYNC_BATCH_BLOCKS,
     MASSIVE_WITHOUT_INDEXES_THRESHOLD_BLOCKS,
     REPTRACKER_SCHEMA_NAME,
     SCHEMA_NAME,
@@ -35,6 +36,7 @@ from hive.db.schema import (
 )
 from hive.db.visibility import CHECK_CONNECTION_NAME, VisibilityWatch, log_coverage
 from hive.indexer.auto_db_disposer import AutoDbDisposer
+from hive.indexer.hive_db.haf_functions import set_synchronization_stages
 from hive.utils.communities_rank import update_communities_posts_and_rank
 from hive.utils.misc import get_memory_amount
 from hive.utils.payout_stats import PayoutStats
@@ -117,6 +119,9 @@ class DbState:
     # The hive_votes ordering session's maintenance_work_mem floor; set from
     # --votes-order-maintenance-work-mem.
     votes_order_maintenance_work_mem = '1GB'
+    # The MASSIVE_WITHOUT_INDEXES batch the context's stages keep once an initial sync's
+    # finalization gives them back the catch-up's; set from --massive-sync-batch-blocks.
+    massive_sync_batch_blocks = MASSIVE_SYNC_BATCH_BLOCKS
     _VACUUM_CONNECT_ATTEMPTS = 5
     _VACUUM_CONNECT_BACKOFF_SECONDS = 2.0
     _VISIBILITY_VACUUM_NAME = "visibility_vacuum"
@@ -1311,7 +1316,9 @@ SELECT set_config('maintenance_work_mem',
             )
 
     @classmethod
-    def _finalize_completion_marker(cls, db, massive_sync_preconditions, last_imported_block, current_imported_block):
+    def _finalize_completion_marker(
+        cls, db: Db, massive_sync_preconditions: bool, last_imported_block: int, current_imported_block: int
+    ) -> None:
         """Commit the finalization completion marker — always the LAST write of finalization.
 
         last_completed_block_num asserts "derived tables are consistent through
@@ -1329,6 +1336,9 @@ SELECT set_config('maintenance_work_mem',
         - the root_id sanity check: runs before the marker so a detected
           inconsistency aborts finalization with the marker unset and the next
           startup retries the full range.
+        - the context's catch-up stages (MASSIVE_WITH_INDEXES near the head), which
+          replace an initial sync's once the sync is no longer initial: a later
+          lag of more than 101 blocks must not drop the indexes.
         - update_last_completed_block itself.
         """
         with AutoDbDisposer(db, "finalize_completion_marker") as db_mgr:
@@ -1348,6 +1358,7 @@ SELECT set_config('maintenance_work_mem',
                     log.error("[MASSIVE] CRITICAL: %d root posts still have root_id = 0 after finalization!", broken)
                     raise RuntimeError(f"Finalization failed: {broken} root posts have root_id = 0")
 
+                set_synchronization_stages(db_mgr.db, cls.massive_sync_batch_blocks, initial_sync=False)
                 db_mgr.db.query_no_return(
                     f"SELECT {SCHEMA_NAME}.update_last_completed_block({current_imported_block});"
                 )
