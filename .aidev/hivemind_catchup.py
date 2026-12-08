@@ -86,19 +86,16 @@ COMPARED = (
 )
 # Some columns are compared only where both sync paths maintain them. A deleted version's (counter_deleted > 0)
 # vote aggregates and scores stay as they were when it was deleted: a catch-up wrote them before the deletion,
-# while an initial sync writes them in its finalization recompute, which skips deleted versions. A paid-out
-# post's hot and trending scores stay as its last rshares update wrote them: the payouts phase sets is_paidout
-# without zeroing them, while a direct sync's recompute zeroes a voted paid-out post's. Readers read neither:
-# deleted versions are hidden, and the ranked lists read only posts not paid out.
+# while an initial sync writes them in its finalization recompute, which skips deleted versions. Readers read
+# neither, as deleted versions are hidden.
 _LIVE_VERSION = "case when p.counter_deleted <> 0 then 'deleted' else p.{0}::text end"
-_RANKED = "case when p.counter_deleted <> 0 then 'deleted' when p.is_paidout then 'paid out' else p.{0}::text end"
 _EXPRESSIONS = {
     "abs_rshares": _LIVE_VERSION,
     "vote_rshares": _LIVE_VERSION,
     "total_votes": _LIVE_VERSION,
     "net_votes": _LIVE_VERSION,
-    "sc_hot": _RANKED,
-    "sc_trend": _RANKED,
+    "sc_hot": _LIVE_VERSION,
+    "sc_trend": _LIVE_VERSION,
 }
 BUCKETS = 256
 SHOWN_DIFFERENCES = 20

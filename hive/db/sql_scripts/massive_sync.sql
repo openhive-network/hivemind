@@ -2027,6 +2027,10 @@ BEGIN
             WHEN m.has_cpu THEN TRUE
             ELSE hp.is_paidout
         END,
+        -- A paid-out post's scores are 0, as update_posts_rshares writes them: a post voted
+        -- before its payout gets no rshares update after it to zero them.
+        sc_hot = CASE WHEN m.has_cpu THEN 0 ELSE hp.sc_hot END,
+        sc_trend = CASE WHEN m.has_cpu THEN 0 ELSE hp.sc_trend END,
         total_vote_weight = COALESCE(m.total_vote_weight, hp.total_vote_weight)
     FROM attempted m
     WHERE m.is_locked AND hp.id = m.post_id;
