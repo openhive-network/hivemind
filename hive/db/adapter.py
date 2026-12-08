@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from time import perf_counter as perf
 from typing import Any
 
@@ -35,7 +36,7 @@ class _NoticeLogger:
     list (to its last 50 entries), so logging here loses nothing.
     """
 
-    __slots__ = ('_name',)
+    __slots__ = ('_name', 'captured')
 
     _LEVELS = {'WARNING': logging.WARNING, 'NOTICE': logging.INFO, 'INFO': logging.INFO, 'LOG': logging.INFO}
 
@@ -49,9 +50,12 @@ class _NoticeLogger:
 
     def __init__(self, name) -> None:
         self._name = name
+        self.captured: list[str] | None = None
 
     def append(self, message) -> None:
         message = message.rstrip('\n')
+        if self.captured is not None:
+            self.captured.append(message)
         severity = message.split(':', 1)[0]
         if severity.startswith('DEBUG') or self._ROUTINE.match(message):
             level = logging.DEBUG
@@ -258,6 +262,16 @@ class Db:
         except Exception as e:
             log.warning("[SQL-ERR] %s in autocommit query %s", e.__class__.__name__, sql)
             raise e
+
+    @contextmanager
+    def capturing_notices(self) -> Iterator[list[str]]:
+        """Yield a list that collects the server messages of the statements run inside, which are logged as well."""
+        notices = self._conn.notices
+        notices.captured = []
+        try:
+            yield notices.captured
+        finally:
+            notices.captured = None
 
     def query_all(self, sql: str, **kwargs: Any) -> list[Row]:
         """Perform a `SELECT n*m`"""

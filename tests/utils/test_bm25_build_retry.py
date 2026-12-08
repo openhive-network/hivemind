@@ -189,6 +189,14 @@ def test_hive_posts_index_restore_waits_for_the_build_its_recompute_does_not() -
         patch.object(DbState, '_restore_deferred_table_indexes', staticmethod(record('restore_hive_posts'))),
         patch.object(DbState, '_execute_query_with_modified_work_mem', staticmethod(record('root_id'))),
         patch.object(DbState, '_finish_muted_parents', staticmethod(record('muted_parents'))),
+        patch('hive.db.db_state.horizon_target', lambda db: '1000'),
+        patch.object(
+            DbState,
+            '_compact_hive_posts',
+            staticmethod(
+                lambda db, written: calls.append(('vacuum', 'VACUUM (FULL, VERBOSE) hivemind_app.hive_posts'))
+            ),
+        ),
     ):
         completed, _ = _run(
             massive_sync_preconditions=True,

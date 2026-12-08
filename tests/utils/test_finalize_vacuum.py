@@ -43,7 +43,11 @@ def _initial_finalization() -> list[tuple[str, ...]]:
         assert match, statement
         events.append(('vacuum', match[1], match[2]))
 
-    db.clone.return_value.query_no_return_autocommit.side_effect = record_vacuum
+    connection = db.clone.return_value
+    connection.clone.return_value = connection
+    connection.query_no_return_autocommit.side_effect = record_vacuum
+    # No snapshot older than the recompute's writes is open, so hive_posts is compacted.
+    connection.query_all_raw.return_value = []
 
     def record(name: str) -> staticmethod[..., None]:
         return staticmethod(lambda *a, **kw: events.append((name,)))
