@@ -184,7 +184,9 @@ CREATE TABLE IF NOT EXISTS hivemind_app.hive_state (
     db_version INTEGER NOT NULL,
     hivemind_version TEXT NOT NULL DEFAULT '',
     hivemind_git_date TIMESTAMP NOT NULL DEFAULT now(),
-    hivemind_git_rev TEXT NOT NULL DEFAULT ''
+    hivemind_git_rev TEXT NOT NULL DEFAULT '',
+    -- An initial sync's finalization leaves hive_posts' VACUUM FULL to live sync, which clears this once it ran.
+    hive_posts_compaction_owed BOOLEAN NOT NULL DEFAULT false
 );
 
 -- hive_mentions

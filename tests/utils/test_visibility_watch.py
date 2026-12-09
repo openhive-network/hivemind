@@ -54,13 +54,18 @@ class FakeDatabase:
             for t in TABLES
         ]
 
-    def _holders(self, sql: str, params: tuple[str, str]) -> list[tuple[str, int, str]]:
+    def _holders(self, sql: str, params: tuple[str]) -> list[tuple[object, ...]]:
+        assert params == ('1000',)
         # The sync's own root connection, running live blocks beside the watch, is not a holder.
-        assert params == ('hivemind_root', '1000')
+        root = ('backend', '7', 'hivemind_root', 'client backend', True, True, 'active', 6000, '00:00:01', 'hivemind')
+        rows: list[tuple[object, ...]] = [(*root, None, 'SELECT hivemind_app.process_hive_live_block()')]
         if self.snapshot_open_rounds:
             self.snapshot_open_rounds -= 1
-            return [('pid 42 (haf_stats, idle in transaction)', 5000, '02:00:00')]
-        return []
+            rows.insert(
+                0,
+                ('backend', '42', 'haf_stats', None, True, False, None, 5000, '02:00:00', 'haf_admin', None, None),
+            )
+        return rows
 
     def vacuum(self, tables: Sequence[str]) -> None:
         self.vacuums.append(list(tables))
@@ -84,7 +89,7 @@ def test_vacuums_once_the_long_snapshot_closes(caplog: pytest.LogCaptureFixture)
     assert database.all_visible == dict.fromkeys(TABLES, PAGES)
     waits = [r.getMessage() for r in caplog.records if 'Waiting to vacuum' in r.getMessage()]
     assert len(waits) == 3
-    assert 'pid 42 (haf_stats, idle in transaction): backend_xmin 5000 xids old, transaction open 02:00:00' in waits[0]
+    assert 'pid 42 (haf_stats, ?) of role haf_admin: backend_xmin 5000 xids old, transaction open 02:00:00' in waits[0]
     assert 'Every large table is at least 95% all-visible' in caplog.records[-1].getMessage()
 
 
@@ -141,7 +146,7 @@ def test_stop_ends_the_wait_and_cancels_its_vacuums() -> None:
     assert database.vacuums == []
     cancel = main_db.query_no_return.call_args.args[0]
     assert 'pg_cancel_backend' in cancel
-    assert "application_name = 'hivemind_visibility_vacuum'" in cancel
+    assert "application_name IN ('hivemind_visibility_vacuum', 'hivemind_compact_hive_posts')" in cancel
 
 
 def test_a_cancelled_vacuum_closes_its_connection_and_is_retried(caplog: pytest.LogCaptureFixture) -> None:

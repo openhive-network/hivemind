@@ -189,14 +189,6 @@ def test_hive_posts_index_restore_waits_for_the_build_its_recompute_does_not() -
         patch.object(DbState, '_restore_deferred_table_indexes', staticmethod(record('restore_hive_posts'))),
         patch.object(DbState, '_execute_query_with_modified_work_mem', staticmethod(record('root_id'))),
         patch.object(DbState, '_finish_muted_parents', staticmethod(record('muted_parents'))),
-        patch('hive.db.db_state.horizon_target', lambda db: '1000'),
-        patch.object(
-            DbState,
-            '_compact_hive_posts',
-            staticmethod(
-                lambda db, written: calls.append(('vacuum', 'VACUUM (FULL, VERBOSE) hivemind_app.hive_posts'))
-            ),
-        ),
     ):
         completed, _ = _run(
             massive_sync_preconditions=True,
@@ -208,12 +200,11 @@ def test_hive_posts_index_restore_waits_for_the_build_its_recompute_does_not() -
 
     assert completed is True
     names = [c[0] for c in calls]
-    compaction = calls.index(('vacuum', 'VACUUM (FULL, VERBOSE) hivemind_app.hive_posts'))
     assert names.index('recompute') < names.index('muted_parents') < names.index('bm25_built'), (
         'the recompute or the muted-parent propagation waited for the build'
     )
-    assert names.index('bm25_built') < compaction, 'the compaction did not wait for the build'
-    assert compaction < names.index('restore_hive_posts') < names.index('analyze') < names.index('marker')
+    assert names.index('bm25_built') < names.index('restore_hive_posts'), 'the index restore did not wait for the build'
+    assert names.index('restore_hive_posts') < names.index('analyze') < names.index('marker')
 
 
 def test_index_built_by_the_index_restore_is_not_built_again() -> None:

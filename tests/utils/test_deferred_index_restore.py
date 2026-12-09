@@ -5,8 +5,8 @@ beside the recompute (which reads the votes from the index the ordering before i
 rebuilt) and before hive_posts' restore, and hive_posts' after the
 recompute of the posts' vote aggregates and children (prepare_posts_children, then
 recalculate_posts_votes_and_children over post id ranges) rewrites the table, the
-muted-parent propagation marks the descendants prepare_posts_children collected, and
-VACUUM FULL compacts the table, and before the root_id repair, which finds its rows
+muted-parent propagation marks the descendants prepare_posts_children collected
+(the table's VACUUM FULL is left to live sync), and before the root_id repair, which finds its rows
 through them, and an ANALYZE. Every other restore, and every restore outside an
 initial sync, happens when the indexes are enabled. The ranges cover every post id
 once, and a finalization interrupted among them redoes the whole recompute on restart.
@@ -123,7 +123,8 @@ def test_initial_sync_restores_hive_posts_indexes_after_the_recompute() -> None:
     assert _position(statements, _RESTORE_HIVE_VOTES) < restore
     assert _position(statements, _PREPARE) < min(i for i, sql in enumerate(statements) if _RANGE in sql)
     assert _last_range(statements) < _position(statements, _CLEANUP) < _position(statements, _MUTED_PARENTS)
-    assert _position(statements, _MUTED_PARENTS) < _position(statements, _COMPACT) < restore
+    assert _position(statements, _MUTED_PARENTS) < restore
+    assert not any(_COMPACT in sql for sql in statements)
     assert restore < _position(statements, _ANALYZE) < _position(statements, 'update_hive_posts_root_id')
 
 

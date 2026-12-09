@@ -9,9 +9,10 @@ table once nothing holds the xmin horizon behind its rows any more.
 """
 
 import logging
+import re
 import threading
-from collections.abc import Callable, Sequence
-from typing import NamedTuple
+from collections.abc import Callable, Iterable, Sequence
+from typing import Any, NamedTuple
 
 import psycopg2
 
@@ -103,41 +104,71 @@ def horizon_target(db: Db) -> str:
     return str(db.query_one("SELECT pg_snapshot_xmax(pg_current_snapshot())::xid"))
 
 
-# What keeps a vacuum of this database from marking a row written before the
-# target all-visible: a backend's snapshot or transaction id (datid is NULL for a
-# walsender relaying hot_standby_feedback), a replication slot's xmin, a prepared
-# transaction, each with its role and start (and a backend's query, cut to 200
-# characters). Autovacuum workers and plain VACUUMs are left out: the horizon
-# ignores them (PROC_IN_VACUUM). Without pg_read_all_stats another role's
-# `query` reads `<insufficient privilege>`, so such a backend always counts.
-# The sync's own root connection is left out too: it holds only the snapshot of
-# the block it is processing, which ends with that block, and the vacuum runs
-# beside live blocks by design, so a round that sampled one would wait on the sync.
+# What keeps a vacuum of this database from removing a row version replaced after
+# the target, or marking a row written before it all-visible: a backend's snapshot
+# or transaction id (datid is NULL for a walsender relaying hot_standby_feedback),
+# a replication slot's xmin, a prepared transaction, each with its role and start.
+# A backend or prepared transaction of another database counts by its transaction
+# id alone: the vacuum's own snapshot keeps every transaction it sees running, of
+# any database. Which backends hold it is decided by _holds_horizon.
 _HORIZON_HOLDERS_SQL = """
-SELECT holder, xid_age, open_for, role, xact_start, query FROM (
-  SELECT 'pid ' || pid || ' (' || coalesce(nullif(application_name, ''), backend_type) || ', '
-           || coalesce(state, '?') || ')' AS holder,
-         greatest(age(backend_xmin), age(backend_xid)) AS xid_age,
-         (now() - xact_start)::TEXT AS open_for,
-         usename::TEXT AS role, xact_start::TEXT AS xact_start, left(query, 200) AS query
+SELECT kind, holder, application_name, backend_type, has_role, own_role, state, xid_age, open_for, role, xact_start,
+       query
+FROM (
+  SELECT 'backend' AS kind, pid::TEXT AS holder, application_name, backend_type, usesysid IS NOT NULL AS has_role,
+         coalesce(usename = current_user, false) AS own_role, state,
+         CASE WHEN datid IS NULL OR datname = current_database()
+              THEN greatest(age(backend_xmin), age(backend_xid))
+              ELSE age(backend_xid) END AS xid_age,
+         (now() - xact_start)::TEXT AS open_for, usename::TEXT AS role, xact_start::TEXT AS xact_start,
+         left(query, 200) AS query
   FROM pg_stat_activity
   WHERE pid <> pg_backend_pid()
-    AND NOT coalesce(application_name = %s AND usename = current_user, false)
-    AND (datid IS NULL OR datname = current_database())
-    AND backend_type <> 'autovacuum worker'
-    AND NOT (state = 'active' AND query ~* '^\\s*vacuum\\M' AND query !~* '\\mfull\\M')
   UNION ALL
-  SELECT 'replication slot ' || slot_name, age(xmin), NULL, NULL, NULL, NULL
+  SELECT 'replication slot', slot_name::TEXT, NULL, NULL, NULL, NULL, NULL, age(xmin), NULL, NULL, NULL, NULL
   FROM pg_replication_slots
   WHERE xmin IS NOT NULL AND (database IS NULL OR database = current_database())
   UNION ALL
-  SELECT 'prepared transaction ' || gid, age(transaction), (now() - prepared)::TEXT, owner::TEXT, prepared::TEXT, NULL
+  SELECT 'prepared transaction', gid, NULL, NULL, NULL, NULL, NULL, age(transaction), (now() - prepared)::TEXT,
+         owner::TEXT, prepared::TEXT, NULL
   FROM pg_prepared_xacts
-  WHERE database = current_database()
 ) holders
 WHERE xid_age > age(%s::xid)
 ORDER BY xid_age DESC
 """
+_PLAIN_VACUUM = re.compile(r'^\s*vacuum\b(?!.*\bfull\b)', re.IGNORECASE | re.DOTALL)
+
+
+def _holds_horizon(row: Iterable[Any], own_application_name: str) -> bool:
+    """Whether a row of _HORIZON_HOLDERS_SQL holds the horizon, as a vacuum computes it.
+
+    Autovacuum workers and plain VACUUMs do not: the horizon ignores them
+    (PROC_IN_VACUUM). Without pg_read_all_stats (the hivemind role has none),
+    another role's backend shows its backend_xmin and backend_xid but no
+    backend_type, state or query; it counts, unless it has no role at all, which
+    of the processes showing a snapshot only an autovacuum worker has. The
+    current role's backends named `own_application_name` do not count: the
+    sync's own root connection holds only the snapshot of the block it is
+    processing, which ends with that block, and the vacuums run beside live
+    blocks by design.
+    """
+    kind, _, application_name, backend_type, has_role, own_role, state, *_, query = row
+    if kind != 'backend':
+        return True
+    if own_role and application_name == own_application_name:
+        return False
+    if backend_type == 'autovacuum worker' or (backend_type is None and not has_role):
+        return False
+    return not (state == 'active' and query is not None and _PLAIN_VACUUM.match(query))
+
+
+def _holder(row: Iterable[Any]) -> HorizonHolder:
+    kind, name, application_name, backend_type, _, _, state, xid_age, open_for, role, xact_start, query = row
+    if kind == 'backend':
+        name = f"pid {name} ({application_name or backend_type or '?'}, {state or '?'})"
+    else:
+        name = f"{kind} {name}"
+    return HorizonHolder(name, int(xid_age), open_for, role, xact_start, query)
 
 
 def horizon_holders(db: Db, target: str, own_application_name: str) -> list[HorizonHolder]:
@@ -145,8 +176,8 @@ def horizon_holders(db: Db, target: str, own_application_name: str) -> list[Hori
 
     The current role's backends named `own_application_name` are not counted.
     """
-    rows = db.query_all_raw(_HORIZON_HOLDERS_SQL, (own_application_name, target))
-    return [HorizonHolder(row[0], int(row[1]), *row[2:]) for row in rows]
+    rows = db.query_all_raw(_HORIZON_HOLDERS_SQL, (target,))
+    return [_holder(row) for row in rows if _holds_horizon(row, own_application_name)]
 
 
 class VisibilityWatch(threading.Thread):
@@ -162,6 +193,9 @@ class VisibilityWatch(threading.Thread):
     on stop() or when the sync shuts down, between statements: stop() does not
     cancel a running vacuum. `db`'s own connection (the sync's root, which runs
     the live blocks) is not counted as a holder.
+
+    `before_rounds`, when given, runs first, with a pause(seconds) that waits
+    and returns False once the watch is to stop; it is not retried when it fails.
     """
 
     def __init__(
@@ -171,6 +205,7 @@ class VisibilityWatch(threading.Thread):
         first_delay: float = 30.0,
         max_delay: float = 300.0,
         max_vacuums: int = 5,
+        before_rounds: Callable[[Callable[[float], bool]], None] | None = None,
     ) -> None:
         super().__init__(name='visibility_watch', daemon=True)
         self._db = db
@@ -178,6 +213,7 @@ class VisibilityWatch(threading.Thread):
         self._first_delay = first_delay
         self._max_delay = max_delay
         self._max_vacuums = max_vacuums
+        self._before_rounds = before_rounds
         self._stopped = threading.Event()
 
     def stop(self) -> None:
@@ -186,7 +222,16 @@ class VisibilityWatch(threading.Thread):
     def _running(self) -> bool:
         return not self._stopped.is_set() and can_continue_thread()
 
+    def _pause(self, seconds: float) -> bool:
+        self._stopped.wait(seconds)
+        return self._running()
+
     def run(self) -> None:
+        if self._before_rounds is not None:
+            try:
+                self._before_rounds(self._pause)
+            except psycopg2.Error as exc:
+                log.warning("[VISIBILITY] The task before the vacuum rounds failed: %s", exc)
         delay = self._first_delay
         target = None
         vacuums = 0
