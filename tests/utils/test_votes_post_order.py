@@ -5,8 +5,11 @@ sized from the database server's settings and not the indexer host's RAM, then
 drops the primary key and unique constraint, then the registered (post_id, block_num,
 rshares, is_effective) index is built from its registered command (a no-op when the
 switch to the batches with indexes built it), hive_votes is clustered on it and
-vacuumed, and only then are its other indexes restored, beside the builds of the two
-constraints' unique indexes, which then become the constraints. A rerun that finds
+vacuumed, and only then are its other missing registered indexes and the two
+constraints' unique indexes built, all at once, each on a connection of its own (the
+builds beyond three sharing three sessions' maintenance memory); the unique indexes
+then become the constraints, and HAF's restore of the table, which finds every index
+built, records them restored. A rerun that finds
 the index already clustered, and every restore outside an initial sync, leaves the
 table as it is. CLUSTER sets the mark when it commits, so a restart after an
 interruption before that clusters the table again, and one after it does not; either
@@ -14,7 +17,7 @@ ends with both constraints. Before finalization, an initial sync's index phase
 leaves the rewrite and hive_votes' index restore to finalization, building only the
 indexes the batches with indexes read when such batches follow; the rewrite then
 keeps the one it clusters on and drops the other before its CLUSTER, and the restore
-after it builds that one again.
+after it builds that one again, whatever HAF holds it as.
 """
 
 import logging
@@ -79,8 +82,8 @@ class _Database:
         self.registered = registered
         self.clustered = clustered
         self.constraints = {_PKEY, _UK}
-        # Massive sync dropped the registered indexes; HAF's restore builds them all.
-        self.indexes: set[str] = set()
+        # Massive sync dropped the registered indexes; the clustering mark lives on the order index.
+        self.indexes: set[str] = {_COVERING} if clustered else set()
         self.exit_at: str | None = None
         self._lock = threading.Lock()
 
@@ -114,10 +117,12 @@ class _Database:
 
     def query_all(self, sql: str, **kwargs: Any) -> list[Any]:
         assert 'hafd.indexes_constraints' in sql and 'to_regclass' in sql, sql
+        # The registered foreign keys share the table; HAF restores them with the other constraints.
+        assert 'is_index AND NOT is_foreign_key' in sql, sql
         if not self.registered:
             return []
         commands = {name: command for command, name in _INDEX_BUILDS.items()}
-        missing = [name for name in kwargs['names'] if name not in self.indexes]
+        missing = [name for name in kwargs['names'] or commands if name not in self.indexes]
         return [MagicMock(_mapping={'name': name, 'command': commands[name]}) for name in missing]
 
     def query_col(self, sql: str, **kwargs: Any) -> list[Any]:
@@ -185,7 +190,7 @@ def test_initial_sync_clusters_hive_votes_before_restoring_its_indexes() -> None
     assert database.clustered
 
 
-def test_cluster_rebuilds_neither_constraint_and_they_are_rebuilt_beside_the_restore() -> None:
+def test_cluster_rebuilds_neither_constraint_and_they_are_rebuilt_beside_the_other_indexes() -> None:
     database = _Database()
     with _db_state(database):
         DbState.ensure_indexes_are_enabled()
@@ -193,10 +198,14 @@ def test_cluster_rebuilds_neither_constraint_and_they_are_rebuilt_beside_the_res
     statements = database.statements
     assert statements.index(_DROP_CONSTRAINTS) < statements.index(_CLUSTER)
     after_vacuum = statements[statements.index(_VACUUM) :]
-    builds = [_RESTORE_HIVE_VOTES, _BUILD_PKEY, _BUILD_UK]
+    builds = [_BUILD_PKEY, _BUILD_UK, _VOTER_COMMAND, _BLOCK_NUM_COMMAND]
     assert set(builds) <= set(after_vacuum)
-    assert max(statements.index(sql) for sql in builds) < min(statements.index(_ADD_PKEY), statements.index(_ADD_UK))
+    attached = min(statements.index(_ADD_PKEY), statements.index(_ADD_UK))
+    assert max(statements.index(sql) for sql in builds) < attached
+    # HAF's restore comes last and finds every registered index built.
+    assert max(statements.index(_ADD_PKEY), statements.index(_ADD_UK)) < statements.index(_RESTORE_HIVE_VOTES)
     assert database.constraints == {_PKEY, _UK}
+    assert database.indexes == set(_INDEX_BUILDS.values())
 
 
 def test_ordering_logs_the_maintenance_settings_it_ran_with(caplog: pytest.LogCaptureFixture) -> None:
@@ -225,14 +234,27 @@ def test_ordering_raises_its_sessions_maintenance_settings_before_building_the_i
     ):
         DbState.ensure_indexes_are_enabled()
 
-    # The ordering's session, then each constraint build's.
+    # The ordering's session, then each build's after it: the two constraints' and the two missing registered ones'.
     raising = [sql for sql in database.statements if "set_config('max_parallel_maintenance_workers'" in sql]
-    assert len(raising) == 3
+    assert len(raising) == 5
     assert database.statements.index(raising[0]) < database.statements.index(_COMMAND)
     for sql in raising:
         assert database.parameters[sql] == {'memory': '1GB', 'shared_buffers_fraction': 8, 'workers': 8}
         assert "current_setting('shared_buffers')" in sql
         assert "current_setting('max_parallel_workers')" in sql
+    # The four builds run at once share three sessions' memory.
+    sharing = [sql for sql in database.statements if ':sessions / :builds' in sql]
+    assert len(sharing) == 4
+    assert database.parameters[sharing[0]] == {'sessions': 3, 'builds': 4}
+
+
+def test_index_builds_up_to_three_at_once_keep_their_sessions_memory() -> None:
+    database = _Database()
+    with _db_state(database):
+        DbState.ensure_indexes_are_enabled(defer_to_finalization=True, massive_batches_follow=True)
+
+    assert _BLOCK_NUM_COMMAND in database.statements
+    assert not [sql for sql in database.statements if ':sessions / :builds' in sql]
 
 
 def test_ordering_with_its_floor_turned_off_keeps_the_servers_maintenance_settings() -> None:
@@ -240,7 +262,7 @@ def test_ordering_with_its_floor_turned_off_keeps_the_servers_maintenance_settin
     with _db_state(database), patch.object(DbState, 'votes_order_maintenance_work_mem', '0'):
         DbState.ensure_indexes_are_enabled()
 
-    assert not [sql for sql in database.statements if 'set_config(' in sql]
+    assert not [sql for sql in database.statements if 'set_config(' in sql and ':sessions' not in sql]
     assert _ordering_statements(database.statements) == _ORDERING
 
 
@@ -416,14 +438,16 @@ def test_finalization_orders_deferred_hive_votes_once_cluster_rebuilding_only_it
     assert database.constraints == {_PKEY, _UK}
     assert database.statements == statements, 'a second restore ordered hive_votes again'
     after_cluster = statements[statements.index(_CLUSTER) :]
-    assert {_BLOCK_NUM_COMMAND, _COMMAND}.isdisjoint(after_cluster), 'HAF restored them, yet they were built'
+    assert _COMMAND not in after_cluster, 'the index CLUSTER rebuilt was built again'
+    assert after_cluster.count(_BLOCK_NUM_COMMAND) == 1
+    assert after_cluster.index(_BLOCK_NUM_COMMAND) < after_cluster.index(_RESTORE_HIVE_VOTES)
     assert not [sql for sql in statements if sql.startswith('DROP INDEX') and _COVERING in sql], (
         'the index CLUSTER orders by was dropped, so the switch built it for nothing'
     )
     assert (_COMMAND in after_switch) == massive_batches_follow, 'the switch did not build the index CLUSTER orders by'
 
 
-def test_a_batch_index_the_ordering_dropped_and_haf_holds_as_present_is_built_after_the_restore() -> None:
+def test_a_batch_index_the_ordering_dropped_and_haf_holds_as_present_is_built_before_the_restore() -> None:
     database = _Database()
     with _db_state(database):
         DbState.ensure_indexes_are_enabled(defer_to_finalization=True, massive_batches_follow=True)
@@ -432,7 +456,7 @@ def test_a_batch_index_the_ordering_dropped_and_haf_holds_as_present_is_built_af
             DbState._restore_deferred_indexes()
 
     statements = database.statements
-    assert statements.index(_RESTORE_HIVE_VOTES) < statements.index(_BLOCK_NUM_COMMAND)
+    assert statements.index(_BLOCK_NUM_COMMAND) < statements.index(_RESTORE_HIVE_VOTES)
     assert _BLOCK_NUM in database.indexes
 
 

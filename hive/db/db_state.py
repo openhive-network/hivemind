@@ -97,6 +97,7 @@ class DbState:
     _visibility_watch: VisibilityWatch | None = None
     _post_data_frozen = False  # hive_post_data vacuumed with FREEZE since its last massive write without indexes
     _votes_order_deferred = False  # hive_votes' ordering and index restore wait for finalization
+    _posts_children_prepared = False  # prepare_posts_children ran beside the vacuums before the fills
 
     # Tables that have registered indexes (via register_indexes.sql)
     _TABLES_WITH_REGISTERED_INDEXES = [
@@ -254,6 +255,15 @@ class DbState:
         'hive_votes_block_num_idx',
         'hive_votes_post_id_block_num_rshares_vote_is_effective_idx',
     )
+    # Index builds hivemind runs at once beyond this many share this many sessions'
+    # maintenance_work_mem (_share_maintenance_work_mem). The restore after the
+    # hive_votes ordering builds every missing hive_votes index at once (five on
+    # mainnet), where HAF's restore built the registered ones one after another beside
+    # the two constraint builds, three sessions at a time; hive_posts' deferred restore
+    # builds on finalization_workers connections what HAF's built on one. Shared,
+    # the server's memory use stays about where it was, and each build still gets far
+    # more than the one merge pass of its sort needs.
+    _INDEX_BUILDS_SHARING_MEMORY = 3
 
     # The full recompute splits the post ids into this many ranges per connection, so
     # that a connection finishing a sparse range early takes another.
@@ -541,9 +551,9 @@ class DbState:
         so a build it needs cannot be made cheaper.
         The _VOTES_CONSTRAINTS and the other _VOTES_BATCH_INDEXES are dropped before
         CLUSTER, so that it rebuilds the order index alone; the caller rebuilds the
-        constraints (_restore_votes_constraints) beside the table's index restore,
-        which builds the batch indexes again, and so does the next start after a stop
-        in between (ensure_votes_constraints).
+        constraints beside the table's other missing indexes, the batch indexes among
+        them (_restore_votes_constraints), and the next start after a stop in between
+        rebuilds the constraints (ensure_votes_constraints).
         CLUSTER marks the index clustered, which is how a rerun after a crash knows
         the rewrite is done (an index drop of massive sync clears the mark). The vacuum sets the
         visibility map the rewrite left empty; when other apps' snapshots keep it
@@ -652,10 +662,9 @@ SELECT set_config('maintenance_work_mem',
     @classmethod
     def _order_and_restore_hive_votes(cls, db: Db, full_table_name: str) -> None:
         cls._order_hive_votes_by_post(db)
-        cls._restore_votes_constraints(db, [(cls._restore_indexes_per_table, [db, full_table_name, True])])
-        # HAF's restore rebuilds the indexes it holds as dropped; a batch index the
-        # ordering dropped that HAF holds as present is built here.
-        cls._build_missing_votes_indexes(db, cls._VOTES_BATCH_INDEXES)
+        cls._restore_votes_constraints(db, registered=True)
+        # Records the registered indexes as restored; each one's command finds its index built.
+        cls._restore_indexes_per_table(db, full_table_name, True)
 
     @classmethod
     def _order_deferred_hive_votes(cls) -> None:
@@ -669,8 +678,7 @@ SELECT set_config('maintenance_work_mem',
     def _build_votes_batch_indexes(cls, db: Db) -> None:
         """Build the _VOTES_BATCH_INDEXES, the hive_votes indexes MASSIVE_WITH_INDEXES batches read.
 
-        HAF still holds them as dropped, so its restore of the table after the
-        ordering, which drops them, builds them again.
+        The ordering drops them, and the restore after it builds them again.
         """
         cls._build_missing_votes_indexes(db, cls._VOTES_BATCH_INDEXES)
 
@@ -678,25 +686,62 @@ SELECT set_config('maintenance_work_mem',
     def _build_missing_votes_indexes(cls, db: Db, names: Sequence[str]) -> None:
         """Build those of hive_votes' registered indexes `names` that are missing, from their registered commands.
 
-        Each is built on a connection of its own, at once, with the ordering's
-        maintenance floor and its scan synchronized with the others'.
+        Each is built on a connection of its own, at once (_build_votes_indexes).
         """
-        table = f'{SCHEMA_NAME}.hive_votes'
         with AutoDbDisposer(db, 'votes_indexes') as db_mgr:
-            rows = db_mgr.db.query_all(
-                "SELECT index_constraint_name AS name, command FROM hafd.indexes_constraints "
-                "WHERE table_name = :table AND index_constraint_name = ANY(CAST(:names AS TEXT[])) "
-                "AND to_regclass(:schema || '.' || index_constraint_name) IS NULL",
-                table=table,
-                names=list(names),
-                schema=SCHEMA_NAME,
-            )
-        commands = {row._mapping['name']: row._mapping['command'] for row in rows}
+            commands = cls._missing_registered_indexes(db_mgr.db, f'{SCHEMA_NAME}.hive_votes', names)
+        cls._build_votes_indexes(db, commands)
+
+    @classmethod
+    def _missing_registered_indexes(
+        cls, db: Db, full_table_name: str, names: Sequence[str] | None = None
+    ) -> dict[str, str]:
+        """The registered commands of the table's missing registered indexes, by name; of those `names` when given.
+
+        Indexes only, as HAF's restore of them selects: the registered foreign keys
+        are restored with the table's other constraints.
+        """
+        rows = db.query_all(
+            "SELECT index_constraint_name AS name, command FROM hafd.indexes_constraints "
+            "WHERE table_name = :table AND is_index AND NOT is_foreign_key "
+            "AND (CAST(:names AS TEXT[]) IS NULL OR index_constraint_name = ANY(CAST(:names AS TEXT[]))) "
+            "AND to_regclass(:schema || '.' || index_constraint_name) IS NULL",
+            table=full_table_name,
+            names=None if names is None else list(names),
+            schema=SCHEMA_NAME,
+        )
+        return {row._mapping['name']: row._mapping['command'] for row in rows}
+
+    @classmethod
+    def _share_maintenance_work_mem(cls, db: Db, builds: int) -> None:
+        """Give the session its share of _INDEX_BUILDS_SHARING_MEMORY sessions' maintenance_work_mem among `builds`.
+
+        A no-op for up to that many builds at once.
+        """
+        if builds <= cls._INDEX_BUILDS_SHARING_MEMORY:
+            return
+        db.query_no_return(
+            "SELECT set_config('maintenance_work_mem', "
+            "(pg_size_bytes(current_setting('maintenance_work_mem')) * :sessions / :builds / 1024)::BIGINT "
+            "|| 'kB', FALSE)",
+            sessions=cls._INDEX_BUILDS_SHARING_MEMORY,
+            builds=builds,
+        )
+
+    @classmethod
+    def _build_votes_indexes(cls, db: Db, commands: dict[str, str]) -> None:
+        """Run the builds of hive_votes' indexes `commands` (name: command) at once, each on a connection of its own.
+
+        Each runs with the ordering's maintenance floor, shared by them all beyond
+        _INDEX_BUILDS_SHARING_MEMORY builds, its scan synchronized with the others'.
+        """
         if not commands:
             return
-        log.info("[MASSIVE] Building %s of %s", ', '.join(commands), table)
+        log.info("[MASSIVE] Building %s of %s.hive_votes", ', '.join(commands), SCHEMA_NAME)
         with ThreadPoolExecutor(max_workers=len(commands)) as pool:
-            futures = [pool.submit(cls._build_votes_index, db, name, sql) for name, sql in commands.items()]
+            futures = [
+                pool.submit(cls._build_votes_index, db, name, sql, len(commands)) for name, sql in commands.items()
+            ]
         for future in futures:
             future.result()
 
@@ -707,15 +752,17 @@ SELECT set_config('maintenance_work_mem',
         A no-op when both exist. Runs before anything writes hive_votes after a
         start: a replayed batch's vote upsert needs the unique constraint.
         """
-        cls._restore_votes_constraints(db, [])
+        cls._restore_votes_constraints(db)
 
     @classmethod
-    def _restore_votes_constraints(cls, db: Db, beside: Sequence[tuple[Callable[..., Any], Sequence[Any]]]) -> None:
-        """Build the missing _VOTES_CONSTRAINTS' indexes beside the `beside` tasks, then make them the constraints.
+    def _restore_votes_constraints(cls, db: Db, registered: bool = False) -> None:
+        """Build the missing _VOTES_CONSTRAINTS' indexes, then make them the constraints.
 
-        Each index is built on a connection of its own, its scan synchronized with
-        the others' (see _restore_indexes_per_table), with CREATE UNIQUE INDEX:
-        it takes the ShareLock other index builds share, where ALTER TABLE ADD
+        With `registered`, hive_votes' missing registered indexes are built at the
+        same time, from their registered commands: every build runs at once, each
+        on a connection of its own (_build_votes_indexes), so their heap scans share
+        one pass over the table. A constraint's index is built with CREATE UNIQUE
+        INDEX: it takes the ShareLock other index builds share, where ALTER TABLE ADD
         CONSTRAINT takes an ACCESS EXCLUSIVE lock for the whole build. ADD
         CONSTRAINT ... USING INDEX then only marks the built index. An index left
         built without its constraint by a stop in between is reused.
@@ -728,16 +775,13 @@ SELECT set_config('maintenance_work_mem',
                 )
             )
             missing = [name for name in cls._VOTES_CONSTRAINTS if name not in present]
-            if not missing and not beside:
-                return
+            commands = cls._missing_registered_indexes(db_mgr.db, table) if registered else {}
             if missing:
                 log.info("[MASSIVE] Rebuilding %s of %s", ', '.join(missing), table)
             time_start = perf_counter()
-            tasks = list(beside) + [(cls._build_votes_constraint_index, [db, name]) for name in missing]
-            with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
-                futures = [pool.submit(method, *args) for method, args in tasks]
-            for future in futures:
-                future.result()
+            cls._build_votes_indexes(
+                db, {name: cls._votes_constraint_index_command(name) for name in missing} | commands
+            )
             for name in missing:
                 kind, _ = cls._VOTES_CONSTRAINTS[name]
                 cls._retry_ddl(
@@ -750,17 +794,19 @@ SELECT set_config('maintenance_work_mem',
                 log.info("[MASSIVE] Rebuilt %s of %s in %.4fs", ', '.join(missing), table, perf_counter() - time_start)
 
     @classmethod
-    def _build_votes_constraint_index(cls, db: Db, name: str) -> None:
+    def _votes_constraint_index_command(cls, name: str) -> str:
         _, columns = cls._VOTES_CONSTRAINTS[name]
-        cls._build_votes_index(
-            db, name, f"CREATE UNIQUE INDEX IF NOT EXISTS {name} ON {SCHEMA_NAME}.hive_votes ({columns})"
-        )
+        return f"CREATE UNIQUE INDEX IF NOT EXISTS {name} ON {SCHEMA_NAME}.hive_votes ({columns})"
 
     @classmethod
-    def _build_votes_index(cls, db: Db, name: str, sql: str) -> None:
-        """Run `sql`, the build of hive_votes' index `name`, on a connection of its own with the ordering's floor."""
+    def _build_votes_index(cls, db: Db, name: str, sql: str, builds: int = 1) -> None:
+        """Run `sql`, the build of hive_votes' index `name`, on a connection of its own with the ordering's floor.
+
+        `builds` is how many run at once (_share_maintenance_work_mem).
+        """
         with AutoDbDisposer(db, f'build_{name}') as db_mgr:
             cls._raise_votes_order_maintenance_settings(db_mgr.db)
+            cls._share_maintenance_work_mem(db_mgr.db, builds)
             db_mgr.db.query_no_return("SET synchronize_seqscans = on")
             time_start = perf_counter()
             cls._retry_ddl(lambda: db_mgr.db.query_no_return(sql), f"build {name}")
@@ -1228,10 +1274,51 @@ SELECT set_config('maintenance_work_mem',
 
     @classmethod
     def _restore_deferred_table_indexes(cls) -> None:
-        """Restore the indexes of the _INDEX_RESTORE_DEFERRED_TABLES ensure_indexes_are_enabled deferred, if any."""
+        """Restore the indexes of the _INDEX_RESTORE_DEFERRED_TABLES ensure_indexes_are_enabled deferred, if any.
+
+        Each table's missing registered indexes are built first, on several
+        connections (_build_missing_registered_indexes); HAF's restore then records
+        them restored, each command finding its index built.
+        """
         for table in cls._deferred_index_tables:
-            cls._restore_indexes_per_table(cls.db(), f'{SCHEMA_NAME}.{table}')
+            full_table_name = f'{SCHEMA_NAME}.{table}'
+            cls._build_missing_registered_indexes(cls.db(), full_table_name)
+            cls._restore_indexes_per_table(cls.db(), full_table_name)
         cls._deferred_index_tables = []
+
+    @classmethod
+    def _build_missing_registered_indexes(cls, db: Db, full_table_name: str) -> None:
+        """Build the table's missing registered indexes from their registered commands, on finalization_workers connections.
+
+        HAF's restore builds them one after another on one connection, each with a
+        scan of the heap of its own. Here each connection takes the next build when
+        its last one ends, with the server's maintenance settings, shared beyond
+        _INDEX_BUILDS_SHARING_MEMORY connections, and its scan synchronized with
+        the others' running at the same time, so they share their reads of the heap.
+        """
+        with AutoDbDisposer(db, 'registered_indexes') as db_mgr:
+            commands = cls._missing_registered_indexes(db_mgr.db, full_table_name)
+        if not commands:
+            return
+        connections = min(cls.finalization_workers, len(commands))
+        log.info("[MASSIVE] Building %d indexes of %s on %d connections", len(commands), full_table_name, connections)
+        time_start = perf_counter()
+
+        def build(name: str, sql: str) -> None:
+            with AutoDbDisposer(db, f'build_{name}') as build_mgr:
+                cls._share_maintenance_work_mem(build_mgr.db, connections)
+                build_mgr.db.query_no_return("SET synchronize_seqscans = on")
+                build_start = perf_counter()
+                cls._retry_ddl(lambda: build_mgr.db.query_no_return(sql), f"build {name}")
+                log.info("[MASSIVE] Built %s in %.4fs", name, perf_counter() - build_start)
+
+        with ThreadPoolExecutor(max_workers=connections) as pool:
+            futures = [pool.submit(build, name, sql) for name, sql in commands.items()]
+        for future in futures:
+            future.result()
+        log.info(
+            "[MASSIVE] Built %d indexes of %s in %.4fs", len(commands), full_table_name, perf_counter() - time_start
+        )
 
     @classmethod
     def ensure_fk_are_enabled(cls) -> None:
@@ -1463,11 +1550,14 @@ SELECT set_config('maintenance_work_mem',
         Each range is a transaction of its own that writes only its own posts, so
         the ranges never wait on each other's row locks. Every step is idempotent:
         a rerun after an interruption anywhere computes the same values and
-        rewrites only the rows still stale.
+        rewrites only the rows still stale. prepare_posts_children is skipped
+        when it ran beside the vacuums before the fills (_prepare_posts_children).
         """
         time_start = perf_counter()
-        cls._execute_query_with_modified_work_mem(db=db, sql=f"SELECT {SCHEMA_NAME}.prepare_posts_children()")
-        prepare_time = perf_counter() - time_start
+        prepared, cls._posts_children_prepared = cls._posts_children_prepared, False
+        if not prepared:
+            cls._execute_query_with_modified_work_mem(db=db, sql=f"SELECT {SCHEMA_NAME}.prepare_posts_children()")
+        prepare = "beside the vacuums" if prepared else f"{perf_counter() - time_start:.4f}s"
 
         max_id = db.query_one(f"SELECT COALESCE(MAX(id), 0) FROM {SCHEMA_NAME}.hive_posts")
         ranges = cls._post_id_ranges(max_id, cls.finalization_workers * cls._RECOMPUTE_RANGES_PER_WORKER)
@@ -1485,13 +1575,34 @@ SELECT set_config('maintenance_work_mem',
         db.query_no_return(f"TRUNCATE TABLE {SCHEMA_NAME}.__post_children")
         log.info(
             "[MASSIVE] recalculate_all_posts_votes_and_children executed in %.4fs "
-            "(prepare_posts_children %.4fs, %d ranges on %d connections %.4fs)",
+            "(prepare_posts_children %s, %d ranges on %d connections %.4fs)",
             perf_counter() - time_start,
-            prepare_time,
+            prepare,
             len(ranges),
             cls.finalization_workers,
             ranges_time,
         )
+
+    @classmethod
+    def _prepare_posts_children(cls, db: Db) -> None:
+        """Run prepare_posts_children on a connection of its own, for the initial-sync recompute after the vacuums.
+
+        It reads only hive_posts, which nothing writes between the end of the batches
+        and the recompute, so it runs beside the vacuums and the hive_votes ordering
+        rather than after them; the recompute then starts from its tables. Skipped
+        when a shutdown was requested.
+        """
+        if cls._interrupted("prepare_posts_children"):
+            return
+        with AutoDbDisposer(db, 'prepare_posts_children') as db_mgr:
+            time_start = perf_counter()
+            cls._execute_query_with_modified_work_mem(
+                db=db_mgr.db, sql=f"SELECT {SCHEMA_NAME}.prepare_posts_children()"
+            )
+            log.info(
+                "[MASSIVE] prepare_posts_children executed beside the vacuums in %.4fs", perf_counter() - time_start
+            )
+        cls._posts_children_prepared = True
 
     @classmethod
     def _post_id_ranges(cls, max_id: int, count: int) -> list[tuple[int, int]]:
@@ -1984,7 +2095,9 @@ SELECT set_config('maintenance_work_mem',
         #   hive_posts: vote aggregates + children (by post id ranges on several
         #       connections), root_id repair, muted parents (one thread, see
         #       _finish_hive_posts) <- vote_notifications of the initial path, which
-        #       scores by vote_rshares/abs_rshares
+        #       scores by vote_rshares/abs_rshares; the children counts and muted
+        #       descendants those read from hive_posts alone (prepare_posts_children)
+        #       are collected beside the vacuums before the fills
         #   feed cache, payout_stats_view, communities rank, BM25 index: read no
         #       column a finalization task writes, so they run beside hive_posts;
         #       the BM25 build started before the vacuums (_start_bm25_index)
@@ -2246,8 +2359,10 @@ SELECT set_config('maintenance_work_mem',
         cls.process_tasks_in_threads("Visibility vacuum on hivemind tables", methods, max_workers=cls.vacuum_workers)
 
     @classmethod
-    def vacuum_all_hivemind_tables_in_threads(cls) -> None:
-        """Vacuum every hivemind table once before finalization.
+    def vacuum_all_hivemind_tables_in_threads(
+        cls, beside: Sequence[tuple[str, Callable[..., Any], Sequence[Any]]] = ()
+    ) -> None:
+        """Vacuum every hivemind table once before finalization, with the `beside` tasks first in the same pool.
 
         Tables finalization doesn't write are frozen here, their last vacuum of
         the sync (HAF queues no freeze for hive_post_data or hive_permlink_data,
@@ -2257,13 +2372,15 @@ SELECT set_config('maintenance_work_mem',
         vacuumed on a task of its own instead (_order_hive_votes_by_post); the fills
         restore its other indexes beside the recompute. hive_post_data is frozen on
         a task of its own (_freeze_post_data), unless finalization builds the BM25
-        index: that build's task freezes it first, beside these vacuums.
+        index: that build's task freezes it first, beside these vacuums. The
+        recompute's scratch tables (__post_children and the like) are left out: a
+        `beside` task may drop or truncate them while the round runs.
         """
         log.info("Requesting vacuum on hivemind tables")
         sql = f"""
 SELECT table_schema || '.' || table_name AS table_name
 FROM information_schema.tables
-WHERE table_schema = '{SCHEMA_NAME}' AND table_type = 'BASE TABLE'
+WHERE table_schema = '{SCHEMA_NAME}' AND table_type = 'BASE TABLE' AND table_name NOT LIKE '\\_\\_%'
 """
         rows = cls.db().query_all(sql)
         tables = [row._mapping["table_name"] for row in rows]
@@ -2278,7 +2395,7 @@ WHERE table_schema = '{SCHEMA_NAME}' AND table_type = 'BASE TABLE'
         cls.vacuum_tables_in_threads(
             plain=[t for t in tables if t in written],
             frozen=[t for t in tables if t not in written and t != post_data and t not in own_tasks],
-            tasks=list(own_tasks.values()),
+            tasks=[*beside, *own_tasks.values()],
         )
 
     @classmethod
@@ -2306,7 +2423,9 @@ WHERE table_schema = '{SCHEMA_NAME}' AND table_type = 'BASE TABLE'
             with ThreadPoolExecutor(max_workers=1) as search_pool:
                 search_index = cls._start_bm25_index(search_pool)
                 if is_initial_massive:
-                    cls.vacuum_all_hivemind_tables_in_threads()
+                    cls.vacuum_all_hivemind_tables_in_threads(
+                        beside=[('prepare_posts_children', cls._prepare_posts_children, [cls.db()])]
+                    )
                 else:
                     # A deferred ordering and index restore of a sync too short for the vacuums.
                     cls._order_deferred_hive_votes()
