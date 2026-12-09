@@ -24,7 +24,10 @@ catch-up's finalization does not redo. Production runs them on every catch-up of
    (the initial sync's covered up to the head; HAF analyzes again only when it
    ends) and syncs the catch-up on to CATCH_UP_END: as HAF's head is less than
    2M blocks ahead, inside the catch-up stages' MASSIVE_WITH_INDEXES, in batches of
-   1000 blocks, then finalized again; and requires its log to show those batches;
+   1000 blocks, then finalized again; and requires its log to show those batches.
+   With --catch-up-fk-drop-blocks at the 2M of the stage, the batches run with the
+   foreign keys in place, as production's catch-ups nearer the head than its 50000
+   blocks do, and the log must show no FK drop;
 4. compares the posts' rshares, children and payout columns (COMPARED) of both
    clones, post by post (author, permlink, counter_deleted), except where only one
    sync path maintains a column (_EXPRESSIONS), and prints the first differing
@@ -108,6 +111,9 @@ _POSTS_SQL = f"""select abs(hashtext(a.name || '/' || pd.permlink)) % {BUCKETS} 
     where p.id <> 0"""
 _STAGE_SWITCH_RE = re.compile(r"Switched to `([^`]+)` mode")
 _BATCH_RE = re.compile(r"\[PHASE-SUMMARY\] blocks=(\d+)-(\d+)")
+_FK_DROP = "Dropping foreign keys"
+# The catch-up's batches, all within MASSIVE_WITHOUT_INDEXES_THRESHOLD_BLOCKS of the head, keep the foreign keys.
+_CATCH_UP_FK_DROP_BLOCKS = 2000000
 
 
 class CheckFailed(RuntimeError):
@@ -294,9 +300,12 @@ def _compare(reference_url: str, catch_up_url: str) -> None:
 
 def _check_catch_up_log(log_path: str) -> None:
     with open(log_path, encoding="utf-8", errors="replace") as handle:
-        batches = massive_with_indexes_batches(handle.read())
+        log = handle.read()
+    batches = massive_with_indexes_batches(log)
     if not batches:
         raise CheckFailed(f"the catch-up from {CATCH_UP_START} logged no MASSIVE_WITH_INDEXES batch; see {log_path}")
+    if _FK_DROP in log:
+        raise CheckFailed(f"the catch-up from {CATCH_UP_START} dropped the foreign keys; see {log_path}")
     print(
         f"the catch-up ran {len(batches)} MASSIVE_WITH_INDEXES batches, blocks {batches[0][0]}-{batches[-1][1]}",
         flush=True,
@@ -319,7 +328,15 @@ def _run(out: str, reference: hivemind_tavern.Clone, catch_up: hivemind_tavern.C
             }
             _wait_for_syncs(syncs, url_of, max_block)
             _end_analyzed_stage_range(catch_up.url)
-            syncs = {"catch-up": _start_sync(url_of["catch-up"], CATCH_UP_END, log_of["catch-up"], work)}
+            syncs = {
+                "catch-up": _start_sync(
+                    url_of["catch-up"],
+                    CATCH_UP_END,
+                    log_of["catch-up"],
+                    work,
+                    f"--catch-up-fk-drop-blocks={_CATCH_UP_FK_DROP_BLOCKS}",
+                )
+            }
             _wait_for_syncs(syncs, url_of, max_block)
         finally:
             for proc in syncs.values():

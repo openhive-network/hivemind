@@ -149,8 +149,9 @@ def test_the_completion_marker_gives_the_context_the_catch_up_stages_in_its_tran
     db = MagicMock()
     db.clone.return_value = marker_db
 
-    with patch.object(DbState, 'massive_sync_batch_blocks', 2500):
+    with patch.multiple(DbState, massive_sync_batch_blocks=2500, _initial_sync=True):
         DbState._finalize_completion_marker(db, True, 0, 5_000_024)
+        assert not DbState.is_initial_sync(), 'a later catch-up in the same process takes the initial sync path'
 
     statements = marker_db.statements
     (update,) = marker_db.stage_updates()
