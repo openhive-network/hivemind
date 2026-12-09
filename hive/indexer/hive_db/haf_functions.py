@@ -44,6 +44,16 @@ def stage_batch_blocks(stage: str, massive_batch_blocks: int) -> int:
     return _MASSIVE_WITH_INDEXES_BATCH_BLOCKS
 
 
+def blocks_behind_head(db: Db, block_num: int) -> int:
+    """Blocks from `block_num`, included, to the head HAF measures the context's stage against.
+
+    That head is the estimated chain head while hived replays and the irreversible head once it is
+    live: the greater of the two, so a sync never takes itself for nearer the head than its stage says.
+    """
+    head = db.query_one("SELECT GREATEST(hive.app_get_irreversible_block(), hive.get_estimated_hive_head_block())")
+    return max(0, int(head or 0) - block_num + 1)
+
+
 def prepare_app_context(db: Db, massive_batch_blocks: int = MASSIVE_SYNC_BATCH_BLOCKS) -> None:
     log.info(f"Looking for '{SCHEMA_NAME}' and '{REPTRACKER_SCHEMA_NAME}' contexts.")
     ctx_present = db.query_one(f"SELECT hive.app_context_exists('{SCHEMA_NAME}') as ctx_present;")

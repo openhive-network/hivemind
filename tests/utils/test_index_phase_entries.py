@@ -23,6 +23,7 @@ _DBSTATE = (
     'ensure_off_synchronous_commit',
     'ensure_on_synchronous_commit',
     'ensure_fk_are_disabled',
+    'ensure_fk_for_catch_up',
     'are_indexes_enabled',
     'ensure_indexes_are_enabled',
     'restore_wal_safety_after_massive_sync',

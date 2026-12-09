@@ -16,6 +16,7 @@ import psycopg2.extensions
 import hive.db.schema as schema_module
 from hive.conf import (
     APP_NAME,
+    CATCH_UP_FK_DROP_BLOCKS,
     HIVE_POSTS_COMPACTION_HORIZON_POLL_SECONDS,
     HIVE_POSTS_COMPACTION_HORIZON_WAIT_SECONDS,
     MASSIVE_SYNC_BATCH_BLOCKS,
@@ -46,7 +47,7 @@ from hive.db.visibility import (
     log_coverage,
 )
 from hive.indexer.auto_db_disposer import AutoDbDisposer
-from hive.indexer.hive_db.haf_functions import set_synchronization_stages
+from hive.indexer.hive_db.haf_functions import blocks_behind_head, set_synchronization_stages
 from hive.utils.communities_rank import update_communities_posts_and_rank
 from hive.utils.misc import get_memory_amount
 from hive.utils.payout_stats import PayoutStats
@@ -134,6 +135,8 @@ class DbState:
     massive_sync_batch_blocks = MASSIVE_SYNC_BATCH_BLOCKS
     # Seconds hive_posts' compaction waits for an older snapshot to end; set from --compaction-horizon-wait.
     compaction_horizon_wait = HIVE_POSTS_COMPACTION_HORIZON_WAIT_SECONDS
+    # A MASSIVE_WITH_INDEXES catch-up nearer HAF's head keeps the foreign keys; set from --catch-up-fk-drop-blocks.
+    catch_up_fk_drop_blocks = CATCH_UP_FK_DROP_BLOCKS
     _VACUUM_CONNECT_ATTEMPTS = 5
     _VACUUM_CONNECT_BACKOFF_SECONDS = 2.0
     _VISIBILITY_VACUUM_NAME = "visibility_vacuum"
@@ -146,6 +149,11 @@ class DbState:
     # Max retries for DDL operations that can deadlock with other HAF apps
     # (e.g. proxy-whitelist reading hivemind tables while hivemind drops FKs).
     _DDL_MAX_RETRIES = 5
+    # An FK drop or restore waits at most this long for its table locks, then backs off (at
+    # most _FK_LOCK_BACKOFF_MAX_SECONDS) and tries again: while its lock request is pending,
+    # every other reader of the table queues behind it.
+    _FK_LOCK_TIMEOUT = '5s'
+    _FK_LOCK_BACKOFF_MAX_SECONDS = 30.0
 
     # A non-concurrent index build (PostgreSQL's own scan, which pg_search's
     # uses) reads hive_post_data with SnapshotAny and indexes, so detoasts, every
@@ -1003,9 +1011,10 @@ SELECT set_config('maintenance_work_mem',
 
         Gates the machinery that is only justified (and only safe) when the
         database holds no irreplaceable state yet: BM25 drop/rebuild and
-        WAL-safety disabling. Cached per process — a crash
-        during initial sync restarts with last_completed still at its seed
-        value, so the gate re-engages correctly.
+        WAL-safety disabling. Cached per process, and set False when finalization
+        commits that marker (_finalize_completion_marker) — a crash during initial
+        sync restarts with last_completed still at its seed value, so the gate
+        re-engages correctly.
         """
         if cls._initial_sync is None:
             last_completed = cls.db().query_one(f"SELECT last_completed_block_num FROM {SCHEMA_NAME}.hive_state")
@@ -1049,17 +1058,79 @@ SELECT set_config('maintenance_work_mem',
 
         log.info("Dropping foreign keys")
         time_start = perf_counter()
-        for table in cls._TABLES_WITH_FKS:
-            cls._retry_ddl(
-                lambda t=table: cls.db().query_no_return(
-                    f"SELECT hive.app_save_and_drop_foreign_keys('hivemind_app', '{SCHEMA_NAME}', '{t}')"
-                ),
+        lock_wait = sum(
+            cls._fk_ddl(
+                f"SELECT hive.app_save_and_drop_foreign_keys('hivemind_app', '{SCHEMA_NAME}', '{table}')",
                 f"drop FK on {table}",
             )
-        log.info("Dropped foreign keys: %.4f s", perf_counter() - time_start)
+            for table in cls._TABLES_WITH_FKS
+        )
+        log.info(
+            "Dropped foreign keys: %.4f s, %.1f s of it waiting on table locks", perf_counter() - time_start, lock_wait
+        )
 
         cls._fk_were_disabled = True
         cls._fk_were_enabled = False
+
+    @classmethod
+    def ensure_fk_for_catch_up(cls, first_block: int) -> None:
+        """Drop the foreign keys for a MASSIVE_WITH_INDEXES batch from `first_block` only when the catch-up pays for it.
+
+        That is at least catch_up_fk_drop_blocks behind HAF's head; nearer, the batch runs with the
+        foreign keys in place and no table lock is taken, and ensure_fk_are_enabled restores nothing
+        this skipped. Foreign keys an earlier stage dropped stay dropped until it does.
+        """
+        if cls._fk_were_disabled:
+            return
+        behind = blocks_behind_head(cls.db(), first_block)
+        if behind >= cls.catch_up_fk_drop_blocks:
+            log.info(
+                "[MASSIVE] %d blocks behind HAF's head, at least the %d that pay for dropping the foreign keys",
+                behind,
+                cls.catch_up_fk_drop_blocks,
+            )
+            cls.ensure_fk_are_disabled()
+            return
+        log.info(
+            "[MASSIVE] %d blocks behind HAF's head, under the %d that pay for dropping the foreign keys: "
+            "the batch runs with them in place",
+            behind,
+            cls.catch_up_fk_drop_blocks,
+        )
+
+    @classmethod
+    def _fk_ddl(cls, sql: str, description: str) -> float:
+        """Run an FK drop or restore, waiting at most _FK_LOCK_TIMEOUT for its locks per attempt; return the seconds it waited.
+
+        Retried after a growing backoff for as long as it times out, so the readers queued behind its
+        lock request run between attempts. The statement changes only the catalog: its time is the
+        time it waits for its table locks.
+        """
+        db = cls.db()
+        waited = 0.0
+        attempt = 0
+        while True:
+            attempt += 1
+            start = perf_counter()
+            try:
+                db.query_no_return(f"SET lock_timeout = '{cls._FK_LOCK_TIMEOUT}'")
+                try:
+                    cls._retry_ddl(lambda: db.query_no_return(sql), description)
+                finally:
+                    db.query_no_return("RESET lock_timeout")
+                return waited + perf_counter() - start
+            except psycopg2.errors.LockNotAvailable:
+                waited += perf_counter() - start
+                backoff = min(2.0 * attempt, cls._FK_LOCK_BACKOFF_MAX_SECONDS)
+                log.warning(
+                    "%s found its table locks held for %s (attempt %d, %.1f s waited); retrying in %.0f s",
+                    description,
+                    cls._FK_LOCK_TIMEOUT,
+                    attempt,
+                    waited,
+                    backoff,
+                )
+                sleep(backoff)
 
     @classmethod
     def are_indexes_enabled(cls) -> bool:
@@ -1135,15 +1206,17 @@ SELECT set_config('maintenance_work_mem',
 
         start_time_foreign_keys = perf_counter()
         log.info("Recreating foreign keys")
-        for table in cls._TABLES_WITH_FKS:
-            full_name = f'{SCHEMA_NAME}.{table}'
-            cls._retry_ddl(
-                lambda fn=full_name: cls.db().query_no_return(
-                    f"SELECT hive.app_restore_foreign_keys('hivemind_app', '{fn}')"
-                ),
+        lock_wait = sum(
+            cls._fk_ddl(
+                f"SELECT hive.app_restore_foreign_keys('hivemind_app', '{SCHEMA_NAME}.{table}')",
                 f"restore FK on {table}",
             )
-        log.info(f"Foreign keys were recreated in {perf_counter() - start_time_foreign_keys:.3f}s")
+            for table in cls._TABLES_WITH_FKS
+        )
+        log.info(
+            f"Foreign keys were recreated in {perf_counter() - start_time_foreign_keys:.3f}s, "
+            f"{lock_wait:.1f}s of it waiting on table locks"
+        )
 
         cls._fk_were_disabled = False
         cls._fk_were_enabled = True
@@ -1467,6 +1540,8 @@ SELECT set_config('maintenance_work_mem',
                 except Exception:
                     log.warning("Ignoring ROLLBACK failure while aborting finalization", exc_info=True)
                 raise
+            # A later catch-up in this process must not take the initial sync's path.
+            cls._initial_sync = False
             log.info("[MASSIVE] finalization completion marker committed in %.4fs", perf_counter() - time_start)
 
     @classmethod

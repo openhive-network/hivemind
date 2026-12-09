@@ -100,6 +100,7 @@ class SyncHiveDb:
         DbState.vacuum_workers = self._conf.get("vacuum_workers")
         DbState.finalization_workers = self._conf.get("finalization_workers")
         DbState.compaction_horizon_wait = self._conf.get("compaction_horizon_wait")
+        DbState.catch_up_fk_drop_blocks = self._conf.get("catch_up_fk_drop_blocks")
         DbState.votes_order_maintenance_work_mem = self._conf.get("votes_order_maintenance_work_mem")
         DbState.massive_sync_batch_blocks = self._massive_batch_blocks
         try:
@@ -329,7 +330,7 @@ class SyncHiveDb:
 
                 DbState.ensure_off_synchronous_commit()
 
-                DbState.ensure_fk_are_disabled()
+                DbState.ensure_fk_for_catch_up(self._lbound)
                 if not DbState.are_indexes_enabled():
                     self._wait_for_massive_consume()
                     if not self._drain_massive_pipeline():

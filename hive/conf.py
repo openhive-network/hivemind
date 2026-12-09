@@ -44,6 +44,14 @@ MASSIVE_WITHOUT_INDEXES_THRESHOLD_BLOCKS = 2_000_000
 # hive/db/sql_scripts/upgrade/upgrade_runtime_migration.sql.
 MASSIVE_SYNC_BATCH_BLOCKS = 10_000
 
+# A MASSIVE_WITH_INDEXES catch-up drops the foreign keys only when at least this many
+# blocks behind HAF's head (default of --catch-up-fk-drop-blocks). Dropping and
+# re-adding them takes table locks on hive_posts and hive_votes that queue behind
+# every reader of those tables (other HAF apps, the post-sync vacuums), up to 10
+# minutes on mainnet, while a short backlog processes in seconds with the FKs in
+# place (massive_sync.sql then inserts a batch's posts in one partition).
+CATCH_UP_FK_DROP_BLOCKS = 50_000
+
 # hive_posts' VACUUM FULL after an initial sync's recompute removes no row version a
 # snapshot older than the recompute's writes can still see, and another HAF app's
 # transaction may hold one for hours. The compaction waits at most this long for
@@ -147,6 +155,14 @@ class Conf:
             help='blocks HAF hands one batch of the MASSIVE_WITHOUT_INDEXES stage; applied to the context '
             'when sync starts (MASSIVE_WITH_INDEXES, near the head, keeps 1000)',
             default=MASSIVE_SYNC_BATCH_BLOCKS,
+        )
+        add(
+            '--catch-up-fk-drop-blocks',
+            type=_non_negative_int,
+            env_var='CATCH_UP_FK_DROP_BLOCKS',
+            help='a MASSIVE_WITH_INDEXES catch-up drops the foreign keys for its batches only when at least this many '
+            'blocks behind HAF\'s head; a shorter backlog is processed with them in place (0 = always drop them)',
+            default=CATCH_UP_FK_DROP_BLOCKS,
         )
         add(
             '--massive-sync-pipelined',
