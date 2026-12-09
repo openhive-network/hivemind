@@ -16,7 +16,7 @@ catch-up's finalization does not redo. Production runs them on every catch-up of
    plpython3u functions as haf_admin through the provider). Only the template's
    HAF replay and reputation tracker are used, so on a schema revision miss any
    template does: the newest;
-2. syncs the reference straight to CATCH_UP_END and, beside it, the catch-up to
+2. syncs the reference straight to CATCH_UP_END and then the catch-up to
    CATCH_UP_START, both in batches of FROM_SCRATCH_BATCH_BLOCKS: initial syncs,
    which --test-max-block finalizes, giving the catch-up's context the catch-up
    stages;
@@ -32,6 +32,28 @@ catch-up's finalization does not redo. Production runs them on every catch-up of
    clones, post by post (author, permlink, counter_deleted), except where only one
    sync path maintains a column (_EXPRESSIONS), and prints the first differing
    posts.
+
+The syncs run one at a time, each with the pools of SYNC_POOL_FLAGS, as the
+fixture's server (max_connections 100, 97 of them for roles without SUPERUSER) also
+serves the other `concurrent` full suites and other workflows' runs. A sync
+holds, for its whole run, root, admin_for_sync, massive_instance,
+stage_b_instance, OpsPrefetch, LockWaits, the 12 connections of the per-phase
+DbAdapterHolders and the 2 of each of the 3 partitioned phases
+(--massive-*-workers): 24. On top of
+those its peak is the index restore at the switch to finalization, which runs
+one connection per registered table (14 and reptracker's account_reputations,
+DbState._restore_indexes_in_threads, on Db.max_connections threads, which no
+flag bounds) and up to 3 more for the hive_votes constraints and batch indexes:
+18. Finalization's Part 0 (BM25, the hive_votes indexes, the fills and 2
+recompute connections) and the vacuums (2) hold fewer. So the step holds at
+most about 42 connections, where its two syncs from scratch side by side, with
+the default pools (30 each), held about 96 at their index restores and ran out
+of slots. The other concurrent suites hold about 45 at their peaks: `checks`'s
+tavern step a PostgREST pool of 20, `finalization`'s equality test about 22
+(its index phase on Db.max_connections threads, as above, beside its own
+connections), and a few psql sessions. 42 + 45 fits the 97 slots, with about
+10 left for other workflows' runs on the same server, which this step cannot
+bound.
 
 Each sync's output goes to OUT_DIR/catch-up-<name>.log. The clones are dropped,
 also when the run fails.
@@ -114,6 +136,15 @@ _BATCH_RE = re.compile(r"\[PHASE-SUMMARY\] blocks=(\d+)-(\d+)")
 _FK_DROP = "Dropping foreign keys"
 # The catch-up's batches, all within MASSIVE_WITHOUT_INDEXES_THRESHOLD_BLOCKS of the head, keep the foreign keys.
 _CATCH_UP_FK_DROP_BLOCKS = 2000000
+# Every sync's pools, bounded as the docstring counts. 2 keeps the partitioned massive phases (production's 4)
+# rather than the single-connection path 1 selects; the pool sizes change no synced data.
+SYNC_POOL_FLAGS = (
+    "--massive-vote-workers=2",
+    "--massive-post-workers=2",
+    "--massive-payout-workers=2",
+    "--finalization-workers=2",
+    "--vacuum-workers=2",
+)
 
 
 class CheckFailed(RuntimeError):
@@ -191,8 +222,9 @@ def _end_analyzed_stage_range(url: str) -> None:
     print(f"ended the {stage} stage's analyzed range at the catch-up's start, so HAF analyzes the stages again")
 
 
-def _start_sync(url: str, max_block: int, log_path: str, work: str, *extra: str) -> subprocess.Popen[bytes]:
-    """`hive sync` of this tree on `url` to `max_block`, with the flags of seed.sh's direct sync and `extra`."""
+def _sync(url: str, max_block: int, log_path: str, work: str, *extra: str) -> None:
+    """`hive sync` of this tree on `url` to `max_block`, with the flags of seed.sh's direct sync, SYNC_POOL_FLAGS
+    and `extra`; raise SyncFailed when it exits non-zero or stops short of `max_block`."""
     args = [
         sys.executable, "-m", "hive.cli", "sync",
         "--log-mask-sensitive-data",
@@ -203,29 +235,25 @@ def _start_sync(url: str, max_block: int, log_path: str, work: str, *extra: str)
         f"--community-start-block={COMMUNITY_START_BLOCK}",
         f"--reptracker-schema-name={REPTRACKER_SCHEMA}",
         "--swagger-url={hivemind-host}",
+        *SYNC_POOL_FLAGS,
         *extra,
     ]  # fmt: skip
     env = dict(os.environ, PYTHONPATH=hivemind_tavern.ROOT, PYTHONUNBUFFERED="1")
     print(f"syncing {url.rsplit('/', 1)[-1]} to {max_block}: {log_path}", flush=True)
     with open(log_path, "wb") as log:
-        return subprocess.Popen(args, cwd=work, env=env, stdout=log, stderr=subprocess.STDOUT)
-
-
-def _wait_for_syncs(
-    syncs: dict[str, subprocess.Popen[bytes]], url_of: dict[str, str], max_block: dict[str, int]
-) -> None:
-    """Wait for every sync; raise SyncFailed naming those that failed or stopped short of their block."""
-    failed = []
-    for name, proc in syncs.items():
+        proc = subprocess.Popen(args, cwd=work, env=env, stdout=log, stderr=subprocess.STDOUT)
+    try:
         rc = proc.wait()
-        completed = None
-        if rc == 0:
-            completed = int(_psql(url_of[name], "select last_completed_block_num from hivemind_app.hive_state;"))
-        print(f"{'ok  ' if completed == max_block[name] else 'FAIL'} sync {name}: exit {rc}, completed {completed}")
-        if completed != max_block[name]:
-            failed.append(name)
-    if failed:
-        raise SyncFailed(f"the {', '.join(failed)} sync did not complete its blocks; see catch-up-<name>.log")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    completed = None
+    if rc == 0:
+        completed = int(_psql(url, "select last_completed_block_num from hivemind_app.hive_state;"))
+    print(f"{'ok  ' if completed == max_block else 'FAIL'} sync to {max_block}: exit {rc}, completed {completed}")
+    if completed != max_block:
+        raise SyncFailed(f"the sync to {max_block} did not complete its blocks; see {log_path}")
 
 
 def massive_with_indexes_batches(log: str) -> list[tuple[int, int]]:
@@ -313,37 +341,16 @@ def _check_catch_up_log(log_path: str) -> None:
 
 
 def _run(out: str, reference: hivemind_tavern.Clone, catch_up: hivemind_tavern.Clone) -> None:
-    url_of = {"reference": reference.url, "first": catch_up.url, "catch-up": catch_up.url}
-    max_block = {"reference": CATCH_UP_END, "first": CATCH_UP_START, "catch-up": CATCH_UP_END}
-    log_of = {name: os.path.join(out, f"{STEP}-{name}.log") for name in url_of}
     from_scratch = f"--massive-sync-batch-blocks={FROM_SCRATCH_BATCH_BLOCKS}"
-    syncs: dict[str, subprocess.Popen[bytes]] = {}
+    catch_up_log = os.path.join(out, f"{STEP}-catch-up.log")
     with tempfile.TemporaryDirectory() as work:
-        try:
-            _reinstall_hivemind(reference)
-            _reinstall_hivemind(catch_up)
-            syncs = {
-                name: _start_sync(url_of[name], max_block[name], log_of[name], work, from_scratch)
-                for name in ("reference", "first")
-            }
-            _wait_for_syncs(syncs, url_of, max_block)
-            _end_analyzed_stage_range(catch_up.url)
-            syncs = {
-                "catch-up": _start_sync(
-                    url_of["catch-up"],
-                    CATCH_UP_END,
-                    log_of["catch-up"],
-                    work,
-                    f"--catch-up-fk-drop-blocks={_CATCH_UP_FK_DROP_BLOCKS}",
-                )
-            }
-            _wait_for_syncs(syncs, url_of, max_block)
-        finally:
-            for proc in syncs.values():
-                if proc.poll() is None:
-                    proc.kill()
-                    proc.wait()
-    _check_catch_up_log(log_of["catch-up"])
+        _reinstall_hivemind(reference)
+        _reinstall_hivemind(catch_up)
+        _sync(reference.url, CATCH_UP_END, os.path.join(out, f"{STEP}-reference.log"), work, from_scratch)
+        _sync(catch_up.url, CATCH_UP_START, os.path.join(out, f"{STEP}-first.log"), work, from_scratch)
+        _end_analyzed_stage_range(catch_up.url)
+        _sync(catch_up.url, CATCH_UP_END, catch_up_log, work, f"--catch-up-fk-drop-blocks={_CATCH_UP_FK_DROP_BLOCKS}")
+    _check_catch_up_log(catch_up_log)
     _compare(reference.url, catch_up.url)
 
 

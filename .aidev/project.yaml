@@ -207,8 +207,8 @@ verification:
             repeat: 1
       # MASSIVE_WITH_INDEXES batches, which no initial sync runs: on clones of the shared
       # hivemind (.aidev/hivemind_catchup.py), a resync of the tree to 3010000, finalized,
-      # then on to 3020000, compared with a direct sync to 3020000 beside it. Two syncs
-      # from scratch, so it runs only for a change to the synced data (CATCH_UP_INPUTS in
+      # then on to 3020000, compared with a direct sync to 3020000 run first. Two syncs
+      # from scratch, one at a time to bound the fixture's connections, so it runs only for a change to the synced data (CATCH_UP_INPUTS in
       # .aidev/run-checks.sh), beside `checks` under a wall of its own.
       - name: catch_up
         adapter: command
