@@ -35,14 +35,23 @@ Until #601 the order index was `hive_votes_post_id_voter_id_idx`, which no batch
 step 2 built it every time: 1,175 s of the 2,158 s ordering on the steem-20 replay
 `20261206-aidev-546e61b4`, where HAF's own index builds ran beside it.
 
-Then, beside the recompute, a task of finalization's fills restores the table's other
-registered indexes on one connection and, on two more, builds the unique indexes of the
-primary key and the unique constraint (`DbState._restore_votes_constraints`), all three at
-once. These sessions turn `synchronize_seqscans` back on (hivemind's connections turn it
-off), so their heap scans can share their reads. `CREATE UNIQUE INDEX` takes the `SHARE`
-lock other index builds also take; `ALTER TABLE ... ADD CONSTRAINT` would hold
-`ACCESS EXCLUSIVE` for the whole build. Once all three finish, `ADD CONSTRAINT ... USING
-INDEX` makes the two indexes the constraints, which changes only the catalog. Nothing
+Then, beside the recompute, a task of finalization's fills builds the table's missing
+registered indexes from their registered commands and the unique indexes of the primary key
+and the unique constraint (`DbState._restore_votes_constraints`), all at once, each on a
+connection of its own: five builds on mainnet (`block_num`, `(post_id, voter_id)`,
+`(voter_id, last_update)` and the two constraints'). Until #619, HAF's restore built the
+three registered ones one after another on a single connection, beside the two constraint
+builds, and that serial chain (about 870 s on the steem-20 replay `20261207-aidev-3f61d135`)
+outlasted the recompute, so hive_posts' index restore waited for it. These sessions turn
+`synchronize_seqscans` back on (hivemind's connections turn it off), so their heap scans
+share one pass over the table. Beyond three builds at once they share three sessions'
+`maintenance_work_mem` (a fifth less than one each, for five builds), which keeps the
+server's memory use where it was and still leaves each sort one merge pass.
+`CREATE UNIQUE INDEX` takes the `SHARE` lock other index builds also take; `ALTER TABLE
+... ADD CONSTRAINT` would hold `ACCESS EXCLUSIVE` for the whole build. Once all finish,
+`ADD CONSTRAINT ... USING INDEX` makes the two indexes the constraints, which changes only
+the catalog, and HAF's restore of the table records the registered ones as restored (each
+`CREATE INDEX IF NOT EXISTS` finds its index built). Nothing
 writes `hive_votes` between step 1 and this point: the batches have ended, and
 finalization reads the table only. No part of the recompute needs these indexes. The
 notification fills, which do, run after it. hive_posts' index restore waits for this task,
@@ -54,15 +63,21 @@ Before step 1 the thread's session raises `maintenance_work_mem` and
 server value that is higher (`DbState._raise_votes_order_maintenance_settings`). See
 "Maintenance settings" below.
 
+The recompute's first step, `prepare_posts_children` (the child counts and the muted
+posts' descendants, about 15 min on mainnet), reads only `hive_posts`, which nothing writes
+between the end of the batches and the recompute. It runs on a task of its own in the same
+round as the ordering and the vacuums (`DbState._prepare_posts_children`), so the recompute
+after the ordering starts with its ranges. The round leaves the recompute's scratch tables
+(`__post_children` and the like) unvacuumed, as that task drops and truncates them.
+
 At the switch to MASSIVE_WITH_INDEXES, the index restore builds only the two `hive_votes`
 indexes those batches read (`DbState._build_votes_batch_indexes`), each on a connection of
 its own with the same floor: `hive_votes_block_num_idx`, through which a batch finds its
 voted posts, and `hive_votes_post_id_block_num_rshares_vote_is_effective_idx`, from which
 `update_posts_rshares` sums those posts' votes (an index-only scan on the production shape,
-as before). The vote upsert names the unique constraint, which massive sync kept. HAF still
-holds both indexes as dropped, so its restore after `CLUSTER` builds `hive_votes_block_num_idx`
-again and leaves the order index as `CLUSTER` rebuilt it. One it holds as present the
-ordering builds after the restore. The other two registered indexes, `(post_id, voter_id)`
+as before). The vote upsert names the unique constraint, which massive sync kept. The ordering
+drops `hive_votes_block_num_idx` before `CLUSTER`, and the restore after it builds it again,
+whatever HAF holds it as, and leaves the order index as `CLUSTER` rebuilt it. The other two registered indexes, `(post_id, voter_id)`
 and `(voter_id, last_update)`, are read by no batch query, and the batches no longer
 maintain them. A sync that goes from MASSIVE_WITHOUT_INDEXES straight to live, or stops at
 `--test-max-block`, builds neither at the switch.
@@ -133,6 +148,49 @@ checkpoint:
 |---|---|---|
 | container capped at 1.5 GB, `shared_buffers` 256 MB | 228.5 s | 259.9 s |
 | table cached, `shared_buffers` 8 GB | 148.8 s | 165.0 s |
+
+## Why `CLUSTER` stays on finalization's path (#619)
+
+Since #612 the ordering runs entirely beside HAF's index builds, and on the steem-20 replay
+`20261209-aidev-56cc1f90` it took 4,299 s (order index 532 s, `CLUSTER` 3,000 s, vacuum
+768 s), with hivemind live 22 min after HAF. The alternatives the issue named were weighed
+against what the ordering and the steps after it need:
+
+- Dropping the ordering: the table above puts a post's votes at 213 pages per call in block
+  order against 8.5 in post order (cold 8.85 ms against 0.85 ms), far outside a 10% budget.
+- A sorted copy (`CREATE TABLE ... AS SELECT ... ORDER BY`, or a copy and swap after live):
+  its rows get the copying transaction's xid, newer than the snapshots HAF's index builds
+  hold for the whole phase, so the vacuum after it can mark no page all-visible until HAF
+  is done. `CLUSTER` keeps each row's xmin and freezes the rows older than the horizon.
+  The recompute needs that visibility map: on shape 9381e39f59cb its per-range aggregate is
+  a parallel Index Only Scan on the order index (cost 3.4 M) with the table all-visible, and
+  a parallel Seq Scan of the whole table (cost 24.4 M, 7.2x, for each of its 16 ranges) with
+  none of it. A swap would also have to rebind the views on the table, its sequence, grants
+  and HAF registrations. After live, it would race the live vote upserts and #617's
+  compaction.
+- Starting earlier: finalization already starts within seconds of HAF's index phase, and
+  building the order index in the last batches is what #612 removed for slowing them.
+
+So the ordering keeps its steps, and the work after it was shortened instead:
+
+- the recompute's `prepare_posts_children` (922 s on `20261208-aidev-56cc1f90`) runs beside
+  the ordering, so the recompute after it starts with its ranges (about 330 s);
+- hive_votes' index builds after the ordering run all at once instead of three in a row
+  (about 870 s on `20261207-aidev-3f61d135`), and hive_posts' index restore waits for them;
+- hive_posts' deferred index restore builds its registered indexes on
+  `--finalization-workers` connections, with synchronized scans, instead of HAF's one
+  connection (that restore and the root_id repair took 444 s on `20261207-aidev-3f61d135`);
+  HAF's restore then records them restored.
+
+On 12-09 finalization spent 2,414 s after the ordering, about 315 s of it in the
+compaction #617 has since moved after live. Scaling the 12-07 and 12-08 step times to
+12-09's load, these changes are expected to take that to roughly 900 s (the larger of
+the ranges and hive_votes' parallel builds, then hive_posts' faster restore, the
+notifications and the marker), so that finalization (about 5,200 s) ends a few minutes
+before HAF's 5,455 s index phase. The builds at once are an estimate, not a
+measurement; only a full replay measures them. Its log shows the
+`prepare_posts_children executed beside the vacuums`, `Building ... of hivemind_app.hive_votes`
+and `Built <n> indexes of hivemind_app.hive_posts` lines.
 
 ## Maintenance settings
 

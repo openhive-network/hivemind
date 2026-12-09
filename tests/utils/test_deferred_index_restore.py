@@ -8,11 +8,15 @@ recalculate_posts_votes_and_children over post id ranges) rewrites the table, th
 muted-parent propagation marks the descendants prepare_posts_children collected
 (the table's VACUUM FULL is left to live sync), and before the root_id repair, which finds its rows
 through them, and an ANALYZE. Every other restore, and every restore outside an
-initial sync, happens when the indexes are enabled. The ranges cover every post id
-once, and a finalization interrupted among them redoes the whole recompute on restart.
+initial sync, happens when the indexes are enabled. prepare_posts_children, which
+reads only hive_posts, runs once, beside the vacuums and the hive_votes ordering before
+the fills. The ranges cover every post id once, and a finalization interrupted among
+them redoes the whole recompute on restart.
 """
 
 import re
+import threading
+import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from typing import Any
@@ -34,8 +38,13 @@ _MARKER = "completion marker"
 
 
 @contextmanager
-def _db_state(initial_sync: bool, max_post_id: int = 0) -> Iterator[list[str]]:
-    """Run DbState against a recording connection whose hive_posts ends at `max_post_id`; yield its SQL, in order."""
+def _db_state(
+    initial_sync: bool, max_post_id: int = 0, batches: list[tuple[str, list[str]]] | None = None
+) -> Iterator[list[str]]:
+    """Run DbState against a recording connection whose hive_posts ends at `max_post_id`; yield its SQL, in order.
+
+    `batches`, when given, gets each process_tasks_in_threads call's info and task descriptions.
+    """
     statements: list[str] = []
     db = MagicMock()
     db.query_all.return_value = []
@@ -54,6 +63,8 @@ def _db_state(initial_sync: bool, max_post_id: int = 0) -> Iterator[list[str]]:
     def run_tasks(
         info: str, methods: Sequence[tuple[str, Callable[..., None], list[Any]]], max_workers: int | None = None
     ) -> None:
+        if batches is not None:
+            batches.append((info, [description for description, _method, _args in methods]))
         for description, method, args in methods:
             if description.startswith('VACUUM ') or description in (
                 'hive_feed_cache',
@@ -81,6 +92,7 @@ def _db_state(initial_sync: bool, max_post_id: int = 0) -> Iterator[list[str]]:
             _indexes_were_disabled=True,
             _deferred_index_tables=[],
             _votes_order_deferred=False,
+            _posts_children_prepared=False,
             _reputation_rescore_pending=staticmethod(lambda *a: False),
             _reputation_rescore_due=staticmethod(lambda *a: True),
             _finish_reputation_notification_scores=staticmethod(lambda *a: None),
@@ -126,6 +138,19 @@ def test_initial_sync_restores_hive_posts_indexes_after_the_recompute() -> None:
     assert _position(statements, _MUTED_PARENTS) < restore
     assert not any(_COMPACT in sql for sql in statements)
     assert restore < _position(statements, _ANALYZE) < _position(statements, 'update_hive_posts_root_id')
+
+
+def test_initial_sync_prepares_the_posts_children_once_beside_the_vacuums_and_the_ordering() -> None:
+    batches: list[tuple[str, list[str]]] = []
+    with _db_state(initial_sync=True, batches=batches) as statements:
+        DbState.ensure_indexes_are_enabled(defer_to_finalization=True)
+        assert DbState.ensure_finalize_massive_sync(10**8, 1) is True
+
+    [(info, vacuum_round)] = [(info, tasks) for info, tasks in batches if 'prepare_posts_children' in tasks]
+    assert info == 'Requesting vacuum on hivemind tables'
+    assert vacuum_round[:2] == ['prepare_posts_children', 'order hive_votes'], 'they do not start first'
+    assert sum(_PREPARE in sql for sql in statements) == 1
+    assert _position(statements, _PREPARE) < min(i for i, sql in enumerate(statements) if _RANGE in sql)
 
 
 def test_indexes_restored_at_once_outside_an_initial_sync() -> None:
@@ -237,3 +262,60 @@ def test_finalization_exited_among_the_recompute_ranges_reruns_it_whole_and_comm
     assert _MARKER not in first
     assert restarted == uninterrupted
     assert (first + restarted).count(_MARKER) == 1
+
+
+def _registered_index_builds(workers: int, registered: dict[str, str]) -> tuple[list[str], int]:
+    """Restore hive_posts' deferred indexes with `registered` (name: command) missing; its SQL and peak builds at once."""
+    statements: list[str] = []
+    running = 0
+    peak = 0
+    lock = threading.Lock()
+    db = MagicMock()
+    db.clone.return_value = db
+    db.query_all.side_effect = lambda sql, **kwargs: (
+        [MagicMock(_mapping={'name': name, 'command': command}) for name, command in registered.items()]
+        if 'hafd.indexes_constraints' in sql and kwargs['table'] == 'hivemind_app.hive_posts'
+        else []
+    )
+
+    def query_no_return(sql: str, **kwargs: Any) -> None:
+        nonlocal running, peak
+        with lock:
+            statements.append(sql)
+            if sql not in registered.values():
+                return
+            running += 1
+            peak = max(peak, running)
+        time.sleep(0.05)
+        with lock:
+            running -= 1
+
+    db.query_no_return.side_effect = query_no_return
+    with (
+        patch.object(DbState, 'db', staticmethod(lambda: db)),
+        patch.multiple(DbState, finalization_workers=workers, _deferred_index_tables=['hive_posts']),
+    ):
+        DbState._restore_deferred_table_indexes()
+    return statements, peak
+
+
+@pytest.mark.parametrize(('workers', 'shared'), [(2, False), (4, True)])
+def test_hive_posts_deferred_indexes_are_built_on_several_connections_before_hafs_restore(
+    workers: int, shared: bool
+) -> None:
+    registered = {f'hive_posts_idx_{i}': f'CREATE INDEX IF NOT EXISTS hive_posts_idx_{i} ON x ({i})' for i in range(6)}
+    statements, peak = _registered_index_builds(workers, registered)
+
+    assert peak == workers
+    restore = _position(statements, _RESTORE_HIVE_POSTS)
+    assert all(_position(statements, command) < restore for command in registered.values())
+    assert statements.count('SET synchronize_seqscans = on') == len(registered)
+    sharing = [sql for sql in statements if ':sessions / :builds' in sql]
+    assert len(sharing) == (len(registered) if shared else 0)
+
+
+def test_hive_posts_restore_with_every_index_present_builds_nothing() -> None:
+    statements, peak = _registered_index_builds(4, {})
+
+    assert peak == 0
+    assert statements == [_RESTORE_HIVE_POSTS]
