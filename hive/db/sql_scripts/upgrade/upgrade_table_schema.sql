@@ -172,6 +172,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS hive_post_tags_tag_id_post_id_idx
 ALTER TABLE hivemind_app.hive_state ADD COLUMN IF NOT EXISTS hivemind_git_rev TEXT NOT NULL DEFAULT '';
 ALTER TABLE hivemind_app.hive_state ADD COLUMN IF NOT EXISTS hivemind_git_date TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT  NOW();
 ALTER TABLE hivemind_app.hive_state ADD COLUMN IF NOT EXISTS hivemind_version TEXT NOT NULL DEFAULT '';
+-- An initial sync's finalization leaves hive_posts' VACUUM FULL to live sync, which clears this once it ran.
+ALTER TABLE hivemind_app.hive_state ADD COLUMN IF NOT EXISTS hive_posts_compaction_owed BOOLEAN NOT NULL DEFAULT false;
 
 -- Crash recovery: high-water mark for payout idempotency
 ALTER TABLE hivemind_app.hive_posts ADD COLUMN IF NOT EXISTS last_payout_block INTEGER NOT NULL DEFAULT 0;

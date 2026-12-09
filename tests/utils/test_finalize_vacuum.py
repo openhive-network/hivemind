@@ -1,10 +1,10 @@
 """Guard the vacuums of initial-sync finalization.
 
-Only hive_posts is rewritten with VACUUM FULL, once, after the recompute and the
-muted-parent propagation and before its index restore; no plain vacuum is followed
-by a second vacuum of the same table; every table's last vacuum of the sync freezes
-it (VACUUM FULL freezes what it rewrites); and each vacuum of the round after the
-fills logs its start and its end.
+No table is rewritten with VACUUM FULL: hive_posts' compaction is left to live
+sync, once no snapshot older than the recompute's writes is open (HAF's index
+builds hold one for as long as finalization runs); no plain vacuum is followed by
+a second vacuum of the same table; every other table's last vacuum of the sync
+freezes it; and each vacuum of the round after the fills logs its start and its end.
 """
 
 import logging
@@ -46,8 +46,6 @@ def _initial_finalization() -> list[tuple[str, ...]]:
     connection = db.clone.return_value
     connection.clone.return_value = connection
     connection.query_no_return_autocommit.side_effect = record_vacuum
-    # No snapshot older than the recompute's writes is open, so hive_posts is compacted.
-    connection.query_all_raw.return_value = []
 
     def record(name: str) -> staticmethod[..., None]:
         return staticmethod(lambda *a, **kw: events.append((name,)))
@@ -84,16 +82,11 @@ def _vacuums(events: list[tuple[str, ...]]) -> list[tuple[str, str]]:
     return [(event[1], event[2]) for event in events if event[0] == 'vacuum']
 
 
-def test_only_hive_posts_is_rewritten_once() -> None:
-    vacuums = _vacuums(_initial_finalization())
-    assert [table for options, table in vacuums if 'FULL' in options] == ['hivemind_app.hive_posts']
-
-
-def test_hive_posts_is_compacted_after_its_last_large_write_and_before_its_index_restore() -> None:
+def test_no_table_is_rewritten_and_hive_posts_indexes_follow_its_last_large_write() -> None:
     events = _initial_finalization()
-    compaction = events.index(('vacuum', 'FULL, VERBOSE', 'hivemind_app.hive_posts'))
-    assert events.index(('recompute',)) < events.index(('muted_parents',)) < compaction
-    assert compaction < events.index(('restore_hive_posts',)) < events.index(('root_id',))
+    assert [table for options, table in _vacuums(events) if 'FULL' in options] == []
+    assert events.index(('recompute',)) < events.index(('muted_parents',)) < events.index(('restore_hive_posts',))
+    assert events.index(('restore_hive_posts',)) < events.index(('root_id',)) < events.index(('marker',))
 
 
 def test_vacuums_of_each_table() -> None:
@@ -108,9 +101,9 @@ def test_vacuums_of_each_table() -> None:
     # Written by finalization: plain before it, frozen after it.
     for table in ('hive_feed_cache', 'hive_notification_cache'):
         assert by_table[f'hivemind_app.{table}'] == ['VERBOSE, ANALYZE', 'FREEZE, VERBOSE, ANALYZE']
-    # hive_posts is compacted before its index restore instead, which freezes its rows;
-    # no vacuum of it follows (the VisibilityWatch sets its map beside live sync).
-    assert by_table['hivemind_app.hive_posts'] == ['VERBOSE, ANALYZE', 'FULL, VERBOSE']
+    # hive_posts is compacted in live sync instead, which freezes its rows; no vacuum
+    # of it follows (the VisibilityWatch sets its map beside live sync).
+    assert by_table['hivemind_app.hive_posts'] == ['VERBOSE, ANALYZE']
     assert events.index(('marker',)) < events.index(
         ('vacuum', 'FREEZE, VERBOSE, ANALYZE', 'hivemind_app.hive_feed_cache')
     )

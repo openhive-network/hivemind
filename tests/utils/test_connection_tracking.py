@@ -135,4 +135,7 @@ def test_live_switch_sweep_spares_a_running_visibility_watch_but_startup_termina
     with patch.object(DbState, '_visibility_watch', MagicMock()):
         _sync_with_db(db)._terminate_stale_connections()
     live_sweep = db.query_all.call_args.args[0]
-    assert "application_name NOT IN ('hivemind_visibility_vacuum', 'hivemind_visibility_check')" in live_sweep
+    assert (
+        "application_name NOT IN ('hivemind_visibility_vacuum', 'hivemind_visibility_check', "
+        "'hivemind_compact_hive_posts', 'hivemind_compaction_check')"
+    ) in live_sweep

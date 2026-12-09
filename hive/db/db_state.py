@@ -18,7 +18,6 @@ from hive.conf import (
     APP_NAME,
     CATCH_UP_FK_DROP_BLOCKS,
     HIVE_POSTS_COMPACTION_HORIZON_POLL_SECONDS,
-    HIVE_POSTS_COMPACTION_HORIZON_WAIT_SECONDS,
     MASSIVE_SYNC_BATCH_BLOCKS,
     MASSIVE_WITHOUT_INDEXES_THRESHOLD_BLOCKS,
     REPTRACKER_SCHEMA_NAME,
@@ -60,6 +59,11 @@ _RUN_UPGRADE = (
     "run `hive upgrade_schema` (the docker image's `setup --upgrade-schema`), or `hive build_schema` (`setup`), "
     "which applies a pending table upgrade, before starting sync"
 )
+
+
+def _sleep(seconds: float) -> bool:
+    sleep(seconds)
+    return True
 
 
 _SEARCH_REMEDY = (
@@ -133,13 +137,25 @@ class DbState:
     # The MASSIVE_WITHOUT_INDEXES batch the context's stages keep once an initial sync's
     # finalization gives them back the catch-up's; set from --massive-sync-batch-blocks.
     massive_sync_batch_blocks = MASSIVE_SYNC_BATCH_BLOCKS
-    # Seconds hive_posts' compaction waits for an older snapshot to end; set from --compaction-horizon-wait.
-    compaction_horizon_wait = HIVE_POSTS_COMPACTION_HORIZON_WAIT_SECONDS
+    # Seconds hive_posts' post-live compaction waits for an older snapshot to end, None for no limit; set
+    # from --compaction-horizon-wait.
+    compaction_horizon_wait: int | None = None
+    # Whether live sync compacts hive_posts when an initial sync's finalization left it owed; set from
+    # --post-live-compaction.
+    post_live_compaction = True
     # A MASSIVE_WITH_INDEXES catch-up nearer HAF's head keeps the foreign keys; set from --catch-up-fk-drop-blocks.
     catch_up_fk_drop_blocks = CATCH_UP_FK_DROP_BLOCKS
     _VACUUM_CONNECT_ATTEMPTS = 5
     _VACUUM_CONNECT_BACKOFF_SECONDS = 2.0
     _VISIBILITY_VACUUM_NAME = "visibility_vacuum"
+    _COMPACTION_NAME = "compact_hive_posts"
+    _COMPACTION_CHECK_NAME = "compaction_check"
+    # The compaction's VACUUM FULL waits at most this long for its ACCESS EXCLUSIVE lock per attempt, then
+    # backs off and tries again (_under_lock_timeout): while its request is pending, every reader of
+    # hive_posts, live blocks and the API's included, queues behind it.
+    _COMPACTION_LOCK_TIMEOUT = '5s'
+    # A compaction waiting for an older snapshot logs that it still waits every this many checks.
+    _COMPACTION_WAIT_LOG_EVERY_CHECKS = 20
     # A pending reputation notification rescore logs its wait every this many live ranges.
     _REPTRACKER_LOG_EVERY_CHECKS = 100
     _rescore_wait_checks = 0
@@ -248,7 +264,7 @@ class DbState:
     _MAX_POST_ID = 2**31 - 1
 
     # Tables finalization (_finish_all_tables) writes; frozen by the vacuum after it, hive_posts
-    # by its compaction before its index restore (_compact_hive_posts).
+    # by its compaction in live sync (compact_hive_posts_if_owed).
     _FINALIZATION_WRITTEN_TABLES = [
         'hive_posts',
         'hive_feed_cache',
@@ -1100,22 +1116,39 @@ SELECT set_config('maintenance_work_mem',
 
     @classmethod
     def _fk_ddl(cls, sql: str, description: str) -> float:
-        """Run an FK drop or restore, waiting at most _FK_LOCK_TIMEOUT for its locks per attempt; return the seconds it waited.
+        """Run an FK drop or restore under _FK_LOCK_TIMEOUT (_under_lock_timeout); return the seconds it waited.
 
-        Retried after a growing backoff for as long as it times out, so the readers queued behind its
-        lock request run between attempts. The statement changes only the catalog: its time is the
-        time it waits for its table locks.
+        The statement changes only the catalog: its time is the time it waits for its table locks.
         """
         db = cls.db()
+        return cls._under_lock_timeout(
+            db, lambda: cls._retry_ddl(lambda: db.query_no_return(sql), description), description, cls._FK_LOCK_TIMEOUT
+        )
+
+    @classmethod
+    def _under_lock_timeout(
+        cls,
+        db: Db,
+        statement: Callable[[], None],
+        description: str,
+        lock_timeout: str,
+        pause: Callable[[float], bool] = _sleep,
+    ) -> float:
+        """Run `statement` on `db`, waiting at most `lock_timeout` for its locks per attempt; return the seconds it ran.
+
+        Retried after a growing backoff (at most _FK_LOCK_BACKOFF_MAX_SECONDS) for as long as it times
+        out, so the readers queued behind its lock request run between attempts. `pause` sleeps the
+        backoff; when it returns False, the last LockNotAvailable is raised.
+        """
         waited = 0.0
         attempt = 0
         while True:
             attempt += 1
             start = perf_counter()
             try:
-                db.query_no_return(f"SET lock_timeout = '{cls._FK_LOCK_TIMEOUT}'")
+                db.query_no_return(f"SET lock_timeout = '{lock_timeout}'")
                 try:
-                    cls._retry_ddl(lambda: db.query_no_return(sql), description)
+                    statement()
                 finally:
                     db.query_no_return("RESET lock_timeout")
                 return waited + perf_counter() - start
@@ -1125,12 +1158,13 @@ SELECT set_config('maintenance_work_mem',
                 log.warning(
                     "%s found its table locks held for %s (attempt %d, %.1f s waited); retrying in %.0f s",
                     description,
-                    cls._FK_LOCK_TIMEOUT,
+                    lock_timeout,
                     attempt,
                     waited,
                     backoff,
                 )
-                sleep(backoff)
+                if not pause(backoff):
+                    raise
 
     @classmethod
     def are_indexes_enabled(cls) -> bool:
@@ -1240,15 +1274,15 @@ SELECT set_config('maintenance_work_mem',
 
         The muted-parent propagation follows the recompute, whose first step collects
         the posts it marks, and finds them by the primary key. On an initial sync
-        hive_posts is then compacted (_compact_hive_posts) and the indexes it
-        deferred are restored, before the root_id repair, which finds its rows
-        through them. The compaction first waits for `long_snapshots`, the tasks
-        started before the recompute committed that hold a snapshot for long (index
-        builds): until they end, the row versions the recompute replaced stay visible
-        to them, so the compaction would keep them all and the restore would index
-        them (#486). A task's failure is left to whoever runs it. Another HAF app's
-        snapshot keeps them just the same; the compaction waits for those a bounded
-        time, else it is skipped (_compact_hive_posts).
+        the indexes hive_posts deferred are then restored, before the root_id repair,
+        which finds its rows through them. The restore first waits for
+        `long_snapshots`, the tasks started before the recompute committed that hold
+        a snapshot for long (index builds): until they end, the row versions the
+        recompute replaced stay visible to them, so the restore would index them
+        (#486). A task's failure is left to whoever runs it. Another HAF app's
+        snapshot keeps them just the same, HAF's own index builds for as long as
+        finalization runs, so hive_posts is compacted once live sync runs, when no
+        such snapshot is left (compact_hive_posts_if_owed).
         """
         with AutoDbDisposer(db, "finish_hive_posts") as db_mgr:
             # UPDATE: vote aggregates and `children`, in one pass.
@@ -1263,18 +1297,14 @@ SELECT set_config('maintenance_work_mem',
             if massive_sync_preconditions:
                 cls._recalculate_all_posts_votes_and_children(db_mgr.db)
                 cls._finish_muted_parents(db)
-                recompute_written = horizon_target(db_mgr.db)
 
             time_start = perf_counter()
             wait(long_snapshots)
             if long_snapshots:
                 log.info(
-                    "[MASSIVE] hive_posts' compaction and index restore waited %.4fs "
-                    "for the index builds started before the recompute",
+                    "[MASSIVE] hive_posts' index restore waited %.4fs for the index builds started before the recompute",
                     perf_counter() - time_start,
                 )
-            if massive_sync_preconditions:
-                cls._compact_hive_posts(db_mgr.db, recompute_written)
             cls._restore_deferred_table_indexes()
             if massive_sync_preconditions:
                 # The statistics of the restored expression indexes, which only ANALYZE collects.
@@ -1298,53 +1328,78 @@ SELECT set_config('maintenance_work_mem',
             log.info("[MASSIVE] update_hive_posts_root_id executed in %.4fs", perf_counter() - time_start)
 
     @classmethod
-    def _compact_hive_posts(cls, db: Db, recompute_written: str) -> None:
-        """VACUUM FULL hive_posts, after the recompute and the muted-parent propagation and before its index restore.
+    def compact_hive_posts_if_owed(cls, pause: Callable[[float], bool] = _sleep) -> None:
+        """VACUUM FULL hive_posts when an initial sync's finalization left it owed, once no older snapshot is open.
 
-        The recompute rewrites most of hive_posts. Compacted before the restore, the
-        rewrite rebuilds only the indexes massive sync keeps, and the restore reads
-        the compacted heap; after it, the rewrite would rebuild every index the
-        restore had just built. What finalization writes to hive_posts after this,
-        the root_id repair of root posts written with root_id = 0, is a few rows at
-        most. The rewrite freezes every row older than the xmin horizon (PostgreSQL
-        rewrites with the aggressive cutoffs FREEZE sets), but leaves the visibility
-        map empty: the VisibilityWatch live sync starts sets it.
-        It holds ACCESS EXCLUSIVE on hive_posts, so the Part 0 tasks reading it wait.
+        The recompute rewrites most of hive_posts; the row versions it replaced take
+        about a third of the table until a VACUUM FULL. That keeps every one a
+        snapshot older than the recompute's writes can still see, which other HAF
+        apps hold for hours, HAF's own index builds for as long as finalization runs
+        beside them. So it runs in live sync, on connections of its own, after
+        waiting for such snapshots (_compaction_horizon_holder): any snapshot older
+        than its start is one. It takes ACCESS EXCLUSIVE on hive_posts, which stops
+        live blocks and API reads of it for its minutes, under
+        _COMPACTION_LOCK_TIMEOUT per attempt so its request does not queue the
+        other readers behind it for long. The rewrite freezes every row older
+        than the xmin horizon, but leaves the visibility map empty, for the
+        VisibilityWatch to set.
 
-        It keeps every row version the recompute replaced that a snapshot older than
-        `recompute_written` (a horizon_target taken once the recompute's writes
-        committed) can still see, which another HAF app may hold for hours. So it
-        first waits for such snapshots (_compaction_horizon_holder); when one is still
-        open, it is skipped: the indexes are restored on the uncompacted table and
-        the dead rows left to the vacuums of live sync. A FULL after the restore
-        would rebuild every index the restore had just built.
+        hive_state.hive_posts_compaction_owed records the debt, set with
+        finalization's completion marker and cleared once the VACUUM FULL commits,
+        so a later start compacts what an earlier one did not: when
+        --post-live-compaction is off, the wait outlasts --compaction-horizon-wait
+        or `pause` returns False (the sync stops), or the VACUUM FULL fails.
         """
+        with AutoDbDisposer(cls.db(), cls._COMPACTION_CHECK_NAME) as checker:
+            if not checker.db.query_one(f"SELECT hive_posts_compaction_owed FROM {SCHEMA_NAME}.hive_state"):
+                return
+            if not cls.post_live_compaction:
+                log.warning(
+                    "[LIVE] hive_posts compaction is owed but off (--post-live-compaction=false); "
+                    "a start with it on runs it"
+                )
+                return
+            holder = cls._compaction_horizon_holder(checker.db, horizon_target(checker.db), pause)
+            if holder is not None:
+                log.warning(
+                    "[LIVE] hive_posts compaction not run: %s has held a snapshot since %s; it stays owed to the next start",
+                    holder.who,
+                    holder.xact_start or "an unknown time",
+                )
+                return
+            if cls._compact_hive_posts(pause):
+                checker.db.query_no_return(f"UPDATE {SCHEMA_NAME}.hive_state SET hive_posts_compaction_owed = false")
+
+    @classmethod
+    def _compact_hive_posts(cls, pause: Callable[[float], bool]) -> bool:
+        """VACUUM (FULL, VERBOSE) hive_posts under _COMPACTION_LOCK_TIMEOUT; whether it ran. Logs its counts."""
         table = f"{SCHEMA_NAME}.hive_posts"
-        holder = cls._compaction_horizon_holder(db, recompute_written)
-        if holder is not None:
-            dead = db.query_one(f"SELECT pg_stat_get_dead_tuples('{table}'::regclass)")
-            log.warning(
-                "[MASSIVE] Skipping hive_posts compaction: %s has held a snapshot since %s; "
-                "%s dead row versions stay for vacuum",
-                holder.who,
-                holder.xact_start or "an unknown time",
-                dead,
-            )
-            return
-        pages_sql = f"SELECT pg_relation_size('{table}') / current_setting('block_size')::BIGINT"
-        pages_before = db.query_one(pages_sql)
-        log.info("[MASSIVE] Compacting %s (VACUUM FULL): started", table)
-        time_start = perf_counter()
-        disposer = cls._vacuum_connection(db, "compact_hive_posts", f"VACUUM (FULL, VERBOSE) {table}")
+        sql = f"VACUUM (FULL, VERBOSE) {table}"
+        disposer = cls._vacuum_connection(cls.db(), cls._COMPACTION_NAME, sql)
         if disposer is None:
-            return
+            return False
+        pages_sql = f"SELECT pg_relation_size('{table}') / current_setting('block_size')::BIGINT"
         with disposer as db_mgr, db_mgr.db.capturing_notices() as notices:
-            db_mgr.db.query_no_return_autocommit(f"VACUUM (FULL, VERBOSE) {table}")
+            pages_before = db_mgr.db.query_one(pages_sql)
+            log.info("[LIVE] Compacting %s (VACUUM FULL): started", table)
+            time_start = perf_counter()
+            try:
+                cls._under_lock_timeout(
+                    db_mgr.db,
+                    lambda: db_mgr.db.query_no_return_autocommit(sql),
+                    f"Compacting {table}",
+                    cls._COMPACTION_LOCK_TIMEOUT,
+                    pause,
+                )
+            except psycopg2.errors.LockNotAvailable:
+                log.warning("[LIVE] Compacting %s stopped while waiting for its lock; it stays owed", table)
+                return False
+            pages_after = db_mgr.db.query_one(pages_sql)
         report = '\n'.join(notices)
         found = cls._COMPACTION_FOUND.search(report)
         kept = cls._COMPACTION_KEPT.search(report)
         log.info(
-            "[MASSIVE] Compacted %s (VACUUM FULL) in %.4fs: %s removable and %s nonremovable row versions, "
+            "[LIVE] Compacted %s (VACUUM FULL) in %.4fs: %s removable and %s nonremovable row versions, "
             "%s of them dead but not removable yet; %s pages before, %s after",
             table,
             perf_counter() - time_start,
@@ -1352,47 +1407,53 @@ SELECT set_config('maintenance_work_mem',
             found[2] if found else "?",
             kept[1] if kept else "?",
             pages_before,
-            db.query_one(pages_sql),
+            pages_after,
         )
+        return True
 
     @classmethod
-    def _compaction_horizon_holder(cls, db: Db, recompute_written: str) -> HorizonHolder | None:
-        """The oldest snapshot older than `recompute_written` still open after the wait; None when none is.
+    def _compaction_horizon_holder(cls, db: Db, target: str, pause: Callable[[float], bool]) -> HorizonHolder | None:
+        """The oldest snapshot older than `target` still open after the wait; None when none is.
 
-        Waits up to compaction_horizon_wait seconds, checking every
-        HIVE_POSTS_COMPACTION_HORIZON_POLL_SECONDS. Nothing of hivemind's own is left
-        out but the connection that checks: the index builds whose snapshots were
-        older (`long_snapshots` of _finish_hive_posts) have ended by now, and a
-        finalization task still holding one keeps the replaced rows like any other.
+        Waits up to compaction_horizon_wait seconds (None: until none is open),
+        checking every HIVE_POSTS_COMPACTION_HORIZON_POLL_SECONDS, and less when
+        `pause` returns False. The sync's root connection is left out: it holds
+        only the snapshot of the live block it is processing.
         """
-        own = f'hivemind_{db.name}'
-        holders = horizon_holders(db, recompute_written, own)
+        own = f'hivemind_{cls.db().name}'
+        limit = cls.compaction_horizon_wait
+        holders = horizon_holders(db, target, own)
         if not holders:
-            log.info("[MASSIVE] hive_posts compaction: no snapshot older than the recompute's writes is open")
+            log.info("[LIVE] hive_posts compaction: no snapshot older than its start is open")
             return None
         oldest = holders[0]
         log.info(
-            "[MASSIVE] hive_posts compaction waits up to %ds for %d snapshot(s) older than the recompute's writes, "
-            "the oldest %s",
-            cls.compaction_horizon_wait,
+            "[LIVE] hive_posts compaction waits %s for %d snapshot(s) older than its start, the oldest %s",
+            "without a limit" if limit is None else f"up to {limit}s",
             len(holders),
             oldest,
         )
         waited = 0
-        while waited < cls.compaction_horizon_wait:
-            step = min(HIVE_POSTS_COMPACTION_HORIZON_POLL_SECONDS, cls.compaction_horizon_wait - waited)
-            sleep(step)
+        checks = 0
+        while limit is None or waited < limit:
+            step = (
+                HIVE_POSTS_COMPACTION_HORIZON_POLL_SECONDS
+                if limit is None
+                else min(HIVE_POSTS_COMPACTION_HORIZON_POLL_SECONDS, limit - waited)
+            )
+            if not pause(step):
+                return oldest
             waited += step
-            holders = horizon_holders(db, recompute_written, own)
+            checks += 1
+            holders = horizon_holders(db, target, own)
             if not holders:
-                log.info(
-                    "[MASSIVE] hive_posts compaction waited %ds for the snapshots older than the recompute's writes",
-                    waited,
-                )
+                log.info("[LIVE] hive_posts compaction waited %ds for the snapshots older than its start", waited)
                 return None
             if holders[0].holder != oldest.holder:
                 oldest = holders[0]
-                log.info("[MASSIVE] hive_posts compaction waits for %s", oldest)
+                log.info("[LIVE] hive_posts compaction waits for %s", oldest)
+            elif checks % cls._COMPACTION_WAIT_LOG_EVERY_CHECKS == 0:
+                log.info("[LIVE] hive_posts compaction has waited %ds, still for %s", waited, oldest)
         return oldest
 
     @classmethod
@@ -1508,6 +1569,8 @@ SELECT set_config('maintenance_work_mem',
         - the context's catch-up stages (MASSIVE_WITH_INDEXES near the head), which
           replace an initial sync's once the sync is no longer initial: a later
           lag of more than 101 blocks must not drop the indexes.
+        - after an initial sync's recompute, the hive_posts compaction it leaves owed
+          to live sync (compact_hive_posts_if_owed).
         - update_last_completed_block itself.
         """
         with AutoDbDisposer(db, "finalize_completion_marker") as db_mgr:
@@ -1530,6 +1593,8 @@ SELECT set_config('maintenance_work_mem',
                     raise RuntimeError(f"Finalization failed: {broken} root posts have root_id = 0")
 
                 set_synchronization_stages(db_mgr.db, cls.massive_sync_batch_blocks, initial_sync=False)
+                if massive_sync_preconditions:
+                    db_mgr.db.query_no_return(f"UPDATE {SCHEMA_NAME}.hive_state SET hive_posts_compaction_owed = true")
                 db_mgr.db.query_no_return(
                     f"SELECT {SCHEMA_NAME}.update_last_completed_block({current_imported_block});"
                 )
@@ -2126,10 +2191,17 @@ SELECT set_config('maintenance_work_mem',
 
     @classmethod
     def start_visibility_watch(cls) -> None:
-        """Start, once per process, the background VisibilityWatch that vacuums the large tables until all-visible."""
+        """Start, once per process, the background VisibilityWatch that vacuums the large tables until all-visible.
+
+        It first compacts hive_posts when that is owed (compact_hive_posts_if_owed):
+        its vacuum of hive_posts would otherwise scan the row versions the
+        compaction removes, and hold a lock the compaction waits for.
+        """
         if cls._visibility_watch is not None:
             return
-        cls._visibility_watch = VisibilityWatch(cls.db(), cls._vacuum_for_visibility)
+        cls._visibility_watch = VisibilityWatch(
+            cls.db(), cls._vacuum_for_visibility, before_rounds=cls.compact_hive_posts_if_owed
+        )
         cls._visibility_watch.start()
 
     @classmethod
@@ -2141,11 +2213,12 @@ SELECT set_config('maintenance_work_mem',
         """
         if cls._visibility_watch is None:
             return ()
-        return (f'hivemind_{cls._VISIBILITY_VACUUM_NAME}', f'hivemind_{CHECK_CONNECTION_NAME}')
+        names = (cls._VISIBILITY_VACUUM_NAME, CHECK_CONNECTION_NAME, cls._COMPACTION_NAME, cls._COMPACTION_CHECK_NAME)
+        return tuple(f'hivemind_{name}' for name in names)
 
     @classmethod
     def stop_visibility_watch(cls, timeout: float = 30.0) -> None:
-        """Stop the visibility watch, cancelling its running vacuums, and wait up to `timeout` seconds for it."""
+        """Stop the visibility watch, cancelling its running vacuums (a compaction's too), and wait up to `timeout` seconds."""
         watch = cls._visibility_watch
         if watch is None or not watch.is_alive():
             return
@@ -2153,7 +2226,8 @@ SELECT set_config('maintenance_work_mem',
         try:
             cls.db().query_no_return(
                 "SELECT pg_cancel_backend(pid) FROM pg_stat_activity "
-                f"WHERE application_name = 'hivemind_{cls._VISIBILITY_VACUUM_NAME}' AND usename = current_user"
+                "WHERE application_name IN "
+                f"('hivemind_{cls._VISIBILITY_VACUUM_NAME}', 'hivemind_{cls._COMPACTION_NAME}') AND usename = current_user"
             )
         except psycopg2.Error as exc:
             # Its vacuums then end with their connections, at the latest when the
@@ -2247,12 +2321,12 @@ WHERE table_schema = '{SCHEMA_NAME}' AND table_type = 'BASE TABLE'
                     return True
 
             if is_initial_massive:
-                # hive_posts was compacted, which froze its rows, before its index
-                # restore (_compact_hive_posts), or the compaction was skipped behind a
-                # snapshot a vacuum now would not get past either; its visibility map
-                # is set by the VisibilityWatch live sync starts, beside live sync,
-                # rather than by one more serial pass over the whole table (8.8 M pages
-                # on mainnet) before it.
+                # hive_posts is compacted, which freezes its rows, in live sync
+                # (compact_hive_posts_if_owed), once no snapshot keeps the row versions
+                # the recompute replaced; a vacuum now would not get past those either.
+                # Its visibility map is set by the VisibilityWatch live sync starts,
+                # beside live sync, rather than by one more serial pass over the whole
+                # table (8.8 M pages on mainnet) before it.
                 hive_posts = f"{SCHEMA_NAME}.hive_posts"
                 cls.vacuum_tables_in_threads(frozen=[t for t in cls._finalization_written_tables() if t != hive_posts])
 

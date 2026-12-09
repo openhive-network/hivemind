@@ -1,32 +1,44 @@
-"""hive_posts' compaction waits a bounded time for snapshots older than the recompute's writes, else it is skipped.
+"""hive_posts' compaction runs in live sync when finalization left it owed, once no older snapshot is open.
 
-pg_stat_activity, pg_replication_slots and pg_prepared_xacts are stubbed: the
-holders query answers with the rows each poll is given.
+Finalization's completion marker records the debt in hive_state; live sync's
+compaction waits for every snapshot older than its start, then runs VACUUM FULL
+under a lock timeout and clears the debt. pg_stat_activity, pg_replication_slots
+and pg_prepared_xacts are stubbed: the holders query answers with the rows each
+check is given, shaped as the hivemind role reads them.
 """
 
 import logging
 import re
 from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import Any, cast
-from unittest.mock import patch
+from typing import Any
+from unittest.mock import MagicMock, patch
 
+import psycopg2.errors
 import pytest
 
-from hive.db.adapter import Db
 from hive.db.db_state import DbState
 
 TABLE = 'hivemind_app.hive_posts'
-RECOMPUTE_WRITTEN = '123456789'
-HAFBE = (
-    'pid 4242 (block_explorer_block_processing, active)',
-    5_000_000,
-    '00:20:00',
-    'hafbe_owner',
-    '2026-12-08 10:50:45+00',
-    "CALL hafbe_app.process_blocks('(112342389,112342389)')",
+TARGET = '123456789'
+CLEAR = 'UPDATE hivemind_app.hive_state SET hive_posts_compaction_owed = false'
+# HAF's index restore as the hivemind role (no pg_read_all_stats) sees it: no backend_type, state or start.
+HIVED_INDEX = (
+    'backend',
+    '255121',
+    'hived_index',
+    None,
+    True,
+    False,
+    None,
+    134_917,
+    None,
+    'haf_admin',
+    None,
+    '<insufficient privilege>',
 )
-SLOT = ('replication slot standby', 4_000_000, None, None, None, None)
+# The sync's own root connection, which runs the live blocks.
+ROOT = ('backend', '7', 'hivemind_root', 'client backend', True, True, 'active', 40, '00:00:01', 'hivemind', None, '')
 
 VERBOSE = (
     'INFO:  vacuuming "hivemind_app.hive_posts"\n'
@@ -36,34 +48,38 @@ VERBOSE = (
 
 
 class _Database:
-    """The compaction's connection: `polls` are the holder rows of each check, in turn; `events` its steps."""
+    """Every connection of the compaction; `polls` are the holder rows of each check, in turn; `events` its steps."""
 
-    def __init__(self, polls: list[list[tuple[Any, ...]]]) -> None:
-        self.name = 'finish_hive_posts'
+    def __init__(self, polls: list[list[tuple[Any, ...]]], owed: bool = True, vacuum_errors: int = 0) -> None:
+        self.name = 'root'
         self.polls = polls
+        self.owed = owed
+        self.vacuum_errors = vacuum_errors
         self.holder_checks: list[tuple[Any, ...]] = []
         self.events: list[str] = []
         self.pages = iter([8_314_192, 5_680_000])
 
     def clone(self, name: str) -> _Database:
+        assert name in ('compaction_check', 'compact_hive_posts'), name
         return self
 
     def query_all_raw(self, sql: str, params: tuple[Any, ...]) -> list[tuple[Any, ...]]:
         assert 'pg_stat_activity' in sql and 'pg_replication_slots' in sql and 'pg_prepared_xacts' in sql
         self.holder_checks.append(params)
-        return self.polls[min(len(self.holder_checks), len(self.polls)) - 1]
+        return [*self.polls[min(len(self.holder_checks), len(self.polls)) - 1], ROOT]
 
     def query_one(self, sql: str) -> Any:
+        if 'hive_posts_compaction_owed' in sql:
+            return self.owed
         if 'pg_current_snapshot' in sql:
-            self.events.append('mark')
-            return RECOMPUTE_WRITTEN
-        if 'pg_stat_get_dead_tuples' in sql:
-            return 76_375_996
+            return TARGET
         assert 'pg_relation_size' in sql, sql
         return next(self.pages)
 
     def query_no_return(self, sql: str) -> None:
-        self.events.append(sql.split()[0])
+        if sql == CLEAR:
+            self.owed = False
+        self.events.append(sql)
 
     @contextmanager
     def capturing_notices(self) -> Iterator[list[str]]:
@@ -73,31 +89,50 @@ class _Database:
 
     def query_no_return_autocommit(self, sql: str) -> None:
         assert sql == f'VACUUM (FULL, VERBOSE) {TABLE}', sql
+        if self.vacuum_errors:
+            self.vacuum_errors -= 1
+            raise psycopg2.errors.LockNotAvailable('canceling statement due to lock timeout')
         self.events.append('compact')
 
     def close(self) -> None:
         pass
 
 
-def _compact(polls: list[list[tuple[Any, ...]]], wait: int = 600) -> tuple[_Database, list[float]]:
-    db = _Database(polls)
-    slept: list[float] = []
-    with patch.object(DbState, 'compaction_horizon_wait', wait), patch('hive.db.db_state.sleep', slept.append):
-        DbState._compact_hive_posts(cast(Db, db), RECOMPUTE_WRITTEN)
-    return db, slept
+_COMPACTED = ["SET lock_timeout = '5s'", 'compact', 'RESET lock_timeout', CLEAR]
 
 
-def test_no_older_snapshot_compacts_at_once_and_logs_the_outcome(caplog: pytest.LogCaptureFixture) -> None:
+def _compact(db: _Database, wait: int | None = None, enabled: bool = True, running_pauses: int = 10**6) -> list[float]:
+    """Run compact_hive_posts_if_owed on `db`; return its pauses. The sync stops after `running_pauses` of them."""
+    paused: list[float] = []
+
+    def pause(seconds: float) -> bool:
+        paused.append(seconds)
+        return len(paused) <= running_pauses
+
+    with (
+        patch.object(DbState, 'db', staticmethod(lambda: db)),
+        patch.object(DbState, 'compaction_horizon_wait', wait),
+        patch.object(DbState, 'post_live_compaction', enabled),
+    ):
+        DbState.compact_hive_posts_if_owed(pause)
+    return paused
+
+
+def test_no_older_snapshot_compacts_at_once_clears_the_debt_and_logs_the_outcome(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    db = _Database([[]])
     with caplog.at_level(logging.INFO, logger='hive.db.db_state'):
-        db, slept = _compact([[]])
+        paused = _compact(db)
     messages = [record.getMessage() for record in caplog.records]
 
-    assert db.events == ['compact']
-    assert slept == []
-    # Checked against the recompute's mark, leaving out only the checking connection.
-    assert db.holder_checks == [('hivemind_finish_hive_posts', RECOMPUTE_WRITTEN)]
-    assert "[MASSIVE] hive_posts compaction: no snapshot older than the recompute's writes is open" in messages
-    outcome = next(m for m in messages if m.startswith(f'[MASSIVE] Compacted {TABLE} (VACUUM FULL) in '))
+    assert db.events == _COMPACTED
+    assert paused == []
+    assert db.owed is False
+    # Checked against a target taken at its start; the root's live block is not a holder.
+    assert db.holder_checks == [(TARGET,)]
+    assert "[LIVE] hive_posts compaction: no snapshot older than its start is open" in messages
+    outcome = next(m for m in messages if m.startswith(f'[LIVE] Compacted {TABLE} (VACUUM FULL) in '))
     assert re.search(
         r': 75700000 removable and 138000000 nonremovable row versions, 12 of them dead but not removable yet; '
         r'8314192 pages before, 5680000 after$',
@@ -105,80 +140,99 @@ def test_no_older_snapshot_compacts_at_once_and_logs_the_outcome(caplog: pytest.
     ), outcome
 
 
-def test_holder_ending_within_the_wait_lets_the_compaction_run(caplog: pytest.LogCaptureFixture) -> None:
-    with caplog.at_level(logging.INFO, logger='hive.db.db_state'):
-        db, slept = _compact([[HAFBE], [HAFBE], []])
-    messages = [record.getMessage() for record in caplog.records]
-
-    assert db.events == ['compact']
-    assert slept == [15, 15]
-    waiting = next(m for m in messages if m.startswith('[MASSIVE] hive_posts compaction waits up to 600s'))
-    # The holder's role, application_name, xact_start and query are named.
-    for part in HAFBE[0], 'hafbe_owner', '2026-12-08 10:50:45+00', 'hafbe_app.process_blocks':
-        assert part in waiting
-    assert "[MASSIVE] hive_posts compaction waited 30s for the snapshots older than the recompute's writes" in messages
+def test_nothing_owed_runs_nothing() -> None:
+    db = _Database([[HIVED_INDEX]], owed=False)
+    assert _compact(db) == []
+    assert db.events == []
+    assert db.holder_checks == []
 
 
-def test_holder_outlasting_the_wait_skips_the_compaction(caplog: pytest.LogCaptureFixture) -> None:
-    with caplog.at_level(logging.INFO, logger='hive.db.db_state'):
-        db, slept = _compact([[HAFBE]], wait=40)
-    messages = [record.getMessage() for record in caplog.records]
+def test_switched_off_leaves_the_debt(caplog: pytest.LogCaptureFixture) -> None:
+    db = _Database([[]])
+    with caplog.at_level(logging.WARNING, logger='hive.db.db_state'):
+        _compact(db, enabled=False)
 
     assert db.events == []
-    assert slept == [15, 15, 10]
-    assert len(db.holder_checks) == 4
-    assert (
-        f'[MASSIVE] Skipping hive_posts compaction: {HAFBE[0]} of role hafbe_owner has held a snapshot since '
-        '2026-12-08 10:50:45+00; 76375996 dead row versions stay for vacuum'
-    ) in messages
-    assert not any(m.startswith('[MASSIVE] Compacting') for m in messages)
+    assert db.owed is True
+    assert 'owed but off (--post-live-compaction=false)' in caplog.text
 
 
-def test_zero_wait_decides_at_once(caplog: pytest.LogCaptureFixture) -> None:
+def test_hafs_index_restore_holds_the_vacuum_full_until_it_ends(caplog: pytest.LogCaptureFixture) -> None:
+    db = _Database([[HIVED_INDEX]] * 25 + [[]])
     with caplog.at_level(logging.INFO, logger='hive.db.db_state'):
-        db, slept = _compact([[SLOT]], wait=0)
+        paused = _compact(db)
     messages = [record.getMessage() for record in caplog.records]
 
-    assert db.events == []
-    assert slept == []
-    assert len(db.holder_checks) == 1
-    assert (
-        '[MASSIVE] Skipping hive_posts compaction: replication slot standby has held a snapshot since an unknown '
-        'time; 76375996 dead row versions stay for vacuum'
-    ) in messages
+    assert paused == [15] * 25
+    assert db.events == _COMPACTED
+    waiting = next(m for m in messages if m.startswith('[LIVE] hive_posts compaction waits without a limit'))
+    assert 'pid 255121 (hived_index, ?) of role haf_admin: backend_xmin 134917 xids old' in waiting
+    assert '[LIVE] hive_posts compaction has waited 300s, still for pid 255121' in caplog.text
+    assert "[LIVE] hive_posts compaction waited 375s for the snapshots older than its start" in messages
+    assert messages.index("[LIVE] Compacting hivemind_app.hive_posts (VACUUM FULL): started") > messages.index(
+        "[LIVE] hive_posts compaction waited 375s for the snapshots older than its start"
+    )
 
 
-def test_the_wait_follows_the_next_oldest_holder(caplog: pytest.LogCaptureFixture) -> None:
-    with caplog.at_level(logging.INFO, logger='hive.db.db_state'):
-        db, slept = _compact([[HAFBE, SLOT], [SLOT]], wait=30)
-    messages = [record.getMessage() for record in caplog.records]
-
-    assert db.events == []
-    assert slept == [15, 15]
-    assert any(m.startswith('[MASSIVE] hive_posts compaction waits for replication slot standby') for m in messages)
-    assert any(m.startswith('[MASSIVE] Skipping hive_posts compaction: replication slot standby ') for m in messages)
-
-
-@pytest.mark.parametrize(('polls', 'compacted'), [([[]], ['compact']), ([[HAFBE]], [])])
-def test_finish_hive_posts_marks_the_recompute_then_compacts_or_skips_and_restores_either_way(
-    polls: list[list[tuple[Any, ...]]], compacted: list[str]
+@pytest.mark.parametrize(('wait', 'pauses'), [(40, [15, 15, 10]), (0, [])])
+def test_holder_outlasting_the_wait_leaves_the_debt(
+    wait: int, pauses: list[float], caplog: pytest.LogCaptureFixture
 ) -> None:
-    db = _Database(polls)
+    db = _Database([[HIVED_INDEX]])
+    with caplog.at_level(logging.WARNING, logger='hive.db.db_state'):
+        assert _compact(db, wait=wait) == pauses
 
-    def record(name: str) -> staticmethod[..., None]:
-        return staticmethod(lambda *a, **kw: db.events.append(name))
+    assert db.events == []
+    assert db.owed is True
+    assert len(db.holder_checks) == len(pauses) + 1
+    assert (
+        '[LIVE] hive_posts compaction not run: pid 255121 (hived_index, ?) of role haf_admin has held a snapshot '
+        'since an unknown time; it stays owed to the next start'
+    ) in caplog.text
+
+
+def test_a_stopping_sync_ends_the_wait_and_leaves_the_debt() -> None:
+    db = _Database([[HIVED_INDEX]])
+    assert _compact(db, running_pauses=2) == [15, 15, 15]
+    assert db.events == []
+    assert db.owed is True
+
+
+def test_a_vacuum_full_finding_its_lock_held_retries_after_a_backoff(caplog: pytest.LogCaptureFixture) -> None:
+    db = _Database([[]], vacuum_errors=2)
+    with caplog.at_level(logging.WARNING, logger='hive.db.db_state'):
+        paused = _compact(db)
+
+    assert paused == [2.0, 4.0]
+    assert db.events == ["SET lock_timeout = '5s'", 'RESET lock_timeout'] * 2 + _COMPACTED
+    assert db.owed is False
+    assert f'Compacting {TABLE} found its table locks held for 5s (attempt 2' in caplog.text
+
+
+def test_a_sync_stopping_while_the_lock_is_held_leaves_the_debt() -> None:
+    db = _Database([[]], vacuum_errors=1)
+    assert _compact(db, running_pauses=0) == [2.0]
+    assert 'compact' not in db.events
+    assert db.owed is True
+
+
+@pytest.mark.parametrize('initial', [True, False])
+def test_only_an_initial_syncs_completion_marker_leaves_the_compaction_owed(initial: bool) -> None:
+    marker_db = MagicMock()
+    marker_db.query_one.return_value = 0
+    db = MagicMock()
+    db.clone.return_value = marker_db
 
     with (
-        patch.object(DbState, 'compaction_horizon_wait', 0),
-        patch.multiple(
-            DbState,
-            _recalculate_all_posts_votes_and_children=record('recompute'),
-            _finish_muted_parents=record('muted_parents'),
-            _restore_deferred_table_indexes=record('restore'),
-            _execute_query_with_modified_work_mem=record('root_id'),
-        ),
+        patch.multiple(DbState, massive_sync_batch_blocks=2500, _initial_sync=initial),
+        patch('hive.db.db_state.set_synchronization_stages'),
+        patch.object(DbState, '_execute_query_with_modified_work_mem'),
     ):
-        DbState._finish_hive_posts(cast(Db, db), True, 0, 10**8)
+        DbState._finalize_completion_marker(db, initial, 0, 5_000_024)
 
-    assert db.events == ['recompute', 'muted_parents', 'mark', *compacted, 'restore', 'ANALYZE', 'root_id']
-    assert db.holder_checks == [('hivemind_finish_hive_posts', RECOMPUTE_WRITTEN)]
+    statements = [c.args[0] for c in marker_db.method_calls if c[0] in ('query', 'query_no_return')]
+    owed = 'UPDATE hivemind_app.hive_state SET hive_posts_compaction_owed = true'
+    assert (owed in statements) is initial
+    if initial:
+        # In the marker's transaction.
+        assert statements.index('START TRANSACTION') < statements.index(owed) < statements.index('COMMIT')

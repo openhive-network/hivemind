@@ -100,6 +100,7 @@ class SyncHiveDb:
         DbState.vacuum_workers = self._conf.get("vacuum_workers")
         DbState.finalization_workers = self._conf.get("finalization_workers")
         DbState.compaction_horizon_wait = self._conf.get("compaction_horizon_wait")
+        DbState.post_live_compaction = self._conf.get("post_live_compaction")
         DbState.catch_up_fk_drop_blocks = self._conf.get("catch_up_fk_drop_blocks")
         DbState.votes_order_maintenance_work_mem = self._conf.get("votes_order_maintenance_work_mem")
         DbState.massive_sync_batch_blocks = self._massive_batch_blocks
