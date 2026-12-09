@@ -1,7 +1,9 @@
 import importlib.util
 import sys
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 AIDEV = ROOT / '.aidev'
@@ -66,3 +68,57 @@ def test_differences_name_each_differing_column_and_each_post_one_side_lacks() -
         'carol/c/0: only in the direct sync',
         'dave/d/0: only in the catch-up',
     ]
+
+
+class _FakeSync:
+    """A `hive sync` that completes its --test-max-block at once, counting the syncs running together."""
+
+    running = 0
+    peak = 0
+    commands: list[list[str]] = []
+    completed: dict[str, int] = {}
+
+    def __init__(self, args: list[str], **_: object) -> None:
+        _FakeSync.running += 1
+        _FakeSync.peak = max(_FakeSync.peak, _FakeSync.running)
+        _FakeSync.commands.append(args)
+        options = dict(arg.split('=', 1) for arg in args if arg.startswith('--') and '=' in arg)
+        self._url = options['--database-url']
+        self._max_block = int(options['--test-max-block'])
+        self._done = False
+
+    def wait(self) -> int:
+        if not self._done:
+            self._done = True
+            _FakeSync.running -= 1
+            _FakeSync.completed[self._url] = self._max_block
+        return 0
+
+    def poll(self) -> int | None:
+        return 0 if self._done else None
+
+
+def test_the_syncs_run_one_at_a_time_with_bounded_pools(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(_FakeSync, 'commands', [])
+    monkeypatch.setattr(_FakeSync, 'completed', {})
+    monkeypatch.setattr(catchup.subprocess, 'Popen', _FakeSync)
+    monkeypatch.setattr(catchup, '_psql', lambda url, sql: str(_FakeSync.completed[url]))
+    for step in ('_reinstall_hivemind', '_end_analyzed_stage_range', '_check_catch_up_log'):
+        monkeypatch.setattr(catchup, step, lambda *args: None)
+    monkeypatch.setattr(catchup, '_compare', lambda *args: None)
+    reference = SimpleNamespace(url='postgresql://hivemind@fixture/run_reference')
+    catch_up = SimpleNamespace(url='postgresql://hivemind@fixture/run_catch_up')
+
+    catchup._run(str(tmp_path), reference, catch_up)
+
+    assert _FakeSync.peak == 1
+    assert [
+        (next(a for a in args if a.startswith('--database-url=')), next(a for a in args if a.startswith('--test-max')))
+        for args in _FakeSync.commands
+    ] == [
+        (f'--database-url={reference.url}', f'--test-max-block={catchup.CATCH_UP_END}'),
+        (f'--database-url={catch_up.url}', f'--test-max-block={catchup.CATCH_UP_START}'),
+        (f'--database-url={catch_up.url}', f'--test-max-block={catchup.CATCH_UP_END}'),
+    ]
+    for args in _FakeSync.commands:
+        assert set(catchup.SYNC_POOL_FLAGS) <= set(args)

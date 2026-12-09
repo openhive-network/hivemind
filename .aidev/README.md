@@ -353,9 +353,13 @@ catch-up`, reports in `test-results/full-catch-up/`), runs them through
    does, and sets the schema up again from the tree as `hive build_schema` does, its
    `plpython3u` functions as `haf_admin` through `install_admin_script` (a clone admits
    no `haf_admin` session);
-2. it syncs the reference straight to block 3020000 and, beside it, the catch-up to
+2. it syncs the reference straight to block 3020000 and then the catch-up to
    3010000: initial syncs, which `--test-max-block` finalizes, giving the catch-up's
-   context the catch-up stages;
+   context the catch-up stages. The step's syncs run one at a time, with small pools
+   (`SYNC_POOL_FLAGS`): one sync holds at most about 42 connections, at its index
+   restore, so the step fits the fixture server's 97 non-superuser slots beside the
+   other `concurrent` suites (the script's docstring counts them); two side by side
+   with the default pools held about 96 and ran out of slots;
 3. it syncs the catch-up on to 3020000. HAF's head, 5000024, is less than 2M blocks
    ahead, so the catch-up stages give it MASSIVE_WITH_INDEXES: 10 batches of 1000
    blocks, then the catch-up's finalization. HAF analyzes a context's stages again only
