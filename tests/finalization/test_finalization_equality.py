@@ -415,7 +415,7 @@ class _Finalization:
                 self.write_batch()
             with ThreadPoolExecutor(max_workers=1) as pool:
                 search_index = DbState._start_bm25_index(pool)
-                DbState._order_hive_votes_by_post(DbState.db())
+                DbState._finish_votes_ordering(DbState.db())
                 DbState._recalculate_all_posts_votes_and_children(self.db)
                 DbState._restore_deferred_indexes()
                 if search_index is not None:
@@ -432,6 +432,7 @@ class _Finalization:
             _indexes_were_disabled=True,
             _deferred_index_tables=[],
             _votes_order_deferred=False,
+            _votes_ordering=None,
             _post_data_frozen=False,
         )
 
