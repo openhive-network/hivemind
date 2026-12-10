@@ -19,7 +19,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
-from typing import Any
+from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -319,3 +319,58 @@ def test_hive_posts_restore_with_every_index_present_builds_nothing() -> None:
 
     assert peak == 0
     assert statements == [_RESTORE_HIVE_POSTS]
+
+
+def test_hive_posts_index_builds_start_after_the_recompute_without_waiting_for_hive_votes_builds_to_end() -> None:
+    votes_build = 'CREATE INDEX hive_votes_slow_idx'
+    posts_build = 'CREATE INDEX hive_posts_idx'
+    missing = {
+        'hivemind_app.hive_votes': {'hive_votes_slow_idx': votes_build},
+        'hivemind_app.hive_posts': {'hive_posts_idx': posts_build},
+    }
+    posts_built = threading.Event()
+    fills_left_out = (
+        'hive_feed_cache',
+        'payout_stats_view',
+        'communities_posts_and_rank',
+        'notification_cache',
+        'vote_notifications',
+    )
+
+    def run_tasks_at_once(
+        info: str, methods: Sequence[tuple[str, Callable[..., None], list[Any]]], max_workers: int | None = None
+    ) -> None:
+        threads = [
+            threading.Thread(target=method, args=args)
+            for description, method, args in methods
+            if description not in fills_left_out
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(10)
+
+    with _db_state(initial_sync=True, max_post_id=10) as statements:
+        db = cast(MagicMock, DbState.db())
+
+        def query_no_return(sql: str, **kwargs: Any) -> None:
+            if sql == votes_build:
+                # The last hive_votes build outlasts the recompute; hive_posts' builds must not wait for it.
+                posts_built.wait(5)
+            statements.append(sql)
+            if sql == posts_build:
+                posts_built.set()
+
+        db.query_no_return.side_effect = query_no_return
+        with (
+            patch.object(DbState, 'process_tasks_in_threads', staticmethod(run_tasks_at_once)),
+            patch.object(
+                DbState, '_missing_registered_indexes', staticmethod(lambda db, table, names=None: missing[table])
+            ),
+            patch.object(DbState, '_order_hive_votes_by_post', staticmethod(lambda db: None)),
+            patch.multiple(DbState, _deferred_index_tables=['hive_posts'], _votes_order_deferred=True),
+        ):
+            DbState._finish_all_tables(True, 1, 10**8)
+
+    assert _position(statements, posts_build) < _position(statements, votes_build)
+    assert _last_range(statements) < _position(statements, posts_build)

@@ -14,8 +14,10 @@ the index already clustered, and every restore outside an initial sync, leaves t
 table as it is. CLUSTER sets the mark when it commits, so a restart after an
 interruption before that clusters the table again, and one after it does not; either
 ends with both constraints. Before finalization, an initial sync's index phase
-leaves the rewrite and hive_votes' index restore to finalization, building only the
-indexes the batches with indexes read when such batches follow; the rewrite then
+leaves hive_votes' index restore to finalization. Right before finalization it
+starts the rewrite on a thread of its own, which finalization waits for; when
+batches with indexes follow, it leaves the rewrite to finalization too and builds
+only the indexes those batches read; the rewrite then
 keeps the one it clusters on and drops the other before its CLUSTER, and the restore
 after it builds that one again, whatever HAF holds it as.
 """
@@ -128,6 +130,10 @@ class _Database:
     def query_col(self, sql: str, **kwargs: Any) -> list[Any]:
         return sorted(self.constraints) if 'pg_constraint' in sql else []
 
+    def query_one(self, sql: str) -> int:
+        assert "pg_size_bytes(current_setting('maintenance_work_mem'))" in sql, sql
+        return 2**30
+
     def query_row(self, sql: str) -> Any:
         if 'hafd.indexes_constraints' in sql:
             self.query_no_return('registration lookup')
@@ -169,6 +175,7 @@ def _db_state(
             _indexes_were_disabled=True,
             _deferred_index_tables=[],
             _votes_order_deferred=False,
+            _votes_ordering=None,
         ),
         patch('hive.db.schema.ensure_tables_logged', lambda *a: None),
     ):
@@ -409,21 +416,49 @@ def test_the_index_phase_before_massive_batches_builds_only_the_indexes_they_rea
     assert database.constraints == {_PKEY, _UK}
 
 
-def test_the_index_phase_right_before_finalization_leaves_hive_votes_to_it() -> None:
+def test_the_index_phase_right_before_finalization_starts_the_ordering_and_leaves_hive_votes_indexes_to_it() -> None:
     database = _Database()
-    with _db_state(database):
+    release = threading.Event()
+    record = _Database.query_no_return
+
+    def query_no_return(self: _Database, sql: str, **kwargs: Any) -> None:
+        if sql == _CLUSTER:
+            release.wait(5)
+        record(self, sql, **kwargs)
+
+    with _db_state(database), patch.object(_Database, 'query_no_return', query_no_return):
         DbState.ensure_indexes_are_enabled(defer_to_finalization=True)
+        # The index phase returns while the ordering still runs.
+        assert not database.clustered
+        assert _RESTORE_HIVE_VOTES not in database.statements
+        release.set()
+        # The vacuums before finalization's fills wait for it rather than order hive_votes again.
+        DbState._finish_votes_ordering(cast(Db, database))
+        assert database.clustered
+        statements = list(database.statements)
+        DbState._restore_deferred_indexes()
 
-    assert [sql for sql in database.statements if 'hive_votes' in sql or 'registration' in sql] == []
+    assert _ordering_statements(statements) == _ORDERING
+    assert _ordering_statements(database.statements) == _ORDERING, 'hive_votes was ordered twice'
+    assert database.statements.index(_VACUUM) < database.statements.index(_RESTORE_HIVE_VOTES)
+    assert database.constraints == {_PKEY, _UK}
 
 
-@pytest.mark.parametrize('massive_batches_follow', [False, True])
-def test_finalization_orders_deferred_hive_votes_once_cluster_rebuilding_only_its_order(
-    massive_batches_follow: bool,
-) -> None:
+def test_a_failed_ordering_started_by_the_index_phase_fails_the_finalization_waiting_for_it() -> None:
+    database = _Database()
+    database.exit_at = _CLUSTER
+    with _db_state(database), patch('threading.excepthook', lambda args: None):
+        DbState.ensure_indexes_are_enabled(defer_to_finalization=True)
+        with pytest.raises(_ProcessExit):
+            DbState._finish_votes_ordering(cast(Db, database))
+
+    assert not database.clustered
+
+
+def test_finalization_orders_deferred_hive_votes_once_cluster_rebuilding_only_its_order() -> None:
     database = _Database()
     with _db_state(database):
-        DbState.ensure_indexes_are_enabled(defer_to_finalization=True, massive_batches_follow=massive_batches_follow)
+        DbState.ensure_indexes_are_enabled(defer_to_finalization=True, massive_batches_follow=True)
         after_switch = list(database.statements)
         database.statements = []
         DbState._restore_deferred_indexes()
@@ -444,7 +479,7 @@ def test_finalization_orders_deferred_hive_votes_once_cluster_rebuilding_only_it
     assert not [sql for sql in statements if sql.startswith('DROP INDEX') and _COVERING in sql], (
         'the index CLUSTER orders by was dropped, so the switch built it for nothing'
     )
-    assert (_COMMAND in after_switch) == massive_batches_follow, 'the switch did not build the index CLUSTER orders by'
+    assert _COMMAND in after_switch, 'the switch did not build the index CLUSTER orders by'
 
 
 def test_a_batch_index_the_ordering_dropped_and_haf_holds_as_present_is_built_before_the_restore() -> None:

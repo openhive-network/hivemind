@@ -10,9 +10,12 @@ api.syncad.com.
 
 An initial sync orders `hive_votes` in its finalization, which runs beside HAF's index
 phase, not at the switch to MASSIVE_WITH_INDEXES, where HAF's replay waits for hivemind's
-index restore (lockstep pacing, haf#589). On a task of its own among the vacuums before
-finalization's fills (`DbState._order_hive_votes_by_post`, run by
-`vacuum_all_hivemind_tables_in_threads`), it does four things:
+index restore (lockstep pacing, haf#589). On a thread of its own, started by the index phase
+right before finalization (`DbState._start_votes_ordering`) beside the other tables' index
+restores, it does four things (`DbState._order_hive_votes_by_post`); the vacuums before
+finalization's fills wait for it on their hive_votes task (`DbState._finish_votes_ordering`).
+Where batches follow the index phase (the switch to MASSIVE_WITH_INDEXES), the ordering
+waits for finalization and runs on that task itself:
 
 1. It drops the two indexes massive sync kept, the primary key and the
    `(voter_id, author_id, permlink_id)` unique constraint, and `hive_votes_block_num_idx`,
@@ -54,9 +57,16 @@ the catalog, and HAF's restore of the table records the registered ones as resto
 `CREATE INDEX IF NOT EXISTS` finds its index built). Nothing
 writes `hive_votes` between step 1 and this point: the batches have ended, and
 finalization reads the table only. No part of the recompute needs these indexes. The
-notification fills, which do, run after it. hive_posts' index restore waits for this task,
-because an index build's snapshot, taken before the recompute committed, would keep every
-row version the recompute replaced visible to that restore (#486).
+notification fills, which do, run after it. Until #620, hive_posts' index restore waited
+for this task, because an index build's snapshot, taken before the recompute committed,
+keeps every row version the recompute replaced visible to that restore (#486). HAF's own
+index builds keep them just the same for as long as finalization runs, and the compaction
+in live sync (#617) drops them either way. Now the restore starts when the recompute ends,
+and each of its builds waits only for memory: hivemind's index builds hold their
+`maintenance_work_mem` in one ledger (`hive/db/index_build_memory.py`), whose budget is
+the larger of the two groups' totals (hive_votes' five builds sharing three sessions,
+hive_posts' builds on `--finalization-workers` connections sharing three sessions), and a
+hive_posts build starts once the hive_votes builds still running leave room for its share.
 
 Before step 1 the thread's session raises `maintenance_work_mem` and
 `max_parallel_maintenance_workers` to a floor sized from the database server, keeping a
@@ -191,6 +201,40 @@ before HAF's 5,455 s index phase. The builds at once are an estimate, not a
 measurement; only a full replay measures them. Its log shows the
 `prepare_posts_children executed beside the vacuums`, `Building ... of hivemind_app.hive_votes`
 and `Built <n> indexes of hivemind_app.hive_posts` lines.
+
+## Two waits removed from finalization's path (#620)
+
+On the steem-20 replay `20261209-aidev-56cc1f90` of 12-10, finalization (105 min) still
+ended 12 min after HAF's 93 min index phase. Its log shows two waits on the critical path,
+neither of them work:
+
+- The ordering started at 08:22:40, 181 s after finalization began at 08:19:39, because the
+  index phase first restored the other tables' indexes (`follows` the longest). The ordering
+  reads and writes only `hive_votes`, which nothing else touches once no batch follows, so
+  it now starts on its own thread before those restores. Expected: about 3 min earlier.
+- hive_posts' index restore "waited 359 s for the index builds started before the
+  recompute": the recompute ended at 09:49:42, and only `hive_votes_voter_id_last_update_idx`
+  (1,120 s) was still building, until 09:55:27. The restore now starts when the recompute
+  ends, its builds gated by the memory ledger above. With steem-20's numbers (the server's
+  `maintenance_work_mem` 4 GB, so five hive_votes builds at 2.4 GB of a 12 GB budget, and
+  four hive_posts connections at 3 GB each), three hive_posts builds fit beside the last
+  hive_votes build and the fourth connection starts when it ends. Expected: about 6 min
+  earlier.
+
+The memory peak stays the 12 GB the hive_votes builds already reach. The other levers the
+issue named were left: option 2 (the order index beside BM25) was already the case,
+and the order index build now starts before BM25's freeze, still beside it; the 1,120 s build is `voter_id_last_update`, not the
+primary key or unique constraint (both done by 09:48:31), and keeping those through
+`CLUSTER` would make its one session rebuild them one after another; more memory for
+`CLUSTER` risks swap on a host that already swaps through HAF's index phase.
+
+What it costs: in the window from the recompute's end to HAF live, hive_posts' builds now
+read beside the last hive_votes build, where they used to start after it. That is I/O in the
+window in which hafbe's pre-live steps slowed on 12-10. The ledger caps it at the memory
+already in use there, and the builds that used to run after HAF live now run before it,
+so whether hafbe's steps gain or lose by it is for the next replay to measure. hive_posts'
+builds now also see the row versions the recompute replaced while the last hive_votes build
+holds its snapshot, as they do while HAF's own builds run; #617's compaction drops them.
 
 ## Maintenance settings
 
