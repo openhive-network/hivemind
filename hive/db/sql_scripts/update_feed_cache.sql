@@ -3,6 +3,12 @@ CREATE OR REPLACE FUNCTION hivemind_app.update_feed_cache(in _from_block_num INT
 RETURNS void
 LANGUAGE 'plpgsql'
 VOLATILE
+-- A generic plan of either insert, with the block range unknown, walks all of hive_posts
+-- (hive_reblogs). The plan cache can settle on it for good on a long-lived connection whose
+-- earlier calls ran while hive_posts lacked its block_num index, since it keeps comparing the
+-- generic plan with those calls' full-walk costs. Planning every call with its range keeps the
+-- block_num index scans.
+SET plan_cache_mode = force_custom_plan
 AS $BODY$
 BEGIN
     INSERT INTO
