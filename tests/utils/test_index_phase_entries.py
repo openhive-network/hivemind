@@ -29,6 +29,7 @@ _DBSTATE = (
     'restore_wal_safety_after_massive_sync',
     'close_admin_db',
     'ensure_finalize_massive_sync',
+    'vacuum_ordered_hive_votes',
     'finish_pending_reputation_rescore',
     'ensure_fk_are_enabled',
     'start_visibility_watch',

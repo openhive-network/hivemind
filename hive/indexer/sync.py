@@ -724,7 +724,8 @@ class SyncHiveDb:
                 return True
             DbState.ensure_indexes_are_enabled(defer_to_finalization=True)
             DbState.ensure_finalize_massive_sync(last_imported_block, Blocks.last_completed())
-            # No live sync follows to run a rescore finalization left to it.
+            # No live sync follows to run a rescore finalization left to it, or the hive_votes vacuum.
+            DbState.vacuum_ordered_hive_votes()
             DbState.finish_pending_reputation_rescore()
             log.info(f"REACHED test_max_block of {self._last_block_to_process}")
             self._on_stop_synchronization(active_connections_before)

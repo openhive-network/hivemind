@@ -6,6 +6,7 @@ below the target and stops once they reach it.
 """
 
 import logging
+import re
 import threading
 from collections.abc import Sequence
 from typing import cast
@@ -179,3 +180,16 @@ def test_a_cancelled_vacuum_closes_its_connection_and_is_retried(caplog: pytest.
     assert vacuum_connections
     for conn in vacuum_connections:
         conn.close.assert_called_once_with()
+
+
+def test_each_visibility_vacuum_logs_its_time(caplog: pytest.LogCaptureFixture) -> None:
+    root = MagicMock()
+    with (
+        patch.object(DbState, 'db', staticmethod(lambda: root)),
+        patch.object(DbState, 'vacuum_workers', 1),
+        caplog.at_level(logging.INFO, logger='hive.db.db_state'),
+    ):
+        DbState._vacuum_for_visibility(['hivemind_app.hive_votes'])
+
+    root.clone.return_value.query_no_return_autocommit.assert_called_once_with('VACUUM hivemind_app.hive_votes')
+    assert re.search(r'\[VISIBILITY\] Vacuumed hivemind_app\.hive_votes in [\d.]+s', caplog.text), caplog.text
