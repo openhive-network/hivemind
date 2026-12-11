@@ -5,7 +5,7 @@ sized from the database server's settings and not the indexer host's RAM, then
 drops the primary key and unique constraint, then the registered (post_id, block_num,
 rshares, is_effective) index is built from its registered command (a no-op when the
 switch to the batches with indexes built it), hive_votes is clustered on it and
-vacuumed, and only then are its other missing registered indexes and the two
+analyzed, its vacuum left to live sync's visibility watch, and only then are its other missing registered indexes and the two
 constraints' unique indexes built, all at once, each on a connection of its own (the
 builds beyond three sharing three sessions' maintenance memory); the unique indexes
 then become the constraints, and HAF's restore of the table, which finds every index
@@ -23,6 +23,7 @@ after it builds that one again, whatever HAF holds it as.
 """
 
 import logging
+import re
 import sys
 import threading
 from collections.abc import Callable, Iterator, Sequence
@@ -42,9 +43,9 @@ _COMMAND = (
     f'create index if not exists {_COVERING} on hivemind_app.hive_votes (post_id, block_num, rshares, is_effective)'
 )
 _CLUSTER = f'CLUSTER hivemind_app.hive_votes USING {_COVERING}'
-_VACUUM = 'VACUUM (FREEZE, ANALYZE) hivemind_app.hive_votes'
+_ANALYZE = 'ANALYZE hivemind_app.hive_votes'
 _RESTORE_HIVE_VOTES = "SELECT hive.app_restore_indexes('hivemind_app', 'hivemind_app.hive_votes')"
-_ORDERING = [_COMMAND, _CLUSTER, _VACUUM]
+_ORDERING = [_COMMAND, _CLUSTER, _ANALYZE]
 _BLOCK_NUM_COMMAND = 'create index if not exists hive_votes_block_num_idx on hivemind_app.hive_votes (block_num)'
 _BLOCK_NUM = 'hive_votes_block_num_idx'
 _VOTER_COMMAND = (
@@ -176,6 +177,7 @@ def _db_state(
             _deferred_index_tables=[],
             _votes_order_deferred=False,
             _votes_ordering=None,
+            _votes_vacuum_owed=False,
         ),
         patch('hive.db.schema.ensure_tables_logged', lambda *a: None),
     ):
@@ -193,8 +195,30 @@ def test_initial_sync_clusters_hive_votes_before_restoring_its_indexes() -> None
 
     statements = database.statements
     assert _ordering_statements(statements) == _ORDERING
-    assert statements.index(_VACUUM) < statements.index(_RESTORE_HIVE_VOTES)
+    assert statements.index(_ANALYZE) < statements.index(_RESTORE_HIVE_VOTES)
     assert database.clustered
+
+
+def test_ordering_leaves_hive_votes_vacuum_to_live_sync() -> None:
+    database = _Database()
+    with _db_state(database):
+        DbState.ensure_indexes_are_enabled()
+
+    assert not [sql for sql in database.statements if sql.upper().startswith('VACUUM')]
+
+
+def test_a_sync_no_live_sync_follows_vacuums_the_ordered_hive_votes_once() -> None:
+    database = _Database()
+    with _db_state(database):
+        DbState.vacuum_ordered_hive_votes()
+        assert not [sql for sql in database.statements if sql.upper().startswith('VACUUM')]
+        DbState.ensure_indexes_are_enabled()
+        DbState.vacuum_ordered_hive_votes()
+        DbState.vacuum_ordered_hive_votes()
+
+    vacuums = [sql for sql in database.statements if sql.upper().startswith('VACUUM')]
+    assert vacuums == ['VACUUM hivemind_app.hive_votes']
+    assert database.statements.index(_RESTORE_HIVE_VOTES) < database.statements.index(vacuums[0])
 
 
 def test_cluster_rebuilds_neither_constraint_and_they_are_rebuilt_beside_the_other_indexes() -> None:
@@ -204,9 +228,9 @@ def test_cluster_rebuilds_neither_constraint_and_they_are_rebuilt_beside_the_oth
 
     statements = database.statements
     assert statements.index(_DROP_CONSTRAINTS) < statements.index(_CLUSTER)
-    after_vacuum = statements[statements.index(_VACUUM) :]
+    after_analyze = statements[statements.index(_ANALYZE) :]
     builds = [_BUILD_PKEY, _BUILD_UK, _VOTER_COMMAND, _BLOCK_NUM_COMMAND]
-    assert set(builds) <= set(after_vacuum)
+    assert set(builds) <= set(after_analyze)
     attached = min(statements.index(_ADD_PKEY), statements.index(_ADD_UK))
     assert max(statements.index(sql) for sql in builds) < attached
     # HAF's restore comes last and finds every registered index built.
@@ -221,9 +245,10 @@ def test_ordering_logs_the_maintenance_settings_it_ran_with(caplog: pytest.LogCa
         DbState.ensure_indexes_are_enabled()
 
     [ordered] = [r.getMessage() for r in caplog.records if r.getMessage().startswith('[MASSIVE] Ordered ')]
+    assert re.search(r'\(index build [\d.]+s, CLUSTER [\d.]+s, ANALYZE [\d.]+s\)', ordered), ordered
     assert ordered.endswith(
-        '100 of 100 pages all-visible; maintenance_work_mem 8GB, max_parallel_maintenance_workers 4, '
-        'max_parallel_workers 12'
+        "100 of 100 pages all-visible, the VACUUM left to live sync's visibility watch; "
+        'maintenance_work_mem 8GB, max_parallel_maintenance_workers 4, max_parallel_workers 12'
     )
 
 
@@ -366,7 +391,7 @@ def test_ordering_interrupted_before_cluster_completes_is_redone_on_restart(exit
     assert database.constraints == {_PKEY, _UK}
 
 
-@pytest.mark.parametrize('exit_at', [_VACUUM, _RESTORE_HIVE_VOTES])
+@pytest.mark.parametrize('exit_at', [_ANALYZE, _RESTORE_HIVE_VOTES])
 def test_ordering_interrupted_after_cluster_completes_is_not_redone_on_restart(exit_at: str) -> None:
     database = _Database()
     database.exit_at = exit_at
@@ -440,7 +465,7 @@ def test_the_index_phase_right_before_finalization_starts_the_ordering_and_leave
 
     assert _ordering_statements(statements) == _ORDERING
     assert _ordering_statements(database.statements) == _ORDERING, 'hive_votes was ordered twice'
-    assert database.statements.index(_VACUUM) < database.statements.index(_RESTORE_HIVE_VOTES)
+    assert database.statements.index(_ANALYZE) < database.statements.index(_RESTORE_HIVE_VOTES)
     assert database.constraints == {_PKEY, _UK}
 
 
@@ -468,7 +493,7 @@ def test_finalization_orders_deferred_hive_votes_once_cluster_rebuilding_only_it
     assert _ordering_statements(statements) == _ORDERING
     assert statements.index(_DROP_CONSTRAINTS) < statements.index(_CLUSTER)
     assert statements.index(_DROP_BATCH_INDEXES) < statements.index(_CLUSTER)
-    assert statements.index(_VACUUM) < statements.index(_RESTORE_HIVE_VOTES)
+    assert statements.index(_ANALYZE) < statements.index(_RESTORE_HIVE_VOTES)
     assert database.clustered
     assert database.constraints == {_PKEY, _UK}
     assert database.statements == statements, 'a second restore ordered hive_votes again'

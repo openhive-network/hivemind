@@ -31,8 +31,10 @@ waits for finalization and runs on that task itself:
    is only the order index. Any index led by `post_id` stores a post's votes together, which
    is what the reads need. This one is the index the recompute of the posts' vote aggregates
    reads (an index-only scan), so `CLUSTER` leaves the recompute what it needs.
-4. It runs `VACUUM (FREEZE, ANALYZE)` on the table, to set the visibility map and collect
-   statistics. The vacuums before finalization leave `hive_votes` to it.
+4. It runs `ANALYZE` on the table, so the recompute and the index builds plan with the new
+   heap's statistics. The vacuums before finalization leave `hive_votes` to it. The
+   table's visibility map, which the rewrite leaves empty, is set after live by the
+   VisibilityWatch (see "The ordering's vacuum after live (#621)" below).
 
 Until #601 the order index was `hive_votes_post_id_voter_id_idx`, which no batch builds, so
 step 2 built it every time: 1,175 s of the 2,158 s ordering on the steem-20 replay
@@ -103,11 +105,11 @@ finalization covers the posts the batches wrote.
 The sync log reports the step's added time:
 
 ```
-[MASSIVE] Ordered hivemind_app.hive_votes by post_id in <s> (index build <s>, CLUSTER <s>, VACUUM <s>); <n> of <m> pages all-visible; maintenance_work_mem <v>, max_parallel_maintenance_workers <n>, max_parallel_workers <n>
+[MASSIVE] Ordered hivemind_app.hive_votes by post_id in <s> (index build <s>, CLUSTER <s>, ANALYZE <s>); <n> of <m> pages all-visible, the VACUUM left to live sync's visibility watch; maintenance_work_mem <v>, max_parallel_maintenance_workers <n>, max_parallel_workers <n>
 ```
 
-If the vacuum cannot mark the pages all-visible (another app's snapshot is older than the
-rows, #459), the VisibilityWatch of live sync vacuums the table again later.
+Live sync's VisibilityWatch vacuums the table once no snapshot older than its round is open,
+after #617's compaction of hive_posts, and logs `[VISIBILITY] Vacuumed hivemind_app.hive_votes in <s>`.
 
 If the process stops after `CLUSTER` commits, `pg_index.indisclustered` shows that the
 rewrite is done, and the next start skips it. If it stops before the constraints are
@@ -175,7 +177,8 @@ against what the ordering and the steps after it need:
   The recompute needs that visibility map: on shape 9381e39f59cb its per-range aggregate is
   a parallel Index Only Scan on the order index (cost 3.4 M) with the table all-visible, and
   a parallel Seq Scan of the whole table (cost 24.4 M, 7.2x, for each of its 16 ranges) with
-  none of it. A swap would also have to rebind the views on the table, its sequence, grants
+  none of it. Since #621 the recompute keeps the index scan without the map, and the map is
+  set after live. A swap would also have to rebind the views on the table, its sequence, grants
   and HAF registrations. After live, it would race the live vote upserts and #617's
   compaction.
 - Starting earlier: finalization already starts within seconds of HAF's index phase, and
@@ -235,6 +238,47 @@ already in use there, and the builds that used to run after HAF live now run bef
 so whether hafbe's steps gain or lose by it is for the next replay to measure. hive_posts'
 builds now also see the row versions the recompute replaced while the last hive_votes build
 holds its snapshot, as they do while HAF's own builds run; #617's compaction drops them.
+
+## The ordering's vacuum after live (#621)
+
+On the steem-20 replay `20261210-aidev-56cc1f90` of 12-10, finalization still ended 12 min
+after HAF went live. Its critical path was hive_votes: the ordering (index build 805 s,
+`CLUSTER` 3,063 s, `VACUUM` 771 s), then the five hive_votes builds (the unique constraint's
+1,294 s the longest), then the restore and the vacuum round (195 s).
+
+The `VACUUM` only set the visibility map: `CLUSTER` freezes every row older than its
+horizon (it runs with a freeze age of 0), and every vote precedes the ordering. It now runs
+after live, in the VisibilityWatch, which vacuums every large table below 95% all-visible.
+That watch runs the owed hive_posts compaction first and its own rounds after it, so the
+vacuum never runs beside the compaction's `VACUUM FULL`, and it waits for the snapshots
+older than its round as before. It runs beside live blocks and blocks none of them. A sync
+that stops at `--test-max-block` has no live sync to follow, so it vacuums the table before
+it exits (`DbState.vacuum_ordered_hive_votes`), which the CI check below relies on. The
+ordering keeps an `ANALYZE`, a sample of the table.
+
+The recompute read the votes through an Index Only Scan of the order index, which needs that
+map. With it empty, the planner costs each heap fetch as a random read. On shape
+9381e39f59cb, a range of the recompute as wide as the first of its 16 (ids 0..45 M, 182 M
+votes) then plans a Bitmap Heap Scan and a sort of its votes, and a call over all post ids
+plans a Seq Scan and a sort of all 1.2 billion. The 1/16 ranges of later ids still keep the
+Index Only Scan. On the clustered heap, a range's heap fetches read its own pages once, in
+order, so `recalculate_posts_votes_and_children` now turns off sequential and bitmap scans,
+as `update_posts_rshares` already did. With that, every range plans the Index Only Scan,
+whatever the map. Taken over all ranges, the recompute reads the heap once, in parallel and
+beside the hive_votes builds. Before, one `VACUUM` read the heap serially ahead of the builds
+and dirtied every page. With the map set, as in live or after a rerun, the plans are the same
+as before.
+
+Until the watch has vacuumed it, an API read of a post's votes also reads the heap pages that
+hold them. In post order those are few: the check below allows at most 0.05 heap pages per
+vote.
+
+The issue also asked whether the `_uk` and `voter_id_last_update` builds would finish
+sooner with more memory or parallel workers once hive_posts' builds wait. They keep the
+current sharing (five builds on three sessions' `maintenance_work_mem`). At 3/5 of the
+floor, each sort already merges in one pass, as "Maintenance settings" below describes.
+More workers would come from the `max_parallel_workers` pool that HAF's index builds draw
+on in the same window. No replay has measured either change, so neither was made.
 
 ## Maintenance settings
 

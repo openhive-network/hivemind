@@ -241,6 +241,14 @@ SET LOCAL plan_cache_mode = force_custom_plan;
   -- and the planner picks it whenever it underestimates the post count.
   SET LOCAL enable_hashagg = off;
   SET LOCAL enable_hashjoin = off;
+  -- Every table is read through an index, whatever its visibility map. The
+  -- ordering clusters hive_votes and leaves its vacuum to live sync, so the
+  -- covering index's pages are not all-visible here: the planner then costs each
+  -- heap fetch as a random read and picks a parallel Seq Scan of the whole table
+  -- (130 GB on mainnet) for every range, where the clustered heap gives the range's
+  -- fetches one ordered pass over its own pages.
+  SET LOCAL enable_seqscan = off;
+  SET LOCAL enable_bitmapscan = off;
   UPDATE hivemind_app.hive_posts hp
   SET
       abs_rshares = CASE WHEN s.voted AND hp.counter_deleted = 0 THEN s.abs_rshares ELSE hp.abs_rshares END
@@ -310,6 +318,8 @@ SET LOCAL plan_cache_mode = force_custom_plan;
     )
   );
 
+RESET enable_bitmapscan;
+RESET enable_seqscan;
 RESET enable_hashjoin;
 RESET enable_hashagg;
 RESET plan_cache_mode;

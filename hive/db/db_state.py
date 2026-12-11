@@ -102,6 +102,7 @@ class DbState:
     _votes_order_deferred = False  # hive_votes' ordering and index restore wait for finalization
     _posts_children_prepared = False  # prepare_posts_children ran beside the vacuums before the fills
     _votes_ordering: Future[None] | None = None  # the hive_votes ordering started beside the index phase's restores
+    _votes_vacuum_owed = False  # the ordering's CLUSTER left hive_votes' visibility map empty
 
     # Tables that have registered indexes (via register_indexes.sql)
     _TABLES_WITH_REGISTERED_INDEXES = [
@@ -550,7 +551,7 @@ class DbState:
 
     @classmethod
     def _order_hive_votes_by_post(cls, db: Db) -> None:
-        """Rewrite hive_votes in post_id order (_VOTES_ORDER_INDEX) and vacuum it; skipped when already done.
+        """Rewrite hive_votes in post_id order (_VOTES_ORDER_INDEX) and analyze it; skipped when already done.
 
         CLUSTER needs an index to name the order, so the registered
         _VOTES_ORDER_INDEX is built first, from its registered command, unless the
@@ -564,14 +565,18 @@ class DbState:
         them (_restore_votes_constraints), and the next start after a stop in between
         rebuilds the constraints (ensure_votes_constraints).
         CLUSTER marks the index clustered, which is how a rerun after a crash knows
-        the rewrite is done (an index drop of massive sync clears the mark). The vacuum sets the
-        visibility map the rewrite left empty; when other apps' snapshots keep it
-        from doing so, the VisibilityWatch of live sync finishes it. CLUSTER keeps
-        each row's xmin, so a snapshot taken after the rows were written does not
-        keep the vacuum from freezing them or marking their pages all-visible. CLUSTER
-        writes the table once; a parallel sort into a copy that is then copied back
-        writes it twice and measured slower. The build, CLUSTER and the vacuum run
-        with the session's maintenance settings raised to the ordering's floor.
+        the rewrite is done (an index drop of massive sync clears the mark). ANALYZE
+        gives the recompute and the index builds after it the new heap's statistics
+        (post_id's correlation). The visibility map the rewrite left empty is set by
+        the VisibilityWatch of live sync, which vacuums every large table below its
+        target, rather than by a vacuum of the whole table before the index builds,
+        which finalization would wait for (771 s on mainnet); CLUSTER already froze
+        every row older than its horizon. CLUSTER keeps each row's xmin, so
+        a snapshot taken after the rows were written does not keep that vacuum from
+        marking their pages all-visible. CLUSTER writes the table once; a parallel
+        sort into a copy that is then copied back writes it twice and measured
+        slower. The build and CLUSTER run with the session's maintenance settings
+        raised to the ordering's floor.
         """
         table = f'{SCHEMA_NAME}.hive_votes'
         with AutoDbDisposer(db, 'order_hive_votes') as db_mgr:
@@ -613,9 +618,10 @@ WHERE ic.table_name = '{table}' AND ic.index_constraint_name = '{cls._VOTES_ORDE
                 f"cluster {table}",
             )
             cluster_time = perf_counter() - time_start - index_time
-            cls._run_vacuum(db, "order_vacuum", f"VACUUM (FREEZE, ANALYZE) {table}")
-            vacuum_time = perf_counter() - time_start - index_time - cluster_time
-            # The settings the session ran the build, CLUSTER and VACUUM with: their
+            cls._votes_vacuum_owed = True
+            db_mgr.db.query_no_return(f"ANALYZE {table}")
+            analyze_time = perf_counter() - time_start - index_time - cluster_time
+            # The settings the session ran the build and CLUSTER with: their
             # durations depend on them as much as on the load other apps put on the host.
             state = db_mgr.db.query_row(
                 f"""
@@ -627,20 +633,35 @@ FROM pg_class WHERE oid = '{table}'::regclass
 """
             )._mapping
             log.info(
-                "[MASSIVE] Ordered %s by post_id in %.4fs (index build %.4fs, CLUSTER %.4fs, VACUUM %.4fs); "
-                "%s of %s pages all-visible; maintenance_work_mem %s, max_parallel_maintenance_workers %s, "
-                "max_parallel_workers %s",
+                "[MASSIVE] Ordered %s by post_id in %.4fs (index build %.4fs, CLUSTER %.4fs, ANALYZE %.4fs); "
+                "%s of %s pages all-visible, the VACUUM left to live sync's visibility watch; "
+                "maintenance_work_mem %s, max_parallel_maintenance_workers %s, max_parallel_workers %s",
                 table,
                 perf_counter() - time_start,
                 index_time,
                 cluster_time,
-                vacuum_time,
+                analyze_time,
                 state['relallvisible'],
                 state['relpages'],
                 state['maintenance_work_mem'],
                 state['max_parallel_maintenance_workers'],
                 state['max_parallel_workers'],
             )
+
+    @classmethod
+    def vacuum_ordered_hive_votes(cls) -> None:
+        """Vacuum hive_votes when this process's ordering left its visibility map empty; for a sync no live sync follows.
+
+        Live sync leaves that vacuum to its VisibilityWatch (start_visibility_watch).
+        """
+        if not cls._votes_vacuum_owed:
+            return
+        table = f'{SCHEMA_NAME}.hive_votes'
+        log.info("[MASSIVE] Vacuuming %s, ordered by post_id: started", table)
+        time_start = perf_counter()
+        if cls._run_vacuum(cls.db(), "order_vacuum", f"VACUUM {table}"):
+            log.info("[MASSIVE] Vacuumed %s, ordered by post_id, in %.4fs", table, perf_counter() - time_start)
+        cls._votes_vacuum_owed = False
 
     @classmethod
     def _raise_votes_order_maintenance_settings(cls, db: Db) -> None:
@@ -2418,7 +2439,9 @@ SELECT set_config('maintenance_work_mem',
     @classmethod
     def _vacuum_for_visibility(cls, tables: Sequence[str]) -> None:
         def vacuum_table(table: str, db: Db) -> None:
-            cls._run_vacuum(db, cls._VISIBILITY_VACUUM_NAME, f"VACUUM {table}")
+            time_start = perf_counter()
+            if cls._run_vacuum(db, cls._VISIBILITY_VACUUM_NAME, f"VACUUM {table}"):
+                log.info("[VISIBILITY] Vacuumed %s in %.4fs", table, perf_counter() - time_start)
 
         methods = [('VACUUM ' + table, vacuum_table, [table, cls.db()]) for table in tables]
         cls.process_tasks_in_threads("Visibility vacuum on hivemind tables", methods, max_workers=cls.vacuum_workers)
@@ -2434,9 +2457,10 @@ SELECT set_config('maintenance_work_mem',
         which have no registered indexes). The tables it writes get a plain
         vacuum so its updates reuse the freed space; they are frozen after it.
         hive_votes, when its ordering was deferred to finalization, is ordered and
-        vacuumed on a task of its own instead (_order_hive_votes_by_post), or that
+        analyzed on a task of its own instead (_order_hive_votes_by_post), or that
         task waits for the ordering the index phase started (_finish_votes_ordering); the fills
-        restore its other indexes beside the recompute. hive_post_data is frozen on
+        restore its other indexes beside the recompute, and live sync's
+        VisibilityWatch vacuums it. hive_post_data is frozen on
         a task of its own (_freeze_post_data), unless finalization builds the BM25
         index: that build's task freezes it first, beside these vacuums. The
         recompute's scratch tables (__post_children and the like) are left out: a
