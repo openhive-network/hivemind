@@ -29,6 +29,7 @@ from hive.conf import (
 )
 from hive.db.adapter import Db
 from hive.db.index_build_memory import IndexBuildMemory
+from hive.db.lock_blockers import BlockerWatch
 from hive.db.schema import (
     SEED_LAST_COMPLETED_BLOCK,
     bm25_index_sql,
@@ -157,9 +158,10 @@ class DbState:
     _COMPACTION_NAME = "compact_hive_posts"
     _COMPACTION_CHECK_NAME = "compaction_check"
     # The compaction's VACUUM FULL waits at most this long for its ACCESS EXCLUSIVE lock per attempt, then
-    # backs off and tries again (_under_lock_timeout): while its request is pending, every reader of
-    # hive_posts, live blocks and the API's included, queues behind it.
+    # backs off (at most _COMPACTION_LOCK_BACKOFF_MAX_SECONDS) and tries again (_under_lock_timeout): while
+    # its request is pending, every reader of hive_posts, live blocks and the API's included, queues behind it.
     _COMPACTION_LOCK_TIMEOUT = '5s'
+    _COMPACTION_LOCK_BACKOFF_MAX_SECONDS = 30.0
     # A compaction waiting for an older snapshot logs that it still waits every this many checks.
     _COMPACTION_WAIT_LOG_EVERY_CHECKS = 20
     # A pending reputation notification rescore logs its wait every this many live ranges.
@@ -171,11 +173,12 @@ class DbState:
     # Max retries for DDL operations that can deadlock with other HAF apps
     # (e.g. proxy-whitelist reading hivemind tables while hivemind drops FKs).
     _DDL_MAX_RETRIES = 5
-    # An FK drop or restore waits at most this long for its table locks, then backs off (at
-    # most _FK_LOCK_BACKOFF_MAX_SECONDS) and tries again: while its lock request is pending,
-    # every other reader of the table queues behind it.
+    # An FK drop or restore waits at most this long for its locks, then tries again after
+    # _FK_LOCK_RETRY_SECONDS: while its lock request is pending, the table's writers and
+    # vacuums (and, for a drop, its readers) queue behind it. The retry stays flat so the FK
+    # goes in within seconds of the lock freeing: live sync waits for the restore.
     _FK_LOCK_TIMEOUT = '5s'
-    _FK_LOCK_BACKOFF_MAX_SECONDS = 30.0
+    _FK_LOCK_RETRY_SECONDS = 2.0
 
     # A non-concurrent index build (PostgreSQL's own scan, which pg_search's
     # uses) reads hive_post_data with SnapshotAny and indexes, so detoasts, every
@@ -1247,7 +1250,11 @@ SELECT set_config('maintenance_work_mem',
         """
         db = cls.db()
         return cls._under_lock_timeout(
-            db, lambda: cls._retry_ddl(lambda: db.query_no_return(sql), description), description, cls._FK_LOCK_TIMEOUT
+            db,
+            lambda: cls._retry_ddl(lambda: db.query_no_return(sql), description),
+            description,
+            cls._FK_LOCK_TIMEOUT,
+            lambda _: cls._FK_LOCK_RETRY_SECONDS,
         )
 
     @classmethod
@@ -1257,38 +1264,43 @@ SELECT set_config('maintenance_work_mem',
         statement: Callable[[], None],
         description: str,
         lock_timeout: str,
+        retry_after: Callable[[int], float],
         pause: Callable[[float], bool] = _sleep,
     ) -> float:
         """Run `statement` on `db`, waiting at most `lock_timeout` for its locks per attempt; return the seconds it ran.
 
-        Retried after a growing backoff (at most _FK_LOCK_BACKOFF_MAX_SECONDS) for as long as it times
-        out, so the readers queued behind its lock request run between attempts. `pause` sleeps the
-        backoff; when it returns False, the last LockNotAvailable is raised.
+        Retried after retry_after(attempt) seconds for as long as it times out, so
+        the sessions queued behind its lock request run between attempts. Each
+        timeout logs what kept the request waiting (BlockerWatch). `pause` sleeps
+        before the retry; when it returns False, the last LockNotAvailable is raised.
         """
+        pid = db.query_one("SELECT pg_backend_pid()")
         waited = 0.0
         attempt = 0
         while True:
             attempt += 1
             start = perf_counter()
             try:
-                db.query_no_return(f"SET lock_timeout = '{lock_timeout}'")
-                try:
-                    statement()
-                finally:
-                    db.query_no_return("RESET lock_timeout")
+                with BlockerWatch(db, pid, f'{db.name}_lock_watch') as watch:
+                    db.query_no_return(f"SET lock_timeout = '{lock_timeout}'")
+                    try:
+                        statement()
+                    finally:
+                        db.query_no_return("RESET lock_timeout")
                 return waited + perf_counter() - start
             except psycopg2.errors.LockNotAvailable:
                 waited += perf_counter() - start
-                backoff = min(2.0 * attempt, cls._FK_LOCK_BACKOFF_MAX_SECONDS)
+                delay = retry_after(attempt)
                 log.warning(
-                    "%s found its table locks held for %s (attempt %d, %.1f s waited); retrying in %.0f s",
+                    "%s found its locks held for %s (attempt %d, %.1f s waited); retrying in %.0f s; %s",
                     description,
                     lock_timeout,
                     attempt,
                     waited,
-                    backoff,
+                    delay,
+                    "held by: " + "; ".join(map(str, watch.blockers)) if watch.blockers else "no blocker seen",
                 )
-                if not pause(backoff):
+                if not pause(delay):
                     raise
 
     @classmethod
@@ -1563,6 +1575,7 @@ SELECT set_config('maintenance_work_mem',
                     lambda: db_mgr.db.query_no_return_autocommit(sql),
                     f"Compacting {table}",
                     cls._COMPACTION_LOCK_TIMEOUT,
+                    lambda attempt: min(2.0 * attempt, cls._COMPACTION_LOCK_BACKOFF_MAX_SECONDS),
                     pause,
                 )
             except psycopg2.errors.LockNotAvailable:
