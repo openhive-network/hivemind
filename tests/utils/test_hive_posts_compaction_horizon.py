@@ -73,6 +73,8 @@ class _Database:
             return self.owed
         if 'pg_current_snapshot' in sql:
             return TARGET
+        if 'pg_backend_pid' in sql:
+            return 7
         assert 'pg_relation_size' in sql, sql
         return next(self.pages)
 
@@ -206,7 +208,7 @@ def test_a_vacuum_full_finding_its_lock_held_retries_after_a_backoff(caplog: pyt
     assert paused == [2.0, 4.0]
     assert db.events == ["SET lock_timeout = '5s'", 'RESET lock_timeout'] * 2 + _COMPACTED
     assert db.owed is False
-    assert f'Compacting {TABLE} found its table locks held for 5s (attempt 2' in caplog.text
+    assert f'Compacting {TABLE} found its locks held for 5s (attempt 2' in caplog.text
 
 
 def test_a_sync_stopping_while_the_lock_is_held_leaves_the_debt() -> None:
