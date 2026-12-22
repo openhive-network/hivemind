@@ -7,17 +7,38 @@ events {
 }
 http {
     access_log /dev/stdout;
-    server {
-            listen 0.0.0.0:80 default_server;
-            server_name _;
 
-            # proxy_pass with a variable resolves the name at request time through this
-            # resolver (re-asked after `valid`), so a PostgREST recreated alone with a new
-            # address is reached again without restarting nginx. A literal name would be
-            # resolved once at startup. The docker entrypoint script fills in the resolver:
-            # Docker's embedded DNS unless RESOLVER is set in the environment.
-            resolver ${RESOLVER} valid=10s;
-            set $postgrest_upstream http://hivemind-postgrest-server:8080;
+    # Addresses of hivemind-postgrest-server, resolved at request time (access_by_lua_block)
+    # and kept for 10 s, so a PostgREST recreated alone with a new address is reached again
+    # without restarting nginx. An upstream server given by name would be resolved once at
+    # startup, and this nginx has no `resolve` parameter for upstream servers.
+    lua_shared_dict postgrest_addresses 64k;
+
+    # Requests reuse idle HTTP/1.1 connections to PostgREST (at most `keepalive` idle ones per
+    # worker) instead of opening one each, which at a few hundred requests per second would
+    # leave tens of thousands of local ports in TIME_WAIT. The keepalive module wraps the Lua
+    # balancer only when `keepalive` follows balancer_by_lua_block, and it reuses a connection
+    # only to the address the balancer picked, so a new address gets new connections.
+    # keepalive_timeout stays below the idle timeout of PostgREST's server (30 s), so nginx
+    # closes an idle connection before PostgREST does.
+    upstream postgrest {
+            server 0.0.0.1;  # never used: balancer_by_lua_block sets the peer
+            balancer_by_lua_block {
+                    local ok, err = require("ngx.balancer").set_current_peer(ngx.ctx.postgrest_address, 8080)
+                    if not ok then
+                            ngx.log(ngx.ERR, "setting PostgREST peer ", ngx.ctx.postgrest_address, ": ", err)
+                            return ngx.exit(ngx.HTTP_BAD_GATEWAY)
+                    end
+            }
+            keepalive 64;
+            keepalive_timeout 20s;
+    }
+
+    server {
+            # nginx's default backlog is 511, below the 4096 of somaxconn; a burst beyond the
+            # accept queue is dropped by the kernel before nginx sees it.
+            listen 0.0.0.0:80 default_server backlog=4096;
+            server_name _;
 
             location / {
                     include rewrite_rules.conf;
@@ -60,9 +81,63 @@ http {
                         end
                     }
 
+                    # The address the upstream's balancer connects to. The docker entrypoint
+                    # script fills in the DNS server: Docker's embedded DNS unless RESOLVER is
+                    # set in the environment (`ip` or `ip:port`, several separated by spaces).
+                    access_by_lua_block {
+                        local name = "hivemind-postgrest-server"
+                        local addresses = ngx.shared.postgrest_addresses
+                        -- An installation outside Docker may replace the name with an IP address.
+                        local found = name:match("^[%d.]+$") or name:match("^%[[%x:.]+%]$") or addresses:get(name)
+                        if not found then
+                            local nameservers = {}
+                            for server in ("${RESOLVER}"):gmatch("%S+") do
+                                local ip, port = server:match("^([%d.]+):(%d+)$")
+                                nameservers[#nameservers + 1] = ip and { ip, tonumber(port) } or server
+                            end
+                            local resolver, err = require("resty.dns.resolver"):new({ nameservers = nameservers, retrans = 2, timeout = 1000 })
+                            local resolved = {}
+                            if resolver then
+                                for _, qtype in ipairs({ resolver.TYPE_A, resolver.TYPE_AAAA }) do
+                                    local answers
+                                    answers, err = resolver:query(name, { qtype = qtype })
+                                    if answers and answers.errcode then
+                                        err = answers.errstr
+                                    elseif answers then
+                                        for _, answer in ipairs(answers) do
+                                            if answer.address then
+                                                resolved[#resolved + 1] = qtype == resolver.TYPE_AAAA and "[" .. answer.address .. "]" or answer.address
+                                            end
+                                        end
+                                    end
+                                    if #resolved > 0 then
+                                        break
+                                    end
+                                end
+                            end
+                            if #resolved > 0 then
+                                found = table.concat(resolved, " ")
+                                addresses:set(name, found, 10)
+                            else
+                                -- The last addresses resolved, until the dictionary evicts them,
+                                -- rather than failing every request while the DNS server is unreachable.
+                                found = addresses:get_stale(name)
+                                ngx.log(ngx.ERR, name, " could not be resolved: ", err or "no address", found and ", using " .. found or "")
+                                if not found then
+                                    return ngx.exit(ngx.HTTP_BAD_GATEWAY)
+                                end
+                            end
+                        end
+                        local candidates = {}
+                        for address in found:gmatch("%S+") do
+                            candidates[#candidates + 1] = address
+                        end
+                        ngx.ctx.postgrest_address = candidates[math.random(#candidates)]
+                    }
+
                     # No URI part: the request goes upstream with the URI, arguments, method and
                     # body as the rewrite rules and the rewrite_by_lua_block leave them.
-                    proxy_pass $postgrest_upstream;
+                    proxy_pass http://postgrest;
 
                     proxy_set_header Host $host;
                     proxy_set_header X-Real-IP $remote_addr;
