@@ -87,8 +87,16 @@ http {
                     access_by_lua_block {
                         local name = "hivemind-postgrest-server"
                         local addresses = ngx.shared.postgrest_addresses
+                        -- set_current_peer takes an IPv6 address only in brackets.
+                        local function peer_address(address)
+                            if address:find(":", 1, true) and address:sub(1, 1) ~= "[" then
+                                return "[" .. address .. "]"
+                            end
+                            return address
+                        end
                         -- An installation outside Docker may replace the name with an IP address.
-                        local found = name:match("^[%d.]+$") or name:match("^%[[%x:.]+%]$") or addresses:get(name)
+                        local is_address = name:match("^[%d.]+$") or name:find(":", 1, true)
+                        local found = is_address and peer_address(name) or addresses:get(name)
                         if not found then
                             local nameservers = {}
                             for server in ("${RESOLVER}"):gmatch("%S+") do
@@ -106,7 +114,7 @@ http {
                                     elseif answers then
                                         for _, answer in ipairs(answers) do
                                             if answer.address then
-                                                resolved[#resolved + 1] = qtype == resolver.TYPE_AAAA and "[" .. answer.address .. "]" or answer.address
+                                                resolved[#resolved + 1] = peer_address(answer.address)
                                             end
                                         end
                                     end
