@@ -26,6 +26,9 @@ _POSTGREST = 'hivemind-postgrest-server'
 # More requests than the 28,232 ports of the default ip_local_port_range (32768-60999), all to
 # one PostgREST address: one connection each would run out of ports within TIME_WAIT's 60 s.
 _BURST = 30_000
+# Enough to tell pooled connections from one per request.
+_SHORT_BURST = 2_000
+_STUB_LISTEN = 'listen 8080;'
 _STUB_CONF = r"""
 events {}
 http {
@@ -78,6 +81,18 @@ def test_requests_go_to_a_keepalive_upstream_whose_peer_is_resolved_per_request(
     assert '${RESOLVER}' in resolution
 
 
+def test_an_ipv6_literal_is_used_as_an_address_and_bracketed_unless_it_is_already() -> None:
+    resolution = _block(_block(TEMPLATE, 'location /'), 'access_by_lua_block')
+
+    # Any colon makes the host an address: no DNS name has one.
+    assert re.search(r'is_address = .*name:find\(":", 1, true\)', resolution)
+    assert 'found = is_address and peer_address(name) or addresses:get(name)' in resolution
+    assert re.search(
+        r'if address:find\(":", 1, true\) and address:sub\(1, 1\) ~= "\[" then\s+return "\[" \.\. address \.\. "\]"',
+        resolution,
+    )
+
+
 def _docker(*args: str, check: bool = True) -> str:
     result = subprocess.run(['docker', *args], capture_output=True, text=True, timeout=120)
     if check and result.returncode != 0:
@@ -111,9 +126,11 @@ def image() -> str:
 
 
 class _Stack:
-    def __init__(self, image: str, tmp: Path) -> None:
+    def __init__(self, image: str, tmp: Path, postgrest_host: str = _POSTGREST) -> None:
+        """A rewriter whose template names `postgrest_host` as PostgREST's host."""
         self.image = image
         self.tmp = tmp
+        self.postgrest_host = postgrest_host
         self.suffix = uuid.uuid4().hex[:8]
         self.network = f'rewriter-test-{self.suffix}'
         self.containers: list[str] = []
@@ -135,14 +152,16 @@ class _Stack:
                 return prefix
         raise RuntimeError(f'no free subnet for {self.network}: {created.stderr.strip()}')
 
-    def _create(self, name: str, *args: str) -> str:
+    def _create(self, name: str, *args: str, network: str | None = None) -> str:
         self.containers.append(name)
-        _docker('create', '--name', name, '--network', self.network, *args)
+        _docker('create', '--name', name, '--network', network or self.network, *args)
         return name
 
     def _start_rewriter(self) -> str:
         name = self._create(f'rewriter-{self.suffix}', '-p', '127.0.0.1::80', self.image, '/entrypoint.sh')
-        _docker('cp', str(ROOT / 'docker' / 'hivemind_nginx.conf.template'), f'{name}:{_CONF}/nginx.conf.template')
+        template = self.tmp / 'nginx.conf.template'
+        template.write_text(TEMPLATE.replace(_POSTGREST, self.postgrest_host))
+        _docker('cp', str(template), f'{name}:{_CONF}/nginx.conf.template')
         _docker('cp', str(ROOT / 'rewrite_rules.conf'), f'{name}:{_CONF}/rewrite_rules.conf')
         _docker('cp', str(ROOT / 'docker' / 'rewriter_entrypoint.sh'), f'{name}:/entrypoint.sh')
         _docker('start', name)
@@ -150,8 +169,6 @@ class _Stack:
 
     def start_postgrest(self, host: int) -> str:
         """A stub PostgREST at address .`host` of the network, under the name the rewriter resolves."""
-        conf = self.tmp / 'stub.conf'
-        conf.write_text(_STUB_CONF)
         name = self._create(
             f'postgrest-{host}-{self.suffix}',
             '--network-alias',
@@ -162,9 +179,23 @@ class _Stack:
             f'postgrest-{host}',
             self.image,
         )
+        return self._start_stub(name, _STUB_LISTEN)
+
+    def start_loopback_postgrest(self, address: str) -> str:
+        """A stub PostgREST on the loopback `address` the rewriter itself has."""
+        name = self._create(f'postgrest-lo-{self.suffix}', self.image, network=f'container:{self.rewriter}')
+        return self._start_stub(name, f'listen {address}:8080;')
+
+    def _start_stub(self, name: str, listen: str) -> str:
+        conf = self.tmp / 'stub.conf'
+        conf.write_text(_STUB_CONF.replace(_STUB_LISTEN, listen))
         _docker('cp', str(conf), f'{name}:{_CONF}/nginx.conf')
         _docker('start', name)
         return name
+
+    def has_ipv6_loopback(self) -> bool:
+        interfaces = _docker('exec', self.rewriter, 'sh', '-c', 'cat /proc/net/if_inet6 2>/dev/null || true')
+        return f'{1:032x} ' in interfaces
 
     def remove(self, name: str) -> None:
         _docker('rm', '-f', name)
@@ -210,14 +241,12 @@ def _wait_for(port: int, expected: str, timeout: float) -> str:
     raise AssertionError(f'no answer containing {expected!r} within {timeout} s; last: {body!r}')
 
 
-def test_a_burst_beyond_the_port_range_reuses_a_bounded_set_of_upstream_connections(stack: _Stack) -> None:
-    postgrest = stack.start_postgrest(10)
-    _wait_for(stack.port, 'postgrest-10', 30)
-
+def _burst(port: int, requests: int) -> dict[int, int]:
+    """How many of `requests` sequential requests to the rewriter got each status."""
     statuses: dict[int, int] = {}
-    connection = http.client.HTTPConnection('127.0.0.1', stack.port, timeout=30)
+    connection = http.client.HTTPConnection('127.0.0.1', port, timeout=30)
     try:
-        for number in range(_BURST):
+        for number in range(requests):
             try:
                 status, _ = _get(connection, f'/rpc/home?n={number}')
             except ConnectionError, http.client.HTTPException:
@@ -227,15 +256,26 @@ def test_a_burst_beyond_the_port_range_reuses_a_bounded_set_of_upstream_connecti
             statuses[status] = statuses.get(status, 0) + 1
     finally:
         connection.close()
+    return statuses
 
-    assert statuses == {200: _BURST}
+
+def _assert_pooled(postgrest: str, requests: int) -> None:
+    """The stub `postgrest` got at least `requests` requests, over a bounded set of connections."""
     lines = [line.split() for line in _docker('logs', postgrest).splitlines() if re.fullmatch(r'\d+ \w+', line)]
     # The rewriter's GET of a function reaches PostgREST as a POST.
     assert {method for _, method in lines} == {'POST'}
-    assert len(lines) >= _BURST
-    # One connection per request would be 30,000; a worker's pooled connection carries up to
+    assert len(lines) >= requests
+    # One connection per request would be `requests`; a worker's pooled connection carries up to
     # keepalive_requests (1,000) requests.
     assert len({connection_number for connection_number, _ in lines}) <= 100
+
+
+def test_a_burst_beyond_the_port_range_reuses_a_bounded_set_of_upstream_connections(stack: _Stack) -> None:
+    postgrest = stack.start_postgrest(10)
+    _wait_for(stack.port, 'postgrest-10', 30)
+
+    assert _burst(stack.port, _BURST) == {200: _BURST}
+    _assert_pooled(postgrest, _BURST)
     assert 'Address not available' not in _docker('logs', stack.rewriter)
 
 
@@ -250,3 +290,18 @@ def test_a_postgrest_recreated_with_a_new_address_is_reached_without_restarting_
     # The resolved address is kept 10 s; the idle connections to the old one are not reused.
     assert 'POST' in _wait_for(stack.port, 'postgrest-11', 40)
     assert _started_at(stack.rewriter) == started
+
+
+@pytest.mark.parametrize(('host', 'listen'), [('::1', '[::1]'), ('[::1]', '[::1]'), ('127.0.0.1', '127.0.0.1')])
+def test_an_address_literal_in_place_of_the_name_is_reached(image: str, tmp_path: Path, host: str, listen: str) -> None:
+    stack = _Stack(image, tmp_path, host)
+    try:
+        if listen == '[::1]' and not stack.has_ipv6_loopback():
+            pytest.skip('::1 cannot be bound: containers have no IPv6 loopback')
+        postgrest = stack.start_loopback_postgrest(listen)
+        _wait_for(stack.port, 'POST', 30)
+
+        assert _burst(stack.port, _SHORT_BURST) == {200: _SHORT_BURST}
+        _assert_pooled(postgrest, _SHORT_BURST)
+    finally:
+        stack.close()

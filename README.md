@@ -507,7 +507,8 @@ JSON-RPC to SQL queries.
        sudo bash -c 'sed -e "s|\${REWRITE_LOG}|$REWRITE_LOG|g" -e "s|\${RESOLVER}|127.0.0.53|g" -e "s|hivemind-postgrest-server|127.0.0.1|g" /usr/local/openresty/nginx/conf/nginx.conf.template > /usr/local/openresty/nginx/conf/nginx.conf'
    ```
    The rewriter resolves the PostgREST host with a DNS query to the `RESOLVER` server, not through `/etc/hosts`, so give
-   it an IP address (`127.0.0.1`), or a name your DNS server (`127.0.0.53` is systemd-resolved) knows.
+   it an IP address (`127.0.0.1`, or an IPv6 one with or without brackets: `::1`, `[::1]`; neither needs escaping in the
+   `sed` command), or a name your DNS server (`127.0.0.53` is systemd-resolved) knows.
 
 ### Installing Hivemind in HAF
 
